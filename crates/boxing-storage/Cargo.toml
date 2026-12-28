@@ -1,0 +1,21 @@
+[package]
+name = "boxing-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+boxing-domain = { path = "../boxing-domain" }
+rmp-serde = "1"
+serde.workspace = true
+serde_json.workspace = true
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+thiserror = "2"
+zstd = "0.13"
+
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

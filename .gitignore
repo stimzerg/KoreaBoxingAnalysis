@@ -1,0 +1,8 @@
+target/
+web/node_modules/
+web/dist/
+.worktrees/
+.superpowers/
+*.part
+*.quarantine
+data/

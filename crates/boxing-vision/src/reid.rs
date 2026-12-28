@@ -1,0 +1,358 @@
+use boxing_domain::{DetectedPerson, Keypoint};
+
+const WEIGHT_HEAD: f32 = 0.40;
+const WEIGHT_LEGS: f32 = 0.30;
+const WEIGHT_GLOVES: f32 = 0.20;
+const WEIGHT_TORSO: f32 = 0.05;
+const WEIGHT_HEIGHT: f32 = 0.05;
+
+const LAB_BINS_PER_CHANNEL: usize = 8;
+const HIST_LEN: usize = LAB_BINS_PER_CHANNEL * 3;
+const KPT_CONF_THRESH: f32 = 0.30;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AppearanceEmbed {
+    pub head_lab: Vec<f32>,
+    pub legs_lab: Vec<f32>,
+    pub gloves_lab: Vec<f32>,
+    pub torso_lab: Vec<f32>,
+    pub height_ratio: f32,
+}
+
+fn normalized_sum(hist: &[f32]) -> Option<f32> {
+    let sum: f32 = hist
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .sum();
+    (sum > 1e-12 && sum.is_finite()).then_some(sum)
+}
+
+/// Bhattacharyya (Hellinger) distance between two non-negative histograms,
+/// normalized to `[0.0, 1.0]`. Returns `None` when either histogram is missing,
+/// empty, all-zero, or mismatched in length.
+fn histogram_distance(a: &[f32], b: &[f32]) -> Option<f32> {
+    if a.len() != b.len() {
+        return None;
+    }
+
+    let (Some(sum_a), Some(sum_b)) = (normalized_sum(a), normalized_sum(b)) else {
+        return None;
+    };
+
+    let mut bc = 0.0_f32;
+    for (&va, &vb) in a.iter().zip(b.iter()) {
+        let pa = if va.is_finite() && va > 0.0 {
+            va / sum_a
+        } else {
+            0.0
+        };
+        let pb = if vb.is_finite() && vb > 0.0 {
+            vb / sum_b
+        } else {
+            0.0
+        };
+        bc += (pa * pb).sqrt();
+    }
+
+    Some((1.0 - bc.clamp(0.0, 1.0)).max(0.0).sqrt())
+}
+
+fn height_distance(a: f32, b: f32) -> Option<f32> {
+    let a_ok = a.is_finite() && a > 0.0;
+    let b_ok = b.is_finite() && b > 0.0;
+    (a_ok && b_ok).then(|| ((a - b).abs() / a.max(b).max(1e-6)).clamp(0.0, 1.0))
+}
+
+/// Weighted appearance distance emphasizing headgear, lower legs/socks/shoes,
+/// and gloves over often-identical black gym torsos.
+/// Exact weights: `head 0.40 + legs 0.30 + gloves 0.20 + torso 0.05 + height 0.05`,
+/// renormalized across parts present in both embeddings (`1.0` when no parts overlap).
+pub fn appearance_distance(a: &AppearanceEmbed, b: &AppearanceEmbed) -> f32 {
+    let parts = [
+        (WEIGHT_HEAD, histogram_distance(&a.head_lab, &b.head_lab)),
+        (WEIGHT_LEGS, histogram_distance(&a.legs_lab, &b.legs_lab)),
+        (
+            WEIGHT_GLOVES,
+            histogram_distance(&a.gloves_lab, &b.gloves_lab),
+        ),
+        (WEIGHT_TORSO, histogram_distance(&a.torso_lab, &b.torso_lab)),
+        (
+            WEIGHT_HEIGHT,
+            height_distance(a.height_ratio, b.height_ratio),
+        ),
+    ];
+
+    let mut weighted_sum = 0.0_f32;
+    let mut weight_total = 0.0_f32;
+    for (w, dist_opt) in parts {
+        if let Some(d) = dist_opt {
+            weighted_sum += w * d;
+            weight_total += w;
+        }
+    }
+
+    if weight_total <= 0.0 {
+        return 1.0;
+    }
+
+    (weighted_sum / weight_total).clamp(0.0, 1.0)
+}
+
+pub(crate) fn is_usable_embed(emb: &AppearanceEmbed) -> bool {
+    normalized_sum(&emb.head_lab).is_some()
+        || normalized_sum(&emb.legs_lab).is_some()
+        || normalized_sum(&emb.gloves_lab).is_some()
+        || normalized_sum(&emb.torso_lab).is_some()
+        || (emb.height_ratio.is_finite() && emb.height_ratio > 0.0)
+}
+
+fn blend_hist(old: &[f32], new: &[f32], alpha: f32) -> Vec<f32> {
+    if new.is_empty() || normalized_sum(new).is_none() {
+        return old.to_vec();
+    }
+    if old.len() != new.len() || normalized_sum(old).is_none() {
+        return new.to_vec();
+    }
+    let keep = 1.0 - alpha;
+    old.iter()
+        .zip(new.iter())
+        .map(|(&o, &n)| {
+            let ov = if o.is_finite() && o > 0.0 { o } else { 0.0 };
+            let nv = if n.is_finite() && n > 0.0 { n } else { 0.0 };
+            keep * ov + alpha * nv
+        })
+        .collect()
+}
+
+pub(crate) fn blend_embed(
+    old: &AppearanceEmbed,
+    new: &AppearanceEmbed,
+    alpha: f32,
+) -> AppearanceEmbed {
+    let a = alpha.clamp(0.0, 1.0);
+    let height_ratio = if new.height_ratio.is_finite() && new.height_ratio > 0.0 {
+        if old.height_ratio.is_finite() && old.height_ratio > 0.0 {
+            (1.0 - a) * old.height_ratio + a * new.height_ratio
+        } else {
+            new.height_ratio
+        }
+    } else {
+        old.height_ratio
+    };
+
+    AppearanceEmbed {
+        head_lab: blend_hist(&old.head_lab, &new.head_lab, a),
+        legs_lab: blend_hist(&old.legs_lab, &new.legs_lab, a),
+        gloves_lab: blend_hist(&old.gloves_lab, &new.gloves_lab, a),
+        torso_lab: blend_hist(&old.torso_lab, &new.torso_lab, a),
+        height_ratio,
+    }
+}
+
+fn srgb_to_linear(c: u8) -> f32 {
+    let s = c as f32 / 255.0;
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn lab_f(t: f32) -> f32 {
+    const DELTA: f32 = 6.0 / 29.0;
+    const DELTA_SQ3: f32 = 3.0 * DELTA * DELTA;
+    if t > DELTA * DELTA * DELTA {
+        t.cbrt()
+    } else {
+        t / DELTA_SQ3 + 4.0 / 29.0
+    }
+}
+
+fn rgb_to_lab(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
+    let rl = srgb_to_linear(r);
+    let gl = srgb_to_linear(g);
+    let bl = srgb_to_linear(b);
+
+    // sRGB -> CIE XYZ (D65)
+    let x = (0.4124564 * rl + 0.3575761 * gl + 0.1804375 * bl) / 0.95047;
+    let y = 0.2126729 * rl + 0.7151522 * gl + 0.0721750 * bl;
+    let z = (0.0193339 * rl + 0.119_192 * gl + 0.9503041 * bl) / 1.08883;
+
+    let fx = lab_f(x);
+    let fy = lab_f(y);
+    let fz = lab_f(z);
+
+    let l = (116.0 * fy - 16.0).clamp(0.0, 100.0);
+    let a = (500.0 * (fx - fy)).clamp(-128.0, 127.0);
+    let b_ch = (200.0 * (fy - fz)).clamp(-128.0, 127.0);
+    (l, a, b_ch)
+}
+
+fn bin_idx(val: f32, min_v: f32, max_v: f32) -> usize {
+    let norm = ((val - min_v) / (max_v - min_v)).clamp(0.0, 0.9999);
+    (norm * LAB_BINS_PER_CHANNEL as f32) as usize
+}
+
+fn accumulate_lab_box(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    box_f: [f32; 4],
+    hist: &mut [f32; HIST_LEN],
+) -> usize {
+    if box_f.iter().any(|v| !v.is_finite()) {
+        return 0;
+    }
+    let x1 = box_f[0].floor().max(0.0) as u32;
+    let y1 = box_f[1].floor().max(0.0) as u32;
+    let x2 = box_f[2].ceil().min(width as f32).max(0.0) as u32;
+    let y2 = box_f[3].ceil().min(height as f32).max(0.0) as u32;
+    if x2 <= x1 || y2 <= y1 {
+        return 0;
+    }
+
+    let w_px = x2 - x1;
+    let h_px = y2 - y1;
+    let stride_x = (w_px / 24).max(1);
+    let stride_y = (h_px / 24).max(1);
+    let row_stride = width as usize * 3;
+    let mut count = 0usize;
+
+    let mut y = y1;
+    while y < y2 {
+        let mut x = x1;
+        while x < x2 {
+            let offset = y as usize * row_stride + x as usize * 3;
+            if offset + 2 < rgb.len() {
+                let (l, a, b) = rgb_to_lab(rgb[offset], rgb[offset + 1], rgb[offset + 2]);
+                hist[bin_idx(l, 0.0, 100.0)] += 1.0;
+                hist[LAB_BINS_PER_CHANNEL + bin_idx(a, -128.0, 128.0)] += 1.0;
+                hist[2 * LAB_BINS_PER_CHANNEL + bin_idx(b, -128.0, 128.0)] += 1.0;
+                count += 1;
+            }
+            x = x.saturating_add(stride_x);
+        }
+        y = y.saturating_add(stride_y);
+    }
+
+    count
+}
+
+fn finalize_hist(hist: [f32; HIST_LEN], count: usize) -> Vec<f32> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let denom = (count * 3) as f32;
+    hist.into_iter().map(|v| v / denom).collect()
+}
+
+fn valid_kpt(k: &Keypoint) -> Option<(f32, f32)> {
+    (k.x.is_finite() && k.y.is_finite() && k.conf.is_finite() && k.conf >= KPT_CONF_THRESH)
+        .then_some((k.x, k.y))
+}
+
+fn box_from_kpts(kpts: &[Keypoint], indices: &[usize], pad_x: f32, pad_y: f32) -> Option<[f32; 4]> {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut found = false;
+
+    for &idx in indices {
+        if let Some((x, y)) = valid_kpt(&kpts[idx]) {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+            found = true;
+        }
+    }
+
+    found.then_some([min_x - pad_x, min_y - pad_y, max_x + pad_x, max_y + pad_y])
+}
+
+/// Extracts part-weighted CIE LAB color histograms from an RGB24 frame for a detected person.
+/// Crops headgear, calves/socks/shoes, gloves, and torso using keypoints with bbox fallbacks.
+pub fn extract_appearance_embed(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    person: &DetectedPerson,
+) -> AppearanceEmbed {
+    let empty = AppearanceEmbed {
+        head_lab: Vec::new(),
+        legs_lab: Vec::new(),
+        gloves_lab: Vec::new(),
+        torso_lab: Vec::new(),
+        height_ratio: 0.0,
+    };
+
+    if width == 0 || height == 0 {
+        return empty;
+    }
+    let Some(expected_len) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(3))
+    else {
+        return empty;
+    };
+    if rgb.len() < expected_len {
+        return empty;
+    }
+
+    let [bx1, by1, bx2, by2] = person.bbox;
+    if person.bbox.iter().any(|v| !v.is_finite()) || bx2 <= bx1 || by2 <= by1 {
+        return empty;
+    }
+
+    let bw = bx2 - bx1;
+    let bh = by2 - by1;
+    let height_ratio = (bh / height as f32).clamp(0.0, 1.0);
+
+    // Head / headgear crop
+    let head_box = box_from_kpts(&person.kpts, &[0, 1, 2, 3, 4], bw * 0.14, bh * 0.07)
+        .unwrap_or([bx1 + bw * 0.2, by1, bx2 - bw * 0.2, by1 + bh * 0.22]);
+    let mut head_hist = [0.0_f32; HIST_LEN];
+    let head_cnt = accumulate_lab_box(rgb, width, height, head_box, &mut head_hist);
+
+    // Calves / socks / boxing shoes crop
+    let legs_box = box_from_kpts(&person.kpts, &[13, 14, 15, 16], bw * 0.10, bh * 0.04)
+        .unwrap_or([bx1 + bw * 0.15, by1 + bh * 0.65, bx2 - bw * 0.15, by2]);
+    let mut legs_hist = [0.0_f32; HIST_LEN];
+    let legs_cnt = accumulate_lab_box(rgb, width, height, legs_box, &mut legs_hist);
+
+    // Gloves crop around left/right wrist keypoints (indices 9, 10)
+    let mut gloves_hist = [0.0_f32; HIST_LEN];
+    let mut gloves_cnt = 0usize;
+    let glove_r = (bh * 0.08).max(4.0);
+    for idx in [9_usize, 10] {
+        if let Some((wx, wy)) = valid_kpt(&person.kpts[idx]) {
+            gloves_cnt += accumulate_lab_box(
+                rgb,
+                width,
+                height,
+                [wx - glove_r, wy - glove_r, wx + glove_r, wy + glove_r],
+                &mut gloves_hist,
+            );
+        }
+    }
+
+    // Torso crop (shoulders to hips)
+    let torso_box = box_from_kpts(&person.kpts, &[5, 6, 11, 12], bw * 0.06, bh * 0.03).unwrap_or([
+        bx1 + bw * 0.2,
+        by1 + bh * 0.22,
+        bx2 - bw * 0.2,
+        by1 + bh * 0.60,
+    ]);
+    let mut torso_hist = [0.0_f32; HIST_LEN];
+    let torso_cnt = accumulate_lab_box(rgb, width, height, torso_box, &mut torso_hist);
+
+    AppearanceEmbed {
+        head_lab: finalize_hist(head_hist, head_cnt),
+        legs_lab: finalize_hist(legs_hist, legs_cnt),
+        gloves_lab: finalize_hist(gloves_hist, gloves_cnt),
+        torso_lab: finalize_hist(torso_hist, torso_cnt),
+        height_ratio,
+    }
+}

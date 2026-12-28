@@ -1,0 +1,34 @@
+[package]
+name = "boxing-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+onnx-dynamic = ["boxing-vision/onnx-dynamic", "boxing-server/onnx-dynamic"]
+cuda = ["onnx-dynamic", "boxing-vision/cuda", "boxing-server/cuda"]
+directml = ["onnx-dynamic", "boxing-vision/directml", "boxing-server/directml"]
+
+[[bin]]
+name = "boxing-app"
+path = "src/main.rs"
+
+[dependencies]
+axum = "0.8"
+boxing-coach = { path = "../boxing-coach" }
+boxing-server = { path = "../boxing-server" }
+boxing-storage = { path = "../boxing-storage" }
+boxing-vision = { path = "../boxing-vision" }
+mime_guess = "2"
+rust-embed = { version = "8", features = ["debug-embed"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
+
+[dev-dependencies]
+boxing-audio = { path = "../boxing-audio" }
+boxing-domain = { path = "../boxing-domain" }
+boxing-media = { path = "../boxing-media" }
+http-body-util = "0.1"
+serde_json.workspace = true
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }

@@ -1,0 +1,466 @@
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::body::Body;
+use axum::http::{header, Method, Request, StatusCode};
+use boxing_app::{
+    bind_addr, build_app_router, load_catalog, load_runtime_manifest, parse_args, resolve_data_dir,
+    AppConfig, AppMode, CliOutcome, DEFAULT_PORT,
+};
+use boxing_audio::{detect_buzzers, segment_rounds};
+use boxing_domain::DateSource;
+use boxing_media::{extract_audio_pcm_16k, probe_video, resolve_recorded_date};
+use boxing_server::AppState;
+use boxing_storage::{MemorySecretStore, StorageRepo};
+use http_body_util::BodyExt;
+use serde_json::Value;
+use tower::ServiceExt;
+
+async fn setup_app() -> (tempfile::TempDir, axum::Router) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("app.db");
+    let repo = StorageRepo::open_sqlite(&db_path).await.expect("open db");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let catalog = Arc::new(load_catalog(dir.path(), None).expect("load embedded catalog"));
+    let manifest = load_runtime_manifest(dir.path(), None).expect("load embedded manifest");
+    let state = AppState::new(repo, secrets, dir.path().to_path_buf(), catalog)
+        .with_runtime_manifest(manifest);
+    let router = build_app_router(state);
+    (dir, router)
+}
+
+#[tokio::test]
+async fn embedded_index_html_and_health_api_respond() {
+    let (_dir, app) = setup_app().await;
+
+    // 1. GET / serves embedded index.html with HTML content type
+    let root_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .method(Method::GET)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(root_resp.status(), StatusCode::OK);
+    let ct = root_resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(ct.contains("text/html"), "expected text/html, got {ct}");
+    let root_body = root_resp.into_body().collect().await.unwrap().to_bytes();
+    let root_html = String::from_utf8(root_body.to_vec()).expect("utf8 html");
+    assert!(root_html.contains("<!doctype html>") || root_html.contains("<!DOCTYPE html>"));
+    assert!(root_html.contains("<div id=\"root\">"));
+
+    // 2. Embedded asset referenced by index.html serves with proper MIME type
+    let asset_path = root_html
+        .split('"')
+        .find(|s| s.starts_with("/assets/") && s.ends_with(".js"))
+        .expect("bundled JS asset path in index.html");
+    let asset_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(asset_path)
+                .method(Method::GET)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(asset_resp.status(), StatusCode::OK);
+    let asset_ct = asset_resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        asset_ct.contains("javascript"),
+        "expected javascript MIME for {asset_path}, got {asset_ct}"
+    );
+    let asset_bytes = asset_resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(!asset_bytes.is_empty());
+
+    // 3. Existing API route responds with JSON
+    let api_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/calendar?month=2026-12")
+                .method(Method::GET)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(api_resp.status(), StatusCode::OK);
+    let api_ct = api_resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        api_ct.contains("application/json"),
+        "expected application/json, got {api_ct}"
+    );
+    let api_bytes = api_resp.into_body().collect().await.unwrap().to_bytes();
+    let api_json: Value = serde_json::from_slice(&api_bytes).expect("valid json");
+    assert!(api_json.is_array(), "expected JSON array, got {api_json}");
+
+    // 4. Non-/api/ client-side route falls back to SPA index.html
+    let spa_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/sessions/abc-123")
+                .method(Method::GET)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(spa_resp.status(), StatusCode::OK);
+    let spa_ct = spa_resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        spa_ct.contains("text/html"),
+        "expected SPA index.html fallback, got {spa_ct}"
+    );
+
+    // 5. Unknown /api/* route MUST return unified JSON 404 ROUTE_NOT_FOUND (never index.html)
+    let api_404 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/does-not-exist")
+                .method(Method::GET)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(api_404.status(), StatusCode::NOT_FOUND);
+    let api_404_ct = api_404
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(api_404_ct.contains("application/json"));
+    let api_404_bytes = api_404.into_body().collect().await.unwrap().to_bytes();
+    let api_404_json: Value = serde_json::from_slice(&api_404_bytes).expect("json 404");
+    assert_eq!(api_404_json["code"], "ROUTE_NOT_FOUND");
+    assert!(api_404_json["error"].is_string());
+
+    // 6. HEAD / returns 200 text/html with empty body
+    let head_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .method(Method::HEAD)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(head_resp.status(), StatusCode::OK);
+    let head_body = head_resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(head_body.is_empty());
+}
+
+#[test]
+fn cli_flags_and_portable_data_dir_rules() {
+    let defaults = parse_args(Vec::<&str>::new()).expect("default args");
+    assert_eq!(
+        defaults,
+        CliOutcome::Run(AppConfig {
+            mode: AppMode::Local,
+            portable: false,
+            port: DEFAULT_PORT,
+            no_browser: false,
+            data_dir_override: None,
+        })
+    );
+
+    let parsed = parse_args([
+        "--mode",
+        "local",
+        "--portable",
+        "--port",
+        "0",
+        "--no-browser",
+    ])
+    .expect("portable args");
+    assert_eq!(
+        parsed,
+        CliOutcome::Run(AppConfig {
+            mode: AppMode::Local,
+            portable: true,
+            port: 0,
+            no_browser: true,
+            data_dir_override: None,
+        })
+    );
+
+    let custom_dir = parse_args(["--data-dir=/tmp/kba-custom", "--port=9001"]).expect("eq args");
+    assert_eq!(
+        custom_dir,
+        CliOutcome::Run(AppConfig {
+            mode: AppMode::Local,
+            portable: false,
+            port: 9001,
+            no_browser: false,
+            data_dir_override: Some(PathBuf::from("/tmp/kba-custom")),
+        })
+    );
+
+    let server_err = parse_args(["--mode", "server"]).expect_err("server mode deferred");
+    assert!(
+        server_err.message.to_lowercase().contains("phase 2"),
+        "expected Phase 2 message, got: {}",
+        server_err.message
+    );
+
+    assert!(parse_args(["--unknown-flag"]).is_err());
+    assert!(parse_args(["--port", "99999"]).is_err());
+
+    let help = parse_args(["--help"]).expect("help");
+    assert!(matches!(help, CliOutcome::Help(_)));
+
+    // Bind strictly to 127.0.0.1 loopback in local mode
+    let addr = bind_addr(8765);
+    assert_eq!(addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+    assert_eq!(addr.port(), 8765);
+
+    // Portable mode uses <exe_dir>/data
+    let portable_cfg = AppConfig {
+        mode: AppMode::Local,
+        portable: true,
+        port: DEFAULT_PORT,
+        no_browser: true,
+        data_dir_override: None,
+    };
+    let exe_dir = Path::new("/opt/kba");
+    assert_eq!(
+        resolve_data_dir(
+            &portable_cfg,
+            Some(exe_dir),
+            Some(Path::new("/win/localappdata")),
+            None,
+            None
+        ),
+        PathBuf::from("/opt/kba/data")
+    );
+
+    // Explicit --data-dir overrides --portable and env dirs
+    let override_cfg = AppConfig {
+        data_dir_override: Some(PathBuf::from("/custom/data")),
+        ..portable_cfg.clone()
+    };
+    assert_eq!(
+        resolve_data_dir(&override_cfg, Some(exe_dir), None, None, None),
+        PathBuf::from("/custom/data")
+    );
+
+    // Default uses %LOCALAPPDATA%\KoreaBoxingAnalysis when present
+    let normal_cfg = AppConfig {
+        portable: false,
+        data_dir_override: None,
+        ..portable_cfg
+    };
+    assert_eq!(
+        resolve_data_dir(
+            &normal_cfg,
+            Some(exe_dir),
+            Some(Path::new("/win/localappdata")),
+            None,
+            None
+        ),
+        PathBuf::from("/win/localappdata").join("KoreaBoxingAnalysis")
+    );
+    // Otherwise XDG_DATA_HOME/KoreaBoxingAnalysis, then HOME/.local/share/KoreaBoxingAnalysis
+    assert_eq!(
+        resolve_data_dir(
+            &normal_cfg,
+            Some(exe_dir),
+            None,
+            Some(Path::new("/xdg/data")),
+            Some(Path::new("/home/u"))
+        ),
+        PathBuf::from("/xdg/data").join("KoreaBoxingAnalysis")
+    );
+    assert_eq!(
+        resolve_data_dir(
+            &normal_cfg,
+            Some(exe_dir),
+            None,
+            None,
+            Some(Path::new("/home/u"))
+        ),
+        PathBuf::from("/home/u")
+            .join(".local")
+            .join("share")
+            .join("KoreaBoxingAnalysis")
+    );
+}
+
+#[test]
+fn embedded_manifest_and_catalog_load_from_empty_dir() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let catalog = load_catalog(dir.path(), Some(dir.path())).expect("embedded catalog");
+    assert!(
+        !catalog.entries().is_empty(),
+        "embedded role model catalog must not be empty"
+    );
+    let manifest = load_runtime_manifest(dir.path(), Some(dir.path())).expect("embedded manifest");
+    assert!(
+        !manifest.artifacts.is_empty(),
+        "embedded runtime manifest must not be empty"
+    );
+}
+
+fn compute_1hz_motion_energy(video_path: &Path) -> Vec<f32> {
+    let w = 160usize;
+    let h = 90usize;
+    let frame_len = w * h;
+    let out = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(video_path)
+        .args([
+            "-vf",
+            "fps=1,scale=160:90,format=gray",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "gray",
+            "-",
+        ])
+        .output()
+        .expect("ffmpeg motion extract");
+    assert!(
+        out.status.success(),
+        "ffmpeg motion failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let raw = out.stdout;
+    let n_frames = raw.len() / frame_len;
+    let mut energy = Vec::with_capacity(n_frames);
+    for idx in 0..n_frames {
+        if idx == 0 {
+            energy.push(0.0);
+            continue;
+        }
+        let prev = &raw[(idx - 1) * frame_len..idx * frame_len];
+        let curr = &raw[idx * frame_len..(idx + 1) * frame_len];
+        let mad: f32 = prev
+            .iter()
+            .zip(curr.iter())
+            .map(|(&a, &b)| (a as f32 - b as f32).abs() / 255.0)
+            .sum::<f32>()
+            / frame_len as f32;
+        energy.push(mad);
+    }
+    energy
+}
+
+#[tokio::test]
+#[ignore = "Requires BOXING_SMOKE_VIDEO pointing to real sparring video and ffmpeg/ffprobe installed"]
+async fn real_video_metadata_and_audio_round_smoke() {
+    let video_path = PathBuf::from(
+        std::env::var("BOXING_SMOKE_VIDEO").expect("set BOXING_SMOKE_VIDEO env var"),
+    );
+    let probe = probe_video(Path::new("ffprobe"), &video_path)
+        .await
+        .expect("probe_video");
+    let mtime_unix = std::fs::metadata(&video_path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .and_then(|d| i64::try_from(d.as_secs()).ok());
+    let (recorded_date, date_source) = resolve_recorded_date(
+        probe.creation_time_iso.as_deref(),
+        &video_path,
+        mtime_unix.or_else(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .and_then(|d| i64::try_from(d.as_secs()).ok())
+        }),
+    );
+
+    println!("PROBE: {probe:?}");
+    println!("DATE: {recorded_date} ({date_source:?})");
+
+    let pcm = extract_audio_pcm_16k(Path::new("ffmpeg"), &video_path)
+        .await
+        .expect("extract_audio_pcm_16k");
+    println!(
+        "PCM: {} samples ({:.2} s)",
+        pcm.len(),
+        pcm.len() as f64 / 16000.0
+    );
+
+    let buzzers = detect_buzzers(&pcm, 16_000, None);
+    println!("BUZZERS ({}):", buzzers.len());
+    for b in &buzzers {
+        println!(
+            "  {:.2}s..{:.2}s freq={:.1}Hz snr={:.2}",
+            b.start_ms as f64 / 1000.0,
+            b.end_ms as f64 / 1000.0,
+            b.peak_freq_hz,
+            b.snr
+        );
+    }
+
+    let rounds_no_motion = segment_rounds(&buzzers, &[], probe.duration_ms);
+    println!("ROUNDS (empty motion): {rounds_no_motion:#?}");
+
+    let motion_1hz = compute_1hz_motion_energy(&video_path);
+    println!("MOTION_1HZ len={}", motion_1hz.len());
+    let rounds_with_motion = segment_rounds(&buzzers, &motion_1hz, probe.duration_ms);
+    println!("ROUNDS (with 1Hz motion): {rounds_with_motion:#?}");
+
+    if let Ok(expected_date) = std::env::var("BOXING_SMOKE_EXPECTED_DATE") {
+        assert_eq!(recorded_date, expected_date);
+    } else {
+        assert_eq!(recorded_date.len(), 10, "expected YYYY-MM-DD date, got {recorded_date}");
+        assert_eq!(&recorded_date[4..5], "-");
+        assert_eq!(&recorded_date[7..8], "-");
+    }
+    assert_eq!(date_source, DateSource::Filename);
+    assert_eq!(probe.width, 1920);
+    assert_eq!(probe.height, 1080);
+    assert!((probe.fps - 60.0).abs() < 0.1, "fps={}", probe.fps);
+    assert!(!probe.is_vfr);
+    assert!(!probe.needs_proxy);
+
+    for (label, rounds) in [
+        ("empty motion", &rounds_no_motion),
+        ("1Hz motion", &rounds_with_motion),
+    ] {
+        assert!(!rounds.is_empty(), "{label}: expected non-empty rounds");
+        for win in rounds.windows(2) {
+            assert!(
+                win[0].end_ms <= win[1].start_ms,
+                "{label}: overlapping rounds: {:?}",
+                win
+            );
+        }
+        for round in rounds {
+            assert!(
+                round.start_ms < round.end_ms && round.end_ms <= probe.duration_ms,
+                "{label}: invalid round bounds: {round:?}"
+            );
+        }
+    }
+}

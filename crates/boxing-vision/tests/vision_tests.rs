@@ -1,0 +1,877 @@
+use boxing_domain::{
+    Corner, DetectedPerson, Keypoint, Point2D, PoseFrame, RingCalibration, RoundSegment,
+};
+use boxing_vision::{
+    ankle_midpoint, appearance_distance, assign_corners_and_backpropagate,
+    extract_appearance_embed, filter_inside_ring, parse_yolo11_output_with_nms,
+    parse_yolo26_output, point_in_polygon, swap_corners_in_frames, AppearanceEmbed,
+    FighterTracker, MockPoseDetector, PoseDetector,
+};
+
+fn make_kpts(ankle_l: (f32, f32, f32), ankle_r: (f32, f32, f32)) -> [Keypoint; 17] {
+    let mut kpts = [Keypoint {
+        x: 0.0,
+        y: 0.0,
+        conf: 0.9,
+    }; 17];
+    kpts[15] = Keypoint {
+        x: ankle_l.0,
+        y: ankle_l.1,
+        conf: ankle_l.2,
+    };
+    kpts[16] = Keypoint {
+        x: ankle_r.0,
+        y: ankle_r.1,
+        conf: ankle_r.2,
+    };
+    kpts
+}
+
+fn make_person(
+    track_id: u32,
+    bbox: [f32; 4],
+    conf: f32,
+    ankle_l: (f32, f32, f32),
+    ankle_r: (f32, f32, f32),
+) -> DetectedPerson {
+    let kpts = make_kpts(ankle_l, ankle_r);
+    DetectedPerson {
+        corner: None,
+        track_id,
+        bbox,
+        conf,
+        kpts,
+        smooth_kpts: kpts,
+    }
+}
+
+fn make_embed(
+    head: Vec<f32>,
+    legs: Vec<f32>,
+    gloves: Vec<f32>,
+    torso: Vec<f32>,
+    height_ratio: f32,
+) -> AppearanceEmbed {
+    AppearanceEmbed {
+        head_lab: head,
+        legs_lab: legs,
+        gloves_lab: gloves,
+        torso_lab: torso,
+        height_ratio,
+    }
+}
+
+#[test]
+fn parse_yolo26_and_yolo11_outputs() {
+    let scale = 0.5_f32;
+    let pad = (10.0_f32, 20.0_f32);
+
+    // YOLO26 end-to-end: (1, 2, 57) -> [x1, y1, x2, y2, score, class, 17 * (x, y, conf)]
+    let mut yolo26 = vec![0.0_f32; 2 * 57];
+    // Det 0: valid person
+    yolo26[0] = 60.0; // (60 - 10) / 0.5 = 100
+    yolo26[1] = 70.0; // (70 - 20) / 0.5 = 100
+    yolo26[2] = 160.0; // (160 - 10) / 0.5 = 300
+    yolo26[3] = 270.0; // (270 - 20) / 0.5 = 500
+    yolo26[4] = 0.92;
+    yolo26[5] = 0.0; // person class
+    for k in 0..17 {
+        let base = 6 + k * 3;
+        yolo26[base] = 110.0 + k as f32; // (110 + k - 10) / 0.5 = 200 + 2k
+        yolo26[base + 1] = 80.0 + k as f32 * 2.0; // (80 + 2k - 20) / 0.5 = 120 + 4k
+        yolo26[base + 2] = 0.85;
+    }
+    // Det 1: below conf threshold
+    yolo26[57] = 100.0;
+    yolo26[58] = 100.0;
+    yolo26[59] = 200.0;
+    yolo26[60] = 300.0;
+    yolo26[61] = 0.15;
+    yolo26[62] = 0.0;
+
+    let dets26 = parse_yolo26_output(&yolo26, 2, scale, pad, 0.5);
+    assert_eq!(dets26.len(), 1);
+    assert!((dets26[0].bbox[0] - 100.0).abs() < 1e-3);
+    assert!((dets26[0].bbox[1] - 100.0).abs() < 1e-3);
+    assert!((dets26[0].bbox[2] - 300.0).abs() < 1e-3);
+    assert!((dets26[0].bbox[3] - 500.0).abs() < 1e-3);
+    assert!((dets26[0].conf - 0.92).abs() < 1e-5);
+    assert!((dets26[0].kpts[0].x - 200.0).abs() < 1e-3);
+    assert!((dets26[0].kpts[0].y - 120.0).abs() < 1e-3);
+    assert!((dets26[0].kpts[16].x - 232.0).abs() < 1e-3);
+    assert!((dets26[0].kpts[16].y - 184.0).abs() < 1e-3);
+
+    // YOLO11: (1, 56, 8400) channel-first [cx, cy, w, h, score, 17 * (x, y, conf)]
+    let num_anchors = 8400_usize;
+    let mut yolo11 = vec![0.0_f32; 56 * num_anchors];
+    let set_anchor = |buf: &mut [f32], a: usize, cx: f32, cy: f32, w: f32, h: f32, score: f32| {
+        buf[a] = cx;
+        buf[num_anchors + a] = cy;
+        buf[2 * num_anchors + a] = w;
+        buf[3 * num_anchors + a] = h;
+        buf[4 * num_anchors + a] = score;
+        for k in 0..17 {
+            let c = 5 + k * 3;
+            buf[c * num_anchors + a] = cx + k as f32;
+            buf[(c + 1) * num_anchors + a] = cy;
+            buf[(c + 2) * num_anchors + a] = 0.8;
+        }
+    };
+    // Anchor 10: high-conf person 1
+    set_anchor(&mut yolo11, 10, 110.0, 170.0, 100.0, 200.0, 0.95);
+    // Anchor 11: overlapping duplicate of person 1 (lower conf -> suppressed by NMS)
+    set_anchor(&mut yolo11, 11, 112.0, 172.0, 100.0, 200.0, 0.70);
+    // Anchor 200: distinct person 2
+    set_anchor(&mut yolo11, 200, 310.0, 170.0, 80.0, 180.0, 0.88);
+    // Anchor 300: degenerate NaN bbox (safely skipped)
+    yolo11[300] = f32::NAN;
+    yolo11[4 * num_anchors + 300] = 0.99;
+
+    let dets11 = parse_yolo11_output_with_nms(&yolo11, num_anchors, scale, pad, 0.5, 0.5);
+    assert_eq!(dets11.len(), 2);
+    assert!((dets11[0].conf - 0.95).abs() < 1e-5);
+    // (110 - 50 - 10) / 0.5 = 100, (170 - 100 - 20) / 0.5 = 100, x2 = 300, y2 = 500
+    assert!((dets11[0].bbox[0] - 100.0).abs() < 1e-3);
+    assert!((dets11[0].bbox[1] - 100.0).abs() < 1e-3);
+    assert!((dets11[0].bbox[2] - 300.0).abs() < 1e-3);
+    assert!((dets11[0].bbox[3] - 500.0).abs() < 1e-3);
+    assert!((dets11[0].kpts[16].x - ((110.0 + 16.0 - 10.0) / 0.5)).abs() < 1e-3);
+    assert!((dets11[1].conf - 0.88).abs() < 1e-5);
+
+    // Ensure non-finite scale safely yields empty output
+    assert!(parse_yolo26_output(&yolo26, 2, 0.0, pad, 0.5).is_empty());
+    assert!(parse_yolo11_output_with_nms(&yolo11, num_anchors, f32::NAN, pad, 0.5, 0.5).is_empty());
+
+    // Ensure PoseDetector trait works with MockPoseDetector
+    let mut mock = MockPoseDetector::new("mock-pose", vec![dets26.clone()]);
+    assert_eq!(mock.model_id(), "mock-pose");
+    let frame_dets = mock.detect(&[], 0, 0).expect("mock detect succeeds");
+    assert_eq!(frame_dets.len(), 1);
+}
+
+#[test]
+fn filter_inside_ring_drops_apron_spectator_overlapping_rope() {
+    let poly = [
+        Point2D { x: 100.0, y: 200.0 },
+        Point2D { x: 500.0, y: 200.0 },
+        Point2D { x: 560.0, y: 450.0 },
+        Point2D { x: 40.0, y: 450.0 },
+    ];
+
+    // Fighter 1: inside canvas
+    let f1 = make_person(
+        1,
+        [180.0, 140.0, 250.0, 360.0],
+        0.95,
+        (205.0, 355.0, 0.9),
+        (225.0, 355.0, 0.9),
+    );
+    // Fighter 2: inside canvas (ankles occluded -> falls back to bbox bottom midpoint inside ring)
+    let f2 = make_person(
+        2,
+        [340.0, 150.0, 410.0, 380.0],
+        0.91,
+        (0.0, 0.0, 0.05),
+        (0.0, 0.0, 0.05),
+    );
+    // Spectator on apron: upper torso overlaps ring polygon, but ankles are outside below y=450
+    let apron = make_person(
+        3,
+        [240.0, 230.0, 320.0, 490.0],
+        0.89,
+        (265.0, 485.0, 0.9),
+        (295.0, 485.0, 0.9),
+    );
+    // Degenerate NaN person: dropped safely
+    let mut bad = make_person(
+        4,
+        [f32::NAN, 100.0, 200.0, 300.0],
+        0.9,
+        (f32::NAN, 300.0, 0.9),
+        (200.0, 300.0, 0.9),
+    );
+    bad.bbox = [f32::NAN, 0.0, 0.0, 0.0];
+
+    assert_eq!(ankle_midpoint(&f1), Some((215.0, 355.0)));
+    assert_eq!(ankle_midpoint(&f2), Some((375.0, 380.0)));
+    assert_eq!(ankle_midpoint(&bad), None);
+    assert!(point_in_polygon((215.0, 355.0), &poly));
+    assert!(!point_in_polygon((280.0, 485.0), &poly));
+    assert!(!point_in_polygon((f32::NAN, 300.0), &poly));
+
+    let kept = filter_inside_ring(vec![f1, f2, apron, bad], &poly);
+    let ids: Vec<u32> = kept.iter().map(|p| p.track_id).collect();
+    assert_eq!(ids, vec![1, 2]);
+}
+
+#[test]
+fn appearance_distance_prefers_headgear_socks_gloves_over_identical_black_torso() {
+    let black_torso = vec![0.9, 0.1, 0.0];
+    let red_head = vec![1.0, 0.0, 0.0];
+    let blue_head = vec![0.0, 1.0, 0.0];
+    let white_legs = vec![1.0, 0.0, 0.0];
+    let black_legs = vec![0.0, 1.0, 0.0];
+    let red_gloves = vec![1.0, 0.0, 0.0];
+    let blue_gloves = vec![0.0, 1.0, 0.0];
+
+    let anchor = make_embed(
+        red_head.clone(),
+        white_legs.clone(),
+        red_gloves.clone(),
+        black_torso.clone(),
+        0.60,
+    );
+    let same_fighter = make_embed(
+        vec![0.95, 0.05, 0.0],
+        vec![0.95, 0.05, 0.0],
+        vec![0.95, 0.05, 0.0],
+        black_torso.clone(),
+        0.60,
+    );
+    let other_same_torso = make_embed(
+        blue_head.clone(),
+        black_legs.clone(),
+        blue_gloves.clone(),
+        black_torso.clone(),
+        0.60,
+    );
+
+    let d_same = appearance_distance(&anchor, &same_fighter);
+    let d_other = appearance_distance(&anchor, &other_same_torso);
+    assert!(
+        d_same < 0.25,
+        "expected same fighter distance to be small, got {d_same}"
+    );
+    assert!(
+        d_other > 0.85,
+        "expected different head/legs/gloves distance > 0.85, got {d_other}"
+    );
+    assert!(d_same * 3.0 < d_other);
+
+    // Check exact component weights: head 0.40 + legs 0.30 + gloves 0.20 + torso 0.05 + height 0.05
+    let e_base = make_embed(
+        vec![1.0, 0.0],
+        vec![1.0, 0.0],
+        vec![1.0, 0.0],
+        vec![1.0, 0.0],
+        1.0,
+    );
+    let e_head = make_embed(
+        vec![0.0, 1.0],
+        vec![1.0, 0.0],
+        vec![1.0, 0.0],
+        vec![1.0, 0.0],
+        1.0,
+    );
+    let e_legs = make_embed(
+        vec![1.0, 0.0],
+        vec![0.0, 1.0],
+        vec![1.0, 0.0],
+        vec![1.0, 0.0],
+        1.0,
+    );
+    let e_gloves = make_embed(
+        vec![1.0, 0.0],
+        vec![1.0, 0.0],
+        vec![0.0, 1.0],
+        vec![1.0, 0.0],
+        1.0,
+    );
+    let e_torso = make_embed(
+        vec![1.0, 0.0],
+        vec![1.0, 0.0],
+        vec![1.0, 0.0],
+        vec![0.0, 1.0],
+        1.0,
+    );
+    assert!((appearance_distance(&e_base, &e_head) - 0.40).abs() < 1e-4);
+    assert!((appearance_distance(&e_base, &e_legs) - 0.30).abs() < 1e-4);
+    assert!((appearance_distance(&e_base, &e_gloves) - 0.20).abs() < 1e-4);
+    assert!((appearance_distance(&e_base, &e_torso) - 0.05).abs() < 1e-4);
+
+    let e_all_diff = make_embed(
+        vec![0.0, 1.0],
+        vec![0.0, 1.0],
+        vec![0.0, 1.0],
+        vec![0.0, 1.0],
+        0.0,
+    );
+    assert!((appearance_distance(&e_base, &e_all_diff) - 1.0).abs() < 1e-4);
+
+    // Smoke-test RGB crop extraction helper
+    let rgb = vec![180_u8; 64 * 64 * 3];
+    let p = make_person(
+        1,
+        [10.0, 5.0, 50.0, 60.0],
+        0.9,
+        (22.0, 58.0, 0.9),
+        (38.0, 58.0, 0.9),
+    );
+    let emb = extract_appearance_embed(&rgb, 64, 64, &p);
+    assert!(!emb.head_lab.is_empty());
+    assert!(emb.height_ratio > 0.0 && emb.height_ratio <= 1.0);
+}
+
+#[test]
+fn clinch_freezes_appearance_update_and_handles_rope_gap() {
+    let mut tracker = FighterTracker::new();
+
+    let red_emb = make_embed(
+        vec![1.0, 0.0, 0.0],
+        vec![1.0, 0.0, 0.0],
+        vec![1.0, 0.0, 0.0],
+        vec![0.5, 0.5, 0.0],
+        0.60,
+    );
+    let blue_emb = make_embed(
+        vec![0.0, 1.0, 0.0],
+        vec![0.0, 1.0, 0.0],
+        vec![0.0, 1.0, 0.0],
+        vec![0.5, 0.5, 0.0],
+        0.58,
+    );
+    // Corrupted / contaminated embedding during clinch (swapped/mixed)
+    let corrupt_a = make_embed(
+        vec![0.0, 1.0, 0.0],
+        vec![0.0, 1.0, 0.0],
+        vec![0.0, 1.0, 0.0],
+        vec![0.5, 0.5, 0.0],
+        0.60,
+    );
+    let corrupt_b = make_embed(
+        vec![1.0, 0.0, 0.0],
+        vec![1.0, 0.0, 0.0],
+        vec![1.0, 0.0, 0.0],
+        vec![0.5, 0.5, 0.0],
+        0.58,
+    );
+
+    // Frame 0-1: clearly separated fighters
+    let out0 = tracker.step(
+        0,
+        0,
+        vec![
+            make_person(0, [100.0, 100.0, 180.0, 300.0], 0.95, (125.0, 295.0, 0.9), (155.0, 295.0, 0.9)),
+            make_person(0, [300.0, 100.0, 380.0, 300.0], 0.95, (325.0, 295.0, 0.9), (355.0, 295.0, 0.9)),
+        ],
+        &[red_emb.clone(), blue_emb.clone()],
+    );
+    assert_eq!(out0.len(), 2);
+    let id_red = out0[0].track_id;
+    let id_blue = out0[1].track_id;
+    assert_ne!(id_red, id_blue);
+
+    let out1 = tracker.step(
+        1,
+        67,
+        vec![
+            make_person(0, [130.0, 100.0, 210.0, 300.0], 0.95, (155.0, 295.0, 0.9), (185.0, 295.0, 0.9)),
+            make_person(0, [270.0, 100.0, 350.0, 300.0], 0.95, (295.0, 295.0, 0.9), (325.0, 295.0, 0.9)),
+        ],
+        &[red_emb.clone(), blue_emb.clone()],
+    );
+    assert_eq!(out1[0].track_id, id_red);
+    assert_eq!(out1[1].track_id, id_blue);
+
+    // Frames 2..=6: clinch (IoU > 0.45) for 5 frames with heavily corrupted embeddings
+    for i in 0..5_u32 {
+        let frame_idx = 2 + i;
+        let out = tracker.step(
+            frame_idx,
+            frame_idx as u64 * 67,
+            vec![
+                make_person(0, [200.0, 100.0, 280.0, 300.0], 0.90, (220.0, 295.0, 0.9), (260.0, 295.0, 0.9)),
+                make_person(0, [215.0, 102.0, 295.0, 302.0], 0.89, (235.0, 297.0, 0.9), (275.0, 297.0, 0.9)),
+            ],
+            &[corrupt_a.clone(), corrupt_b.clone()],
+        );
+        assert_eq!(out.len(), 2);
+    }
+
+    // Frames 7..=8: 2-frame white rope occlusion (empty detections)
+    assert!(tracker.step(7, 7 * 67, vec![], &[]).is_empty());
+    assert!(tracker.step(8, 8 * 67, vec![], &[]).is_empty());
+
+    // Frame 9: re-appearance separated with TRUE original embeddings (placed in swapped x-order)
+    // If clinch had corrupted embeddings, IDs would swap or fail to match!
+    let out9 = tracker.step(
+        9,
+        9 * 67,
+        vec![
+            make_person(0, [310.0, 100.0, 390.0, 300.0], 0.94, (335.0, 295.0, 0.9), (365.0, 295.0, 0.9)),
+            make_person(0, [110.0, 100.0, 190.0, 300.0], 0.94, (135.0, 295.0, 0.9), (165.0, 295.0, 0.9)),
+        ],
+        &[red_emb.clone(), blue_emb.clone()],
+    );
+    assert_eq!(out9.len(), 2);
+    assert_eq!(out9[0].track_id, id_red);
+    assert_eq!(out9[1].track_id, id_blue);
+}
+
+#[test]
+fn backward_propagation_assigns_mismatched_headgear_by_corner_post() {
+    let calib = RingCalibration {
+        corners: [
+            Point2D { x: 0.0, y: 0.0 },
+            Point2D { x: 600.0, y: 0.0 },
+            Point2D { x: 600.0, y: 400.0 },
+            Point2D { x: 0.0, y: 400.0 },
+        ],
+        width_m: 5.5,
+        height_m: 5.5,
+        red_post: Point2D { x: 20.0, y: 20.0 },
+        blue_post: Point2D { x: 580.0, y: 380.0 },
+    };
+
+    let rounds = vec![
+        RoundSegment {
+            id: "r1".to_string(),
+            round_number: 1,
+            label: "PARTIAL_R1".to_string(),
+            start_ms: 0,
+            end_ms: 160_000,
+            is_partial: true,
+            detect_source: "audio".to_string(),
+            confidence: 0.9,
+            corner_swapped: false,
+        },
+        RoundSegment {
+            id: "rest1".to_string(),
+            round_number: 1,
+            label: "REST".to_string(),
+            start_ms: 160_000,
+            end_ms: 190_000,
+            is_partial: false,
+            detect_source: "audio".to_string(),
+            confidence: 0.9,
+            corner_swapped: false,
+        },
+        RoundSegment {
+            id: "r2".to_string(),
+            round_number: 2,
+            label: "2라운드".to_string(),
+            start_ms: 190_000,
+            end_ms: 370_000,
+            is_partial: false,
+            detect_source: "audio".to_string(),
+            confidence: 0.9,
+            corner_swapped: false,
+        },
+        RoundSegment {
+            id: "rest2".to_string(),
+            round_number: 2,
+            label: "REST".to_string(),
+            start_ms: 370_000,
+            end_ms: 400_000,
+            is_partial: false,
+            detect_source: "audio".to_string(),
+            confidence: 0.9,
+            corner_swapped: false,
+        },
+    ];
+
+    let mut frames = vec![
+        // Partial Round 1 frames (track 2 is on the far side during combat)
+        PoseFrame {
+            frame_idx: 0,
+            pts_ms: 0,
+            persons: vec![
+                make_person(1, [50.0, 50.0, 120.0, 200.0], 0.9, (70.0, 195.0, 0.9), (90.0, 195.0, 0.9)),
+                make_person(2, [450.0, 180.0, 520.0, 350.0], 0.9, (470.0, 345.0, 0.9), (490.0, 345.0, 0.9)),
+            ],
+        },
+        PoseFrame {
+            frame_idx: 1,
+            pts_ms: 80_000,
+            persons: vec![
+                make_person(1, [200.0, 100.0, 270.0, 280.0], 0.9, (220.0, 275.0, 0.9), (240.0, 275.0, 0.9)),
+                make_person(2, [280.0, 100.0, 350.0, 280.0], 0.9, (300.0, 275.0, 0.9), (320.0, 275.0, 0.9)),
+            ],
+        },
+        // REST 1 (160..190s): track 2 (blue/white headgear) is at RED corner post!
+        PoseFrame {
+            frame_idx: 2,
+            pts_ms: 170_000,
+            persons: vec![
+                make_person(2, [10.0, 10.0, 60.0, 120.0], 0.95, (25.0, 40.0, 0.9), (45.0, 40.0, 0.9)),
+                make_person(1, [510.0, 260.0, 570.0, 385.0], 0.95, (550.0, 365.0, 0.9), (570.0, 365.0, 0.9)),
+            ],
+        },
+        // Round 2
+        PoseFrame {
+            frame_idx: 3,
+            pts_ms: 200_000,
+            persons: vec![
+                make_person(2, [250.0, 100.0, 310.0, 260.0], 0.9, (270.0, 255.0, 0.9), (290.0, 255.0, 0.9)),
+                make_person(1, [330.0, 100.0, 390.0, 260.0], 0.9, (350.0, 255.0, 0.9), (370.0, 255.0, 0.9)),
+            ],
+        },
+        // REST 2 (370..400s): swapped positions -> suspected ID swap!
+        PoseFrame {
+            frame_idx: 4,
+            pts_ms: 380_000,
+            persons: vec![
+                make_person(1, [10.0, 10.0, 60.0, 120.0], 0.95, (25.0, 40.0, 0.9), (45.0, 40.0, 0.9)),
+                make_person(2, [510.0, 260.0, 570.0, 385.0], 0.95, (550.0, 365.0, 0.9), (570.0, 365.0, 0.9)),
+            ],
+        },
+    ];
+
+    let warnings = assign_corners_and_backpropagate(&mut frames, &rounds, &calib);
+
+    // Backpropagated all the way to t=0: track 2 is Red, track 1 is Blue
+    for frame in &frames[0..=3] {
+        for p in &frame.persons {
+            if p.track_id == 2 {
+                assert_eq!(p.corner, Some(Corner::Red), "frame {} track 2", frame.pts_ms);
+            } else {
+                assert_eq!(p.corner, Some(Corner::Blue), "frame {} track 1", frame.pts_ms);
+            }
+        }
+    }
+
+    // REST 2 disagrees -> warning emitted at REST 2 timestamp
+    assert_eq!(warnings, vec![380_000]);
+    // And frames from REST 2 onward reflect the new corner-post observation
+    for p in &frames[4].persons {
+        if p.track_id == 1 {
+            assert_eq!(p.corner, Some(Corner::Red));
+        } else {
+            assert_eq!(p.corner, Some(Corner::Blue));
+        }
+    }
+}
+
+#[test]
+fn swap_corners_from_ms_flips_only_target_range() {
+    let mut p1_before = make_person(1, [0.0, 0.0, 10.0, 20.0], 0.9, (2.0, 19.0, 0.9), (8.0, 19.0, 0.9));
+    p1_before.corner = Some(Corner::Red);
+    let mut p2_before = make_person(2, [20.0, 0.0, 30.0, 20.0], 0.9, (22.0, 19.0, 0.9), (28.0, 19.0, 0.9));
+    p2_before.corner = Some(Corner::Blue);
+
+    let mut p1_at = p1_before.clone();
+    p1_at.corner = Some(Corner::Red);
+    let mut p2_at = p2_before.clone();
+    p2_at.corner = Some(Corner::Blue);
+    let mut p3_none = make_person(3, [40.0, 0.0, 50.0, 20.0], 0.9, (42.0, 19.0, 0.9), (48.0, 19.0, 0.9));
+    p3_none.corner = None;
+
+    let mut frames = vec![
+        PoseFrame {
+            frame_idx: 0,
+            pts_ms: 189_999,
+            persons: vec![p1_before, p2_before],
+        },
+        PoseFrame {
+            frame_idx: 1,
+            pts_ms: 190_000,
+            persons: vec![p1_at.clone(), p2_at.clone(), p3_none],
+        },
+        PoseFrame {
+            frame_idx: 2,
+            pts_ms: 250_000,
+            persons: vec![p1_at, p2_at],
+        },
+    ];
+
+    swap_corners_in_frames(&mut frames, 190_000);
+
+    assert_eq!(frames[0].persons[0].corner, Some(Corner::Red));
+    assert_eq!(frames[0].persons[1].corner, Some(Corner::Blue));
+    assert_eq!(frames[1].persons[0].corner, Some(Corner::Blue));
+    assert_eq!(frames[1].persons[1].corner, Some(Corner::Red));
+    assert_eq!(frames[1].persons[2].corner, None);
+    assert_eq!(frames[2].persons[0].corner, Some(Corner::Blue));
+    assert_eq!(frames[2].persons[1].corner, Some(Corner::Red));
+}
+
+#[test]
+fn explicit_final_rest_ignores_post_rest_frames() {
+    let calib = RingCalibration {
+        corners: [
+            Point2D { x: 0.0, y: 0.0 },
+            Point2D { x: 600.0, y: 0.0 },
+            Point2D { x: 600.0, y: 400.0 },
+            Point2D { x: 0.0, y: 400.0 },
+        ],
+        width_m: 5.5,
+        height_m: 5.5,
+        red_post: Point2D { x: 20.0, y: 20.0 },
+        blue_post: Point2D { x: 580.0, y: 380.0 },
+    };
+
+    let rounds = vec![
+        RoundSegment {
+            id: "r1".to_string(),
+            round_number: 1,
+            label: "PARTIAL_R1".to_string(),
+            start_ms: 0,
+            end_ms: 160_000,
+            is_partial: true,
+            detect_source: "audio".to_string(),
+            confidence: 0.9,
+            corner_swapped: false,
+        },
+        RoundSegment {
+            id: "rest1".to_string(),
+            round_number: 1,
+            label: "REST".to_string(),
+            start_ms: 160_000,
+            end_ms: 190_000,
+            is_partial: false,
+            detect_source: "audio".to_string(),
+            confidence: 0.9,
+            corner_swapped: false,
+        },
+        RoundSegment {
+            id: "r2".to_string(),
+            round_number: 2,
+            label: "2라운드".to_string(),
+            start_ms: 190_000,
+            end_ms: 370_000,
+            is_partial: false,
+            detect_source: "audio".to_string(),
+            confidence: 0.9,
+            corner_swapped: false,
+        },
+        RoundSegment {
+            id: "rest2".to_string(),
+            round_number: 2,
+            label: "REST".to_string(),
+            start_ms: 370_000,
+            end_ms: 400_000,
+            is_partial: false,
+            detect_source: "audio".to_string(),
+            confidence: 0.9,
+            corner_swapped: false,
+        },
+    ];
+
+    let mut frames = vec![
+        // REST 1: track 2 at Red post, track 1 at Blue post
+        PoseFrame {
+            frame_idx: 0,
+            pts_ms: 170_000,
+            persons: vec![
+                make_person(2, [10.0, 10.0, 60.0, 120.0], 0.95, (25.0, 40.0, 0.9), (45.0, 40.0, 0.9)),
+                make_person(1, [510.0, 260.0, 570.0, 385.0], 0.95, (550.0, 365.0, 0.9), (570.0, 365.0, 0.9)),
+            ],
+        },
+        // REST 2 (370..400s): consistent with REST 1
+        PoseFrame {
+            frame_idx: 1,
+            pts_ms: 380_000,
+            persons: vec![
+                make_person(2, [10.0, 10.0, 60.0, 120.0], 0.95, (25.0, 40.0, 0.9), (45.0, 40.0, 0.9)),
+                make_person(1, [510.0, 260.0, 570.0, 385.0], 0.95, (550.0, 365.0, 0.9), (570.0, 365.0, 0.9)),
+            ],
+        },
+        // Post-final-rest walking / handshake frames (2 frames opposite corner would flip median if included!)
+        PoseFrame {
+            frame_idx: 2,
+            pts_ms: 410_000,
+            persons: vec![
+                make_person(1, [10.0, 10.0, 60.0, 120.0], 0.95, (25.0, 40.0, 0.9), (45.0, 40.0, 0.9)),
+                make_person(2, [510.0, 260.0, 570.0, 385.0], 0.95, (550.0, 365.0, 0.9), (570.0, 365.0, 0.9)),
+            ],
+        },
+        PoseFrame {
+            frame_idx: 3,
+            pts_ms: 415_000,
+            persons: vec![
+                make_person(1, [10.0, 10.0, 60.0, 120.0], 0.95, (25.0, 40.0, 0.9), (45.0, 40.0, 0.9)),
+                make_person(2, [510.0, 260.0, 570.0, 385.0], 0.95, (550.0, 365.0, 0.9), (570.0, 365.0, 0.9)),
+            ],
+        },
+    ];
+
+    let warnings = assign_corners_and_backpropagate(&mut frames, &rounds, &calib);
+    assert!(warnings.is_empty(), "post-rest frames must not trigger swap warning: {warnings:?}");
+    for frame in &frames {
+        for p in &frame.persons {
+            let expected = if p.track_id == 2 {
+                Corner::Red
+            } else {
+                Corner::Blue
+            };
+            assert_eq!(p.corner, Some(expected), "frame {} track {}", frame.pts_ms, p.track_id);
+        }
+    }
+
+    // Without explicit final REST, fallback trailing window is bounded to +30s (ignores 420s).
+    let rounds_no_final_rest = &rounds[..3];
+    let mut frames_fallback = frames.clone();
+    frames_fallback[2].pts_ms = 420_000;
+    frames_fallback[3].pts_ms = 425_000;
+    let fallback_warnings = assign_corners_and_backpropagate(&mut frames_fallback, rounds_no_final_rest, &calib);
+    assert!(fallback_warnings.is_empty(), "frames past bounded +30s fallback must not corrupt median: {fallback_warnings:?}");
+}
+
+#[test]
+fn appearance_distance_renormalizes_occluded_body_parts() {
+    let full = make_embed(
+        vec![1.0, 0.0],
+        vec![1.0, 0.0],
+        vec![1.0, 0.0],
+        vec![0.9, 0.1],
+        0.60,
+    );
+    let same_occluded = make_embed(
+        vec![1.0, 0.0],
+        Vec::new(), // occluded legs/socks
+        Vec::new(), // occluded gloves
+        vec![0.9, 0.1],
+        0.60,
+    );
+    let diff_head_occluded = make_embed(
+        vec![0.0, 1.0],
+        Vec::new(),
+        Vec::new(),
+        vec![0.9, 0.1],
+        0.60,
+    );
+    let empty = make_embed(Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0.0);
+
+    let d_same = appearance_distance(&full, &same_occluded);
+    let d_diff_head = appearance_distance(&full, &diff_head_occluded);
+    assert!(d_same < 1e-4, "expected occluded same fighter distance ~0, got {d_same}");
+    // Remaining weights: head 0.40 + torso 0.05 + height 0.05 = 0.50 -> 0.40 / 0.50 = 0.80
+    assert!(
+        (d_diff_head - 0.80).abs() < 1e-4,
+        "expected renormalized headgear mismatch 0.80, got {d_diff_head}"
+    );
+    assert!((appearance_distance(&full, &empty) - 1.0).abs() < 1e-4);
+    assert!((appearance_distance(&empty, &empty) - 1.0).abs() < 1e-4);
+}
+
+#[test]
+fn clinch_exit_uses_clean_appearance_to_prevent_swap() {
+    let mut tracker = FighterTracker::new();
+
+    let red_emb = make_embed(
+        vec![1.0, 0.0, 0.0],
+        vec![1.0, 0.0, 0.0],
+        vec![1.0, 0.0, 0.0],
+        vec![0.5, 0.5, 0.0],
+        0.60,
+    );
+    let blue_emb = make_embed(
+        vec![0.0, 1.0, 0.0],
+        vec![0.0, 1.0, 0.0],
+        vec![0.0, 1.0, 0.0],
+        vec![0.5, 0.5, 0.0],
+        0.58,
+    );
+    let corrupt_emb = make_embed(
+        vec![0.0, 0.0, 1.0],
+        vec![0.0, 0.0, 1.0],
+        vec![0.0, 0.0, 1.0],
+        vec![0.5, 0.5, 0.0],
+        0.60,
+    );
+
+    // Frame 0: non-clinch (IoU = 45/115 = 0.391 <= 0.45) to record clean pre-clinch embeddings.
+    let out0 = tracker.step(
+        0,
+        0,
+        vec![
+            make_person(0, [190.0, 100.0, 270.0, 300.0], 0.95, (215.0, 295.0, 0.9), (245.0, 295.0, 0.9)),
+            make_person(0, [225.0, 100.0, 305.0, 300.0], 0.95, (250.0, 295.0, 0.9), (280.0, 295.0, 0.9)),
+        ],
+        &[red_emb.clone(), blue_emb.clone()],
+    );
+    let id_red = out0[0].track_id;
+    let id_blue = out0[1].track_id;
+    assert_ne!(id_red, id_blue);
+
+    // Frame 1: clinch (IoU = 65/95 = 0.684 > 0.45) with corrupted embeddings.
+    // id_red matches D0 [200..280] -> vel = +10, pred on Frame 2 = [210..290] (right).
+    // id_blue matches D1 [215..295] -> vel = -10, pred on Frame 2 = [205..285] (left).
+    // Both tracks remain in track_clinch = true when entering Frame 2.
+    let out1 = tracker.step(
+        1,
+        67,
+        vec![
+            make_person(0, [200.0, 100.0, 280.0, 300.0], 0.92, (225.0, 295.0, 0.9), (255.0, 295.0, 0.9)),
+            make_person(0, [215.0, 100.0, 295.0, 300.0], 0.91, (240.0, 295.0, 0.9), (270.0, 295.0, 0.9)),
+        ],
+        &[corrupt_emb.clone(), corrupt_emb.clone()],
+    );
+    assert_eq!(out1[0].track_id, id_red);
+    assert_eq!(out1[1].track_id, id_blue);
+
+    // Frame 2: immediate clinch exit (det-det IoU = 15/145 = 0.103 <= 0.45 -> valid.in_clinch == false).
+    // Exact IoU vs predicted boxes:
+    //   pred(id_red)=[210..290]  vs D0=[175..255] (red_emb):  45/115 = 0.3913 (cost 0.6087)
+    //   pred(id_red)=[210..290]  vs D1=[240..320] (blue_emb): 50/110 = 0.4545 (cost 0.5455)
+    //   pred(id_blue)=[205..285] vs D0=[175..255] (red_emb):  50/110 = 0.4545 (cost 0.5455)
+    //   pred(id_blue)=[205..285] vs D1=[240..320] (blue_emb): 45/115 = 0.3913 (cost 0.6087)
+    // Pure IoU picks swapped (1.0910 < 1.2174); IoU + Re-ID picks correct (0.6696 < 1.4116).
+    let out2 = tracker.step(
+        2,
+        134,
+        vec![
+            make_person(0, [175.0, 100.0, 255.0, 300.0], 0.95, (200.0, 295.0, 0.9), (230.0, 295.0, 0.9)),
+            make_person(0, [240.0, 100.0, 320.0, 300.0], 0.95, (265.0, 295.0, 0.9), (295.0, 295.0, 0.9)),
+        ],
+        &[red_emb.clone(), blue_emb.clone()],
+    );
+    assert_eq!(out2.len(), 2);
+    assert_eq!(out2[0].track_id, id_red);
+    assert_eq!(out2[1].track_id, id_blue);
+
+    // Secondary check: verify allow_update stayed frozen on clinch exit while track_clinch == true.
+    let mut freeze_tracker = FighterTracker::new();
+    let f0 = freeze_tracker.step(
+        0,
+        0,
+        vec![
+            make_person(0, [190.0, 100.0, 270.0, 300.0], 0.95, (215.0, 295.0, 0.9), (245.0, 295.0, 0.9)),
+            make_person(0, [225.0, 100.0, 305.0, 300.0], 0.95, (250.0, 295.0, 0.9), (280.0, 295.0, 0.9)),
+        ],
+        &[red_emb, blue_emb],
+    );
+    let fid_red = f0[0].track_id;
+    let fid_blue = f0[1].track_id;
+    // Frame 1: clinch enters track_clinch = true.
+    let _ = freeze_tracker.step(
+        1,
+        67,
+        vec![
+            make_person(0, [200.0, 100.0, 280.0, 300.0], 0.92, (225.0, 295.0, 0.9), (255.0, 295.0, 0.9)),
+            make_person(0, [215.0, 100.0, 295.0, 300.0], 0.91, (240.0, 295.0, 0.9), (270.0, 295.0, 0.9)),
+        ],
+        &[corrupt_emb.clone(), corrupt_emb.clone()],
+    );
+    // Frame 2: clean non-overlapping exit feeding corrupt_emb; embed must stay frozen.
+    let _ = freeze_tracker.step(
+        2,
+        134,
+        vec![
+            make_person(0, [175.0, 100.0, 255.0, 300.0], 0.95, (200.0, 295.0, 0.9), (230.0, 295.0, 0.9)),
+            make_person(0, [240.0, 100.0, 320.0, 300.0], 0.95, (265.0, 295.0, 0.9), (295.0, 295.0, 0.9)),
+        ],
+        &[corrupt_emb.clone(), corrupt_emb],
+    );
+    // Frame 3: 1-frame occlusion gap so Stage 1 (IoU) does not match on Frame 4.
+    assert!(freeze_tracker.step(3, 201, vec![], &[]).is_empty());
+    // Frame 4: probe=[0.55, 0.0, 0.45] has dist 0.4575 (> 0.45) vs frozen red=[1,0,0],
+    // but would have dist 0.2139 (<= 0.45) if Frame 2 had EMA-blended 0.15 * corrupt=[0,0,1].
+    let probe = make_embed(
+        vec![0.55, 0.0, 0.45],
+        vec![0.55, 0.0, 0.45],
+        vec![0.55, 0.0, 0.45],
+        vec![0.5, 0.5, 0.0],
+        0.60,
+    );
+    let f4 = freeze_tracker.step(
+        4,
+        268,
+        vec![make_person(0, [360.0, 100.0, 440.0, 300.0], 0.95, (385.0, 295.0, 0.9), (415.0, 295.0, 0.9))],
+        &[probe],
+    );
+    assert_eq!(f4.len(), 1);
+    assert_ne!(f4[0].track_id, fid_red, "clinch-exit corrupt embed must not overwrite track embed");
+    assert_ne!(f4[0].track_id, fid_blue);
+}
+
