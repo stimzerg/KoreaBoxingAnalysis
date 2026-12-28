@@ -7,7 +7,9 @@ use axum::http::{header, Request, StatusCode};
 use boxing_coach::RoleModelCatalog;
 use boxing_domain::JobStage;
 use boxing_server::runtime_mgr::{
-    default_manifest, download_with_resume_and_verify, RuntimeArtifact, RuntimeManifest,
+    default_http_client, default_manifest, download_with_resume_and_verify,
+    load_manifest_from_path, validate_managed_dest_rel_path, validate_redirect_url,
+    RuntimeArtifact, RuntimeManifest,
 };
 use boxing_server::{build_router, AppState};
 use boxing_storage::{MemorySecretStore, StorageRepo};
@@ -160,9 +162,10 @@ async fn spawn_range_server(
 
 #[tokio::test]
 async fn resume_download_appends_part_and_verifies_sha256() {
-    let payload: Vec<u8> = (0..10_000).map(|i| (i % 251) as u8).collect();
+    // Strictly larger than HASH_BUF_SIZE (64 KiB) so streaming hash reads multiple chunks.
+    let payload: Vec<u8> = (0..150_000).map(|i| (i % 251) as u8).collect();
     let expected_sha = sha256_hex(&payload);
-    let prefix_len = 3_456;
+    let prefix_len = 50_000;
 
     let (url, seen_ranges, server) = spawn_range_server(payload.clone(), false, None, false).await;
 
@@ -190,7 +193,7 @@ async fn resume_download_appends_part_and_verifies_sha256() {
 
     let progress_calls = Arc::new(Mutex::new(Vec::<(u64, u64)>::new()));
     let p_clone = progress_calls.clone();
-    let client = reqwest::Client::new();
+    let client = default_http_client().expect("default http client");
 
     let final_path = download_with_resume_and_verify(&client, &artifact, tmp.path(), move |got, tot| {
         p_clone.lock().unwrap().push((got, tot));
@@ -708,4 +711,593 @@ fn checked_in_manifest_is_valid_and_honest() {
     let dory = parsed.artifacts.iter().find(|a| a.id == "dory2.0-4b").unwrap();
     assert!(dory.license_note.contains("OpenMDW-1.1"));
     assert!(dory.notes.as_deref().unwrap_or("").contains("llama.cpp#32766+"));
+}
+
+#[tokio::test]
+async fn concurrent_download_returns_409_conflict() {
+    let payload: Vec<u8> = b"SLOW-DOWNLOAD-BODY".repeat(64);
+    let expected_sha = sha256_hex(&payload);
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let gate_srv = gate.clone();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let started_srv = started.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let payload_srv = payload.clone();
+    let server = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let _ = read_http_headers(&mut stream).await;
+            started_srv.notify_one();
+            gate_srv.notified().await;
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload_srv.len()
+            );
+            let _ = stream.write_all(hdr.as_bytes()).await;
+            let _ = stream.write_all(&payload_srv).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    let manifest = RuntimeManifest {
+        schema_version: 1,
+        artifacts: vec![RuntimeArtifact {
+            id: "slow-art".to_string(),
+            kind: "pose_model".to_string(),
+            version: "1.0.0".to_string(),
+            url: format!("http://{addr}/slow.onnx"),
+            sha256: expected_sha,
+            size_bytes: payload.len() as u64,
+            dest_rel_path: "models/pose/slow.onnx".to_string(),
+            license_note: "Apache-2.0".to_string(),
+            status: Some("pinned".to_string()),
+            notes: None,
+        }],
+    };
+
+    let (_tmp, state) = make_test_state(manifest).await;
+    let mut rx = state.scheduler.subscribe();
+    let app = build_router(state.clone());
+
+    let (st1, resp1) = send_json_request(
+        app.clone(),
+        "POST",
+        "/api/runtime/download",
+        Some(json!({ "artifact_id": "slow-art" })),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::ACCEPTED);
+    let job_id = resp1["job_id"].as_str().unwrap().to_string();
+
+    tokio::time::timeout(Duration::from_secs(3), started.notified())
+        .await
+        .expect("server should receive first request");
+
+    let (st2, err2) = send_json_request(
+        app.clone(),
+        "POST",
+        "/api/runtime/download",
+        Some(json!({ "artifact_id": "slow-art" })),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::CONFLICT);
+    assert_eq!(err2["code"], "DOWNLOAD_IN_PROGRESS");
+
+    gate.notify_one();
+
+    let mut saw_completed = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {
+            Ok(Ok(ev)) if ev.job_id == job_id => {
+                if ev.stage == JobStage::Completed {
+                    saw_completed = true;
+                    break;
+                }
+            }
+            Ok(Ok(_)) => continue,
+            _ => break,
+        }
+    }
+    assert!(saw_completed, "first download must finish after gate release");
+    server.await.expect("server join");
+}
+
+#[tokio::test]
+async fn route_sha256_mismatch_updates_status_to_quarantined_and_emits_failed() {
+    let payload: Vec<u8> = b"CORRUPTED-VIA-ROUTE-BYTES".repeat(64);
+    let wrong_sha = sha256_hex(b"completely different expected bytes");
+    let (url, _seen, server) = spawn_range_server(payload.clone(), false, None, false).await;
+
+    let manifest = RuntimeManifest {
+        schema_version: 1,
+        artifacts: vec![RuntimeArtifact {
+            id: "route-corrupt".to_string(),
+            kind: "llm_model".to_string(),
+            version: "1.0.0".to_string(),
+            url,
+            sha256: wrong_sha,
+            size_bytes: payload.len() as u64,
+            dest_rel_path: "models/llm/corrupt.gguf".to_string(),
+            license_note: "Apache-2.0".to_string(),
+            status: Some("pinned".to_string()),
+            notes: None,
+        }],
+    };
+
+    let (tmp, state) = make_test_state(manifest).await;
+    let mut rx = state.scheduler.subscribe();
+    let app = build_router(state.clone());
+
+    let (st, resp) = send_json_request(
+        app.clone(),
+        "POST",
+        "/api/runtime/download",
+        Some(json!({ "artifact_id": "route-corrupt" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let job_id = resp["job_id"].as_str().unwrap().to_string();
+
+    let mut saw_failed = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {
+            Ok(Ok(ev)) if ev.job_id == job_id => {
+                if ev.stage == JobStage::Failed {
+                    saw_failed = true;
+                    break;
+                }
+            }
+            Ok(Ok(_)) => continue,
+            _ => break,
+        }
+    }
+    assert!(saw_failed, "expected Failed JobEvent on SHA-256 mismatch");
+    server.await.expect("server join");
+
+    let (st, body) = send_json_request(app, "GET", "/api/runtime/status", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let art = body["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == "route-corrupt")
+        .expect("route-corrupt status");
+    assert_eq!(art["installed"], false);
+    assert_eq!(art["quarantined"], true);
+    assert_eq!(art["state"], "quarantined");
+    assert!(art["last_error"].as_str().is_some());
+    assert!(!tmp.path().join("models/llm/corrupt.gguf").exists());
+    assert!(tmp.path().join("models/llm/corrupt.gguf.quarantine").exists());
+}
+
+#[tokio::test]
+async fn incomplete_download_preserves_part_file() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let partial_body = vec![0xABu8; 500];
+    let body_srv = partial_body.clone();
+    let server = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let _ = read_http_headers(&mut stream).await;
+            let hdr = "HTTP/1.1 200 OK\r\nContent-Length: 2000\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(hdr.as_bytes()).await;
+            let _ = stream.write_all(&body_srv).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    let tmp = TempDir::new().expect("tempdir");
+    let artifact = RuntimeArtifact {
+        id: "truncated".to_string(),
+        kind: "pose_model".to_string(),
+        version: "1.0.0".to_string(),
+        url: format!("http://{addr}/truncated.onnx"),
+        sha256: sha256_hex(&vec![0xABu8; 2000]),
+        size_bytes: 2000,
+        dest_rel_path: "models/truncated.onnx".to_string(),
+        license_note: "Apache-2.0".to_string(),
+        status: Some("pinned".to_string()),
+        notes: None,
+    };
+
+    let client = default_http_client().expect("client");
+    let err = download_with_resume_and_verify(&client, &artifact, tmp.path(), |_, _| {})
+        .await
+        .expect_err("truncated download must error");
+    server.await.expect("server join");
+
+    let part_path = tmp.path().join("models/truncated.onnx.part");
+    assert!(part_path.exists(), "partial file must remain for resume");
+    assert_eq!(tokio::fs::read(&part_path).await.unwrap(), partial_body);
+    assert!(!tmp.path().join("models/truncated.onnx").exists());
+    assert!(!tmp.path().join("models/truncated.onnx.quarantine").exists());
+    assert!(
+        err.to_string().to_lowercase().contains("incomplete")
+            || err.to_string().to_lowercase().contains("eof")
+            || err.to_string().to_lowercase().contains("stream"),
+        "expected incomplete/stream error, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn overrun_download_quarantines_part_file() {
+    let declared_size = 1000u64;
+    let oversized_body = vec![0x42u8; 1500];
+    let (url, _seen, server) = spawn_range_server(oversized_body.clone(), true, None, false).await;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let artifact = RuntimeArtifact {
+        id: "overrun".to_string(),
+        kind: "pose_model".to_string(),
+        version: "1.0.0".to_string(),
+        url,
+        sha256: sha256_hex(&vec![0x42u8; declared_size as usize]),
+        size_bytes: declared_size,
+        dest_rel_path: "models/overrun.onnx".to_string(),
+        license_note: "Apache-2.0".to_string(),
+        status: Some("pinned".to_string()),
+        notes: None,
+    };
+
+    let client = default_http_client().expect("client");
+    let err = download_with_resume_and_verify(&client, &artifact, tmp.path(), |_, _| {})
+        .await
+        .expect_err("oversized response must error and quarantine");
+    server.await.expect("server join");
+
+    assert!(err.to_string().to_lowercase().contains("size mismatch"));
+    assert!(!tmp.path().join("models/overrun.onnx").exists());
+    assert!(!tmp.path().join("models/overrun.onnx.part").exists());
+    assert!(tmp.path().join("models/overrun.onnx.quarantine").exists());
+}
+
+#[tokio::test]
+async fn server_416_mismatched_total_restarts_from_zero() {
+    let payload: Vec<u8> = b"FRESH-PAYLOAD-AFTER-416-RESTART".repeat(40);
+    let expected_sha = sha256_hex(&payload);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let seen_ranges = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let seen_srv = seen_ranges.clone();
+    let payload_srv = payload.clone();
+
+    let server = tokio::spawn(async move {
+        for req_idx in 0..2 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let raw_req = read_http_headers(&mut stream).await;
+            seen_srv.lock().unwrap().push(extract_range_header(&raw_req));
+            if req_idx == 0 {
+                let hdr = format!(
+                    "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    payload_srv.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes()).await;
+            } else {
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload_srv.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes()).await;
+                let _ = stream.write_all(&payload_srv).await;
+            }
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    let tmp = TempDir::new().expect("tempdir");
+    let part_path = tmp.path().join("models/restart416.onnx.part");
+    tokio::fs::create_dir_all(part_path.parent().unwrap())
+        .await
+        .unwrap();
+    tokio::fs::write(&part_path, b"STALE-PART-OF-WRONG-LEN!!")
+        .await
+        .unwrap();
+
+    let artifact = RuntimeArtifact {
+        id: "restart416".to_string(),
+        kind: "pose_model".to_string(),
+        version: "1.0.0".to_string(),
+        url: format!("http://{addr}/restart.onnx"),
+        sha256: expected_sha,
+        size_bytes: 0, // Unknown size forces initial Range request.
+        dest_rel_path: "models/restart416.onnx".to_string(),
+        license_note: "Apache-2.0".to_string(),
+        status: Some("pinned".to_string()),
+        notes: None,
+    };
+
+    let client = default_http_client().expect("client");
+    let final_path = download_with_resume_and_verify(&client, &artifact, tmp.path(), |_, _| {})
+        .await
+        .expect("416 mismatched total should restart from offset 0");
+    server.await.expect("server join");
+
+    assert_eq!(
+        seen_ranges.lock().unwrap().clone(),
+        vec![Some("bytes=25-".to_string()), None]
+    );
+    assert_eq!(tokio::fs::read(&final_path).await.unwrap(), payload);
+    assert!(!part_path.exists());
+}
+
+#[tokio::test]
+async fn server_206_missing_or_malformed_content_range_rejected() {
+    let payload: Vec<u8> = b"0123456789abcdef0123456789abcdef".to_vec();
+    let expected_sha = sha256_hex(&payload);
+    let client = default_http_client().expect("client");
+
+    for (label, extra_header) in [
+        ("missing", String::new()),
+        ("malformed", "Content-Range: bytes nope/32\r\n".to_string()),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let body_srv = payload[8..].to_vec();
+        let hdr_extra = extra_header.clone();
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let _ = read_http_headers(&mut stream).await;
+                let hdr = format!(
+                    "HTTP/1.1 206 Partial Content\r\n{hdr_extra}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body_srv.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes()).await;
+                let _ = stream.write_all(&body_srv).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let tmp = TempDir::new().expect("tempdir");
+        let part_path = tmp.path().join("models/bad206.onnx.part");
+        tokio::fs::create_dir_all(part_path.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&part_path, &payload[..8]).await.unwrap();
+
+        let artifact = RuntimeArtifact {
+            id: format!("bad206-{label}"),
+            kind: "pose_model".to_string(),
+            version: "1.0.0".to_string(),
+            url: format!("http://{addr}/bad206.onnx"),
+            sha256: expected_sha.clone(),
+            size_bytes: payload.len() as u64,
+            dest_rel_path: "models/bad206.onnx".to_string(),
+            license_note: "Apache-2.0".to_string(),
+            status: Some("pinned".to_string()),
+            notes: None,
+        };
+
+        let err = download_with_resume_and_verify(&client, &artifact, tmp.path(), |_, _| {})
+            .await
+            .expect_err("206 missing/malformed Content-Range must fail");
+        server.await.expect("server join");
+        assert!(
+            err.to_string().to_lowercase().contains("content-range"),
+            "case {label}: expected Content-Range error, got: {err}"
+        );
+        assert!(!tmp.path().join("models/bad206.onnx").exists());
+    }
+}
+
+#[tokio::test]
+async fn redirect_policy_rejects_downgrade_non_http_credentials_and_excess_hops() {
+    let https_a = reqwest::Url::parse("https://example.com/a").unwrap();
+    let https_b = reqwest::Url::parse("https://cdn.example.com/b").unwrap();
+    let http_b = reqwest::Url::parse("http://cdn.example.com/b").unwrap();
+    let file_u = reqwest::Url::parse("file:///etc/passwd").unwrap();
+    let creds_u = reqwest::Url::parse("https://user:pass@example.com/b").unwrap();
+
+    assert!(validate_redirect_url(std::slice::from_ref(&https_a), &https_b).is_ok());
+    assert!(validate_redirect_url(std::slice::from_ref(&https_a), &http_b).is_err());
+    assert!(validate_redirect_url(&[https_a.clone(), https_b.clone()], &http_b).is_err());
+    assert!(validate_redirect_url(std::slice::from_ref(&https_a), &file_u).is_err());
+    assert!(validate_redirect_url(std::slice::from_ref(&https_a), &creds_u).is_err());
+    assert!(validate_redirect_url(&vec![https_a; 10], &https_b).is_err());
+
+    // Live check through default_http_client(): redirect to credential-bearing URL is blocked.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let server = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let _ = read_http_headers(&mut stream).await;
+            let hdr = "HTTP/1.1 302 Found\r\nLocation: http://user:pass@127.0.0.1:9/evil\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(hdr.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    let tmp = TempDir::new().expect("tempdir");
+    let artifact = RuntimeArtifact {
+        id: "redir-creds".to_string(),
+        kind: "pose_model".to_string(),
+        version: "1.0.0".to_string(),
+        url: format!("http://{addr}/start"),
+        sha256: sha256_hex(b"ok"),
+        size_bytes: 2,
+        dest_rel_path: "models/redir.onnx".to_string(),
+        license_note: "Apache-2.0".to_string(),
+        status: Some("pinned".to_string()),
+        notes: None,
+    };
+
+    let client = default_http_client().expect("default http client");
+    let err = download_with_resume_and_verify(&client, &artifact, tmp.path(), |_, _| {})
+        .await
+        .expect_err("redirect with embedded credentials must be rejected");
+    server.await.expect("server join");
+    assert!(
+        err.to_string().to_lowercase().contains("redirect")
+            || err.to_string().to_lowercase().contains("credential"),
+        "expected redirect rejection error, got: {err}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rejects_parent_final_and_quarantine_symlinks() {
+    let client = default_http_client().expect("default http client");
+    let valid_sha = sha256_hex(b"ok");
+    let base = RuntimeArtifact {
+        id: "sym-test".to_string(),
+        kind: "pose_model".to_string(),
+        version: "1.0.0".to_string(),
+        url: "http://127.0.0.1:9/file.bin".to_string(),
+        sha256: valid_sha,
+        size_bytes: 2,
+        dest_rel_path: "models/sub/file.onnx".to_string(),
+        license_note: "Apache-2.0".to_string(),
+        status: Some("pinned".to_string()),
+        notes: None,
+    };
+
+    // Parent directory symlink
+    {
+        let tmp = TempDir::new().expect("tempdir");
+        let outside = TempDir::new().expect("outside");
+        tokio::fs::create_dir_all(tmp.path().join("models"))
+            .await
+            .unwrap();
+        std::os::unix::fs::symlink(outside.path(), tmp.path().join("models/sub")).unwrap();
+        let err = download_with_resume_and_verify(&client, &base, tmp.path(), |_, _| {})
+            .await
+            .expect_err("symlink parent directory must be rejected");
+        assert!(err.to_string().to_lowercase().contains("symlink"));
+    }
+
+    // Final path symlink
+    {
+        let tmp = TempDir::new().expect("tempdir");
+        let target = tmp.path().join("target.bin");
+        tokio::fs::write(&target, b"no").await.unwrap();
+        tokio::fs::create_dir_all(tmp.path().join("models/sub"))
+            .await
+            .unwrap();
+        std::os::unix::fs::symlink(&target, tmp.path().join("models/sub/file.onnx")).unwrap();
+        let err = download_with_resume_and_verify(&client, &base, tmp.path(), |_, _| {})
+            .await
+            .expect_err("symlink final_path must be rejected");
+        assert!(err.to_string().to_lowercase().contains("symlink"));
+    }
+
+    // Quarantine path symlink
+    {
+        let tmp = TempDir::new().expect("tempdir");
+        let target = tmp.path().join("target.bin");
+        tokio::fs::write(&target, b"no").await.unwrap();
+        tokio::fs::create_dir_all(tmp.path().join("models/sub"))
+            .await
+            .unwrap();
+        std::os::unix::fs::symlink(&target, tmp.path().join("models/sub/file.onnx.quarantine"))
+            .unwrap();
+        let err = download_with_resume_and_verify(&client, &base, tmp.path(), |_, _| {})
+            .await
+            .expect_err("symlink quarantine_path must be rejected");
+        assert!(err.to_string().to_lowercase().contains("symlink"));
+    }
+}
+
+#[tokio::test]
+async fn load_manifest_from_path_validates_prefix_duplicates_and_schema() {
+    let tmp = TempDir::new().expect("tempdir");
+    let manifest_path = tmp.path().join("manifest.json");
+
+    assert!(validate_managed_dest_rel_path("boxing.sqlite").is_err());
+    assert!(validate_managed_dest_rel_path("runtime/ok.dll").is_ok());
+    assert!(validate_managed_dest_rel_path("models/ok.onnx").is_ok());
+
+    // Non-runtime/models destination path
+    let bad_prefix = json!({
+        "schema_version": 1,
+        "artifacts": [{
+            "id": "bad-dest",
+            "kind": "pose_model",
+            "version": "1.0.0",
+            "url": "",
+            "sha256": "",
+            "size_bytes": 0,
+            "dest_rel_path": "boxing.sqlite",
+            "license_note": "Apache-2.0",
+            "status": "placeholder"
+        }]
+    });
+    tokio::fs::write(&manifest_path, serde_json::to_vec(&bad_prefix).unwrap())
+        .await
+        .unwrap();
+    assert!(load_manifest_from_path(&manifest_path).is_err());
+
+    // Duplicate artifact IDs
+    let dup_ids = json!({
+        "schema_version": 1,
+        "artifacts": [
+            {
+                "id": "dup",
+                "kind": "pose_model",
+                "version": "1.0.0",
+                "url": "",
+                "sha256": "",
+                "size_bytes": 0,
+                "dest_rel_path": "models/a.onnx",
+                "license_note": "Apache-2.0",
+                "status": "placeholder"
+            },
+            {
+                "id": "dup",
+                "kind": "pose_model",
+                "version": "1.0.0",
+                "url": "",
+                "sha256": "",
+                "size_bytes": 0,
+                "dest_rel_path": "models/b.onnx",
+                "license_note": "Apache-2.0",
+                "status": "placeholder"
+            }
+        ]
+    });
+    tokio::fs::write(&manifest_path, serde_json::to_vec(&dup_ids).unwrap())
+        .await
+        .unwrap();
+    assert!(load_manifest_from_path(&manifest_path).is_err());
+
+    // Unexpected schema_version
+    let bad_schema = json!({
+        "schema_version": 99,
+        "artifacts": []
+    });
+    tokio::fs::write(&manifest_path, serde_json::to_vec(&bad_schema).unwrap())
+        .await
+        .unwrap();
+    assert!(load_manifest_from_path(&manifest_path).is_err());
+
+    // start_download also enforces runtime/ or models/ prefix even on programmatic RuntimeManifest
+    let manifest = RuntimeManifest {
+        schema_version: 1,
+        artifacts: vec![RuntimeArtifact {
+            id: "escape-db".to_string(),
+            kind: "pose_model".to_string(),
+            version: "1.0.0".to_string(),
+            url: "http://127.0.0.1:9/x".to_string(),
+            sha256: sha256_hex(b"ok"),
+            size_bytes: 2,
+            dest_rel_path: "boxing.sqlite".to_string(),
+            license_note: "Apache-2.0".to_string(),
+            status: Some("pinned".to_string()),
+            notes: None,
+        }],
+    };
+    let (_d, state) = make_test_state(manifest).await;
+    let app = build_router(state);
+    let (st, err) = send_json_request(
+        app,
+        "POST",
+        "/api/runtime/download",
+        Some(json!({ "artifact_id": "escape-db" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(err["code"], "INVALID_DEST_PATH");
 }

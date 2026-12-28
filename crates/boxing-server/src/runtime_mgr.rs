@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -18,7 +18,11 @@ use uuid::Uuid;
 use crate::jobs::{JobEvent, JobScheduler};
 
 const EMBEDDED_MANIFEST_JSON: &str = include_str!("../../../manifest/manifest.json");
+const SUPPORTED_SCHEMA_VERSION: u16 = 1;
 const HASH_BUF_SIZE: usize = 64 * 1024;
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_HTTP_REDIRECTS: usize = 10;
 const PROGRESS_EMIT_MIN_INTERVAL: Duration = Duration::from_millis(150);
 const PROGRESS_EMIT_MIN_BYTES: u64 = 512 * 1024;
 
@@ -64,7 +68,7 @@ impl RuntimeArtifact {
             && st != "manual_only"
             && validate_download_url(&self.url).is_ok()
             && normalize_and_validate_sha256(&self.sha256).is_ok()
-            && validate_dest_rel_path(&self.dest_rel_path).is_ok()
+            && validate_managed_dest_rel_path(&self.dest_rel_path).is_ok()
             && validate_artifact_id(&self.id).is_ok()
     }
 }
@@ -240,6 +244,27 @@ pub fn default_manifest() -> RuntimeManifest {
         .expect("embedded manifest/manifest.json must be valid JSON")
 }
 
+pub fn validate_manifest(manifest: &RuntimeManifest) -> Result<()> {
+    if manifest.schema_version != SUPPORTED_SCHEMA_VERSION {
+        return Err(RuntimeError::Manifest(format!(
+            "unsupported manifest schema_version {}; expected {SUPPORTED_SCHEMA_VERSION}",
+            manifest.schema_version
+        )));
+    }
+    let mut seen_ids = HashSet::with_capacity(manifest.artifacts.len());
+    for art in &manifest.artifacts {
+        validate_artifact_id(&art.id)?;
+        if !seen_ids.insert(art.id.as_str()) {
+            return Err(RuntimeError::Manifest(format!(
+                "duplicate artifact id '{}' in manifest",
+                art.id
+            )));
+        }
+        validate_managed_dest_rel_path(&art.dest_rel_path)?;
+    }
+    Ok(())
+}
+
 pub fn load_manifest_from_path(path: &Path) -> Result<RuntimeManifest> {
     let raw = std::fs::read_to_string(path).map_err(|e| {
         RuntimeError::Manifest(format!("failed to read {}: {e}", path.display()))
@@ -247,26 +272,58 @@ pub fn load_manifest_from_path(path: &Path) -> Result<RuntimeManifest> {
     let manifest: RuntimeManifest = serde_json::from_str(&raw).map_err(|e| {
         RuntimeError::Manifest(format!("failed to parse {}: {e}", path.display()))
     })?;
+    validate_manifest(&manifest)?;
     Ok(manifest)
 }
 
-pub fn default_http_client() -> Client {
+pub fn validate_redirect_url(previous: &[Url], target: &Url) -> std::result::Result<(), &'static str> {
+    if previous.len() >= MAX_HTTP_REDIRECTS {
+        return Err("too many redirects");
+    }
+    match target.scheme() {
+        "http" | "https" => {}
+        _ => return Err("redirect target scheme must be http or https"),
+    }
+    if target.host_str().is_none_or(str::is_empty) {
+        return Err("redirect target is missing a host");
+    }
+    if !target.username().is_empty() || target.password().is_some() {
+        return Err("redirect target must not contain embedded credentials");
+    }
+    if previous.iter().any(|p| p.scheme() == "https") && target.scheme() != "https" {
+        return Err("HTTPS to HTTP redirect downgrade is forbidden");
+    }
+    Ok(())
+}
+
+fn build_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        match validate_redirect_url(attempt.previous(), attempt.url()) {
+            Ok(()) => attempt.follow(),
+            Err(reason) => attempt.error(reason),
+        }
+    })
+}
+
+pub fn default_http_client() -> Result<Client> {
     Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::limited(10))
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .read_timeout(HTTP_READ_TIMEOUT)
+        .redirect(build_redirect_policy())
         .user_agent("KoreaBoxingAnalysis/0.1")
         .build()
-        .unwrap_or_else(|_| Client::new())
+        .map_err(|e| RuntimeError::Http(format!("failed to build HTTP client: {e}")))
 }
 
 impl RuntimeManager {
     pub fn new(data_dir: PathBuf, manifest: RuntimeManifest, scheduler: JobScheduler) -> Self {
+        let client = default_http_client().expect("default runtime HTTP client must build");
         Self {
             inner: Arc::new(RuntimeManagerInner {
                 data_dir,
                 manifest,
                 manifest_path: None,
-                client: default_http_client(),
+                client,
                 scheduler: Mutex::new(scheduler),
                 states: Mutex::new(HashMap::new()),
                 locks: Mutex::new(HashMap::new()),
@@ -356,7 +413,7 @@ impl RuntimeManager {
         for art in &self.inner.manifest.artifacts {
             let manifest_status = art.manifest_status().to_string();
             let downloadable = art.is_downloadable();
-            let valid_rel = validate_dest_rel_path(&art.dest_rel_path).is_ok();
+            let valid_rel = validate_managed_dest_rel_path(&art.dest_rel_path).is_ok();
 
             let (dest_path_buf, installed, installed_bytes, partial_bytes, quarantined) =
                 if valid_rel {
@@ -488,7 +545,7 @@ impl RuntimeManager {
             return Err(RuntimeError::ArtifactNotPinned(artifact.id));
         }
 
-        validate_dest_rel_path(&artifact.dest_rel_path)?;
+        validate_managed_dest_rel_path(&artifact.dest_rel_path)?;
         validate_download_url(&artifact.url)?;
         normalize_and_validate_sha256(&artifact.sha256)?;
 
@@ -530,6 +587,12 @@ impl RuntimeManager {
         let job_id_task = job_id.clone();
 
         tokio::spawn(async move {
+            let mut in_progress_guard = InProgressGuard {
+                inner: inner.clone(),
+                artifact_id: artifact_task.id.clone(),
+                job_id: job_id_task.clone(),
+                active: true,
+            };
             let _guard = lock.lock().await;
             let session_key = format!("runtime:{}", artifact_task.id);
             let scheduler = inner
@@ -620,6 +683,7 @@ impl RuntimeManager {
                             },
                         );
                     }
+                    in_progress_guard.disarm();
                     scheduler.emit_external_event(JobEvent {
                         job_id: job_id_task,
                         session_id: session_key,
@@ -653,6 +717,7 @@ impl RuntimeManager {
                             );
                         }
                     }
+                    in_progress_guard.disarm();
                     scheduler.emit_external_event(JobEvent {
                         job_id: job_id_task,
                         session_id: session_key,
@@ -670,6 +735,41 @@ impl RuntimeManager {
             artifact_id: artifact.id,
             dest_path,
         })
+    }
+}
+
+struct InProgressGuard {
+    inner: Arc<RuntimeManagerInner>,
+    artifact_id: String,
+    job_id: String,
+    active: bool,
+}
+
+impl InProgressGuard {
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for InProgressGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut states = self
+            .inner
+            .states
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(st) = states.get_mut(&self.artifact_id) {
+            if st.active_job_id.as_deref() == Some(self.job_id.as_str()) {
+                st.in_progress = false;
+                st.active_job_id = None;
+                if st.last_error.is_none() {
+                    st.last_error = Some("Download task terminated unexpectedly".to_string());
+                }
+            }
+        }
     }
 }
 
@@ -749,6 +849,17 @@ pub fn validate_dest_rel_path(raw: &str) -> Result<()> {
                 "destination filename must not end with .part or .quarantine".to_string(),
             ));
         }
+    }
+    Ok(())
+}
+
+/// Validates a manifest-managed destination path that must stay under `runtime/` or `models/`.
+pub fn validate_managed_dest_rel_path(raw: &str) -> Result<()> {
+    validate_dest_rel_path(raw)?;
+    if !(raw.starts_with("runtime/") || raw.starts_with("models/")) {
+        return Err(RuntimeError::InvalidDestPath(format!(
+            "managed artifact path '{raw}' must start with 'runtime/' or 'models/'"
+        )));
     }
     Ok(())
 }
@@ -1039,6 +1150,25 @@ async fn verify_and_promote(
         });
     }
 
+    ensure_not_symlink_if_exists(part_path).await?;
+    let sync_file = OpenOptions::new()
+        .write(true)
+        .open(part_path)
+        .await
+        .map_err(|e| {
+            RuntimeError::Io(format!(
+                "failed to open {} for sync_all: {e}",
+                part_path.display()
+            ))
+        })?;
+    sync_file.sync_all().await.map_err(|e| {
+        RuntimeError::Io(format!(
+            "failed to sync {} before promote: {e}",
+            part_path.display()
+        ))
+    })?;
+    drop(sync_file);
+
     ensure_not_symlink_if_exists(final_path).await?;
     tokio::fs::rename(part_path, final_path)
         .await
@@ -1325,4 +1455,68 @@ pub async fn download_with_resume_and_verify(
         &quarantine_path,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use boxing_coach::RoleModelCatalog;
+    use boxing_storage::{MemorySecretStore, StorageRepo};
+
+    #[tokio::test]
+    async fn in_progress_guard_clears_state_on_drop_and_respects_job_id() {
+        let repo = StorageRepo::open_sqlite(Path::new(":memory:"))
+            .await
+            .expect("sqlite");
+        let secrets = Arc::new(MemorySecretStore::new());
+        let catalog = Arc::new(RoleModelCatalog::from_entries(vec![]));
+        let scheduler = JobScheduler::new(repo, secrets, PathBuf::from("/tmp"), catalog);
+        let mgr = RuntimeManager::new(
+            PathBuf::from("/tmp"),
+            RuntimeManifest {
+                schema_version: 1,
+                artifacts: vec![],
+            },
+            scheduler,
+        );
+
+        {
+            let mut states = mgr.inner.states.lock().unwrap();
+            states.insert(
+                "model-a".to_string(),
+                ArtifactDownloadState {
+                    in_progress: true,
+                    active_job_id: Some("job-1".to_string()),
+                    downloaded_bytes: 10,
+                    total_bytes: 100,
+                    last_error: None,
+                },
+            );
+        }
+
+        // Guard for stale job ID must not clear active job-1.
+        {
+            let _stale = InProgressGuard {
+                inner: mgr.inner.clone(),
+                artifact_id: "model-a".to_string(),
+                job_id: "job-0".to_string(),
+                active: true,
+            };
+        }
+        assert!(mgr.inner.states.lock().unwrap()["model-a"].in_progress);
+
+        // Guard for matching job ID clears in_progress on unexpected drop/panic.
+        {
+            let _active = InProgressGuard {
+                inner: mgr.inner.clone(),
+                artifact_id: "model-a".to_string(),
+                job_id: "job-1".to_string(),
+                active: true,
+            };
+        }
+        let st = mgr.inner.states.lock().unwrap()["model-a"].clone();
+        assert!(!st.in_progress);
+        assert!(st.active_job_id.is_none());
+        assert!(st.last_error.is_some());
+    }
 }
