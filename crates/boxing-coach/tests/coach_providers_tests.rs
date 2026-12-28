@@ -622,6 +622,7 @@ async fn ollama_provider_sends_images_and_json_schema() {
     assert_eq!(payload["stream"], false);
     assert!(payload["format"].is_object(), "format must contain JSON schema object");
     assert!(payload["format"]["properties"]["corner"].is_object());
+    assert_eq!(payload["options"]["num_ctx"], 16384);
     assert!((payload["options"]["temperature"].as_f64().unwrap() - 0.35).abs() < 1e-4);
 
     let images = payload["messages"][1]["images"]
