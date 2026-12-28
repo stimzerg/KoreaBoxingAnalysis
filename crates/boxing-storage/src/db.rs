@@ -235,7 +235,8 @@ impl StorageRepo {
     /// Opens (or creates) a SQLite database in WAL mode with foreign keys enabled,
     /// runs schema migrations, and ensures default local tenant seeds exist.
     pub async fn open_sqlite(db_path: &Path) -> Result<Self> {
-        if db_path != Path::new(":memory:") {
+        let is_memory = db_path == Path::new(":memory:");
+        if !is_memory {
             if let Some(parent) = db_path.parent() {
                 if !parent.as_os_str().is_empty() {
                     fs::create_dir_all(parent)?;
@@ -250,8 +251,11 @@ impl StorageRepo {
             .foreign_keys(true)
             .busy_timeout(Duration::from_secs(5));
 
+        // Each `:memory:` SQLite connection creates an isolated empty database,
+        // so keep a single pooled connection so all queries share schema and seeds.
+        let max_connections = if is_memory { 1 } else { 5 };
         let pool = SqlitePoolOptions::new()
-            .max_connections(5)
+            .max_connections(max_connections)
             .connect_with(options)
             .await?;
 

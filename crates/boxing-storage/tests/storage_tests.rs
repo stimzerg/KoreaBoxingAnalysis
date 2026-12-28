@@ -631,3 +631,66 @@ async fn repository_crud_reports_and_calendar_summary() {
     assert_eq!(month[0].sessions[0].red_avg_score, Some(75.0));
     assert_eq!(month[0].sessions[0].blue_avg_score, Some(65.0));
 }
+
+#[tokio::test]
+async fn in_memory_sqlite_shares_schema_across_concurrent_queries() {
+    let repo = StorageRepo::open_sqlite(std::path::Path::new(":memory:"))
+        .await
+        .expect("open in-memory sqlite");
+
+    assert_eq!(repo.pool().options().get_max_connections(), 1);
+
+    // Run concurrent reads against the pool; with >1 connection on `:memory:`,
+    // SQLite would open fresh empty DBs missing the migrated schema and seeds.
+    let (r1, r2, r3, r4, r5, r6) = tokio::try_join!(
+        repo.list_boxer_profiles(),
+        repo.list_boxer_profiles(),
+        repo.list_boxer_profiles(),
+        repo.list_boxer_profiles(),
+        repo.list_boxer_profiles(),
+        repo.list_boxer_profiles(),
+    )
+    .expect("concurrent profile reads on :memory:");
+
+    for profiles in [r1, r2, r3, r4, r5, r6] {
+        assert!(profiles.iter().any(|p| p.id == DEFAULT_RED_PROFILE_ID));
+        assert!(profiles.iter().any(|p| p.id == DEFAULT_BLUE_PROFILE_ID));
+    }
+
+    // Verify writes are visible to subsequent queries on the same in-memory DB.
+    repo.create_session(&NewSession {
+        id: "mem-s1".to_string(),
+        video_path: "/videos/mem.mp4".to_string(),
+        proxy_path: None,
+        video_hash: None,
+        recorded_date: "2026-12-28".to_string(),
+        date_source: DateSource::Manual,
+        duration_ms: 60_000,
+        fps: 30.0,
+        width: 1280,
+        height: 720,
+        red_profile_id: Some(DEFAULT_RED_PROFILE_ID.to_string()),
+        blue_profile_id: Some(DEFAULT_BLUE_PROFILE_ID.to_string()),
+        red_display_name: None,
+        blue_display_name: None,
+        primary_corner: None,
+        ring_preset_id: None,
+        calibration_json: None,
+        pose_cache_path: None,
+        pose_model_id: None,
+        status: "registered".to_string(),
+    })
+    .await
+    .expect("create session on :memory:");
+
+    let (g1, g2, g3, g4) = tokio::try_join!(
+        repo.get_session("mem-s1"),
+        repo.get_session("mem-s1"),
+        repo.get_session("mem-s1"),
+        repo.get_session("mem-s1"),
+    )
+    .expect("concurrent session reads on :memory:");
+    for got in [g1, g2, g3, g4] {
+        assert_eq!(got.map(|s| s.id), Some("mem-s1".to_string()));
+    }
+}
