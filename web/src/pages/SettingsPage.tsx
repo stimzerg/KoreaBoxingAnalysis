@@ -68,9 +68,16 @@ const RECOACH_PROVIDER_OPTIONS: ReadonlyArray<{
   id: string;
   label: string;
   requiresConsent: boolean;
+  unsupportedReason?: string;
 }> = [
   { id: "ollama", label: "Google Gemma 4 (Ollama)", requiresConsent: false },
-  { id: "lmstudio", label: "LM Studio (로컬)", requiresConsent: false },
+  {
+    id: "lmstudio",
+    label: "LM Studio (미지원 — OpenAI-Compatible 사용)",
+    requiresConsent: false,
+    unsupportedReason:
+      "LM Studio 재코칭은 현재 직접 지원되지 않습니다. Ollama 또는 OpenAI-Compatible API를 사용하세요.",
+  },
   { id: "dory", label: "Dory2.0 4B (실험/텍스트 전용)", requiresConsent: false },
   { id: "claude", label: "Claude CLI (공식 로그인)", requiresConsent: true },
   { id: "codex", label: "Codex CLI (공식 로그인)", requiresConsent: true },
@@ -116,6 +123,7 @@ export function SettingsPage({
 
   // Experimental Dory2.0 4B state
   const [doryBinPath, setDoryBinPath] = useState("");
+  const [doryBaseUrl, setDoryBaseUrl] = useState("");
   const [doryLoopCount, setDoryLoopCount] = useState("1");
 
   // Cloud API key inputs (NEVER persisted to localStorage/sessionStorage, cleared immediately after PUT)
@@ -134,6 +142,15 @@ export function SettingsPage({
   // Download job tracking
   const [downloadJobByArtifact, setDownloadJobByArtifact] = useState<Record<string, string>>({});
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
+
+  const refreshRuntimeOnly = useCallback(async () => {
+    try {
+      const rtRes = await getRuntimeStatus();
+      setRuntime(rtRes);
+    } catch {
+      // Leave current runtime list intact on transient refresh failure
+    }
+  }, []);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -168,6 +185,7 @@ export function SettingsPage({
 
       const doryCfg = aiRes.configs.find((c) => c.id === "dory");
       if (doryCfg) {
+        setDoryBaseUrl(doryCfg.base_url ?? "");
         const params = safeParseJsonObject(doryCfg.default_params_json);
         if (typeof params.custom_llama_bin === "string") {
           setDoryBinPath(params.custom_llama_bin);
@@ -208,6 +226,7 @@ export function SettingsPage({
   const handleSaveGemma = async () => {
     setError(null);
     setNotice(null);
+    const existing = configs.find((c) => c.id === "ollama");
     const numCtx = Math.max(2048, Number.parseInt(gemmaNumCtx, 10) || 16384);
     const maxKeyframes = Math.max(1, Math.min(24, Number.parseInt(gemmaKeyframes, 10) || 8));
     try {
@@ -218,8 +237,8 @@ export function SettingsPage({
         default_model: gemmaModel.trim() || "gemma4:e4b",
         supports_vision: true,
         default_params_json: JSON.stringify({ num_ctx: numCtx, max_keyframes: maxKeyframes }),
-        enabled: true,
-        priority: 10,
+        enabled: existing?.enabled ?? true,
+        priority: existing?.priority ?? 10,
       });
       setConfigs((prev) => [...prev.filter((c) => c.id !== saved.id), saved]);
       setNotice("Google Gemma 4 (Ollama) 기본 설정을 저장했습니다.");
@@ -236,20 +255,22 @@ export function SettingsPage({
   const handleSaveDory = async () => {
     setError(null);
     setNotice(null);
+    const existing = configs.find((c) => c.id === "dory");
     const loopCount = Number.parseInt(doryLoopCount, 10);
     const validLoop = loopCount === 2 || loopCount === 4 ? loopCount : 1;
     try {
       const saved = await upsertAiProvider("dory", {
         provider_type: "LocalGguf",
         display_name: "NVIDIA Dory2.0 4B (실험/텍스트 전용)",
+        base_url: doryBaseUrl.trim() || undefined,
         default_model: "dory2.0-4b",
         supports_vision: false,
         default_params_json: JSON.stringify({
           custom_llama_bin: doryBinPath.trim(),
           loop_count: validLoop,
         }),
-        enabled: false,
-        priority: 40,
+        enabled: existing?.enabled ?? false,
+        priority: existing?.priority ?? 40,
       });
       setConfigs((prev) => [...prev.filter((c) => c.id !== saved.id), saved]);
       setNotice("Dory2.0 4B 실험 설정을 저장했습니다.");
@@ -269,6 +290,7 @@ export function SettingsPage({
   ) => {
     setError(null);
     setNotice(null);
+    const existing = configs.find((c) => c.id === id);
     const keyDraft = apiKeys[id] ?? "";
     const trimmedKey = keyDraft.trim();
     const baseUrl = (cloudBaseUrls[id] ?? "").trim();
@@ -287,8 +309,8 @@ export function SettingsPage({
         default_model: defaultModel || undefined,
         supports_vision: true,
         api_key: trimmedKey ? trimmedKey : undefined,
-        enabled: false,
-        priority: 50,
+        enabled: existing?.enabled ?? false,
+        priority: existing?.priority ?? 50,
       });
       // Immediately clear plaintext API key input state
       setApiKeys((prev) => ({ ...prev, [id]: "" }));
@@ -342,10 +364,15 @@ export function SettingsPage({
   );
   const consentBlocked =
     Boolean(selectedProviderMeta?.requiresConsent) && !cloudConsentGranted;
+  const unsupportedReason = selectedProviderMeta?.unsupportedReason ?? null;
 
   const handleRecoachSubmit = async () => {
     if (!selectedSessionId) {
       setError("재코칭할 세션을 선택하세요.");
+      return;
+    }
+    if (unsupportedReason) {
+      setError(unsupportedReason);
       return;
     }
     if (consentBlocked) {
@@ -581,6 +608,16 @@ export function SettingsPage({
                   onChange={(e) => setDoryBinPath(e.target.value)}
                 />
               </div>
+              <div className="field-group field-full">
+                <label htmlFor="dory-base-url">실행 중인 llama-server Base URL (선택)</label>
+                <input
+                  id="dory-base-url"
+                  type="text"
+                  placeholder="예: http://127.0.0.1:8080 (직접 실행 시 입력)"
+                  value={doryBaseUrl}
+                  onChange={(e) => setDoryBaseUrl(e.target.value)}
+                />
+              </div>
               <div className="field-group">
                 <label htmlFor="dory-loop">Loop 횟수</label>
                 <select
@@ -607,7 +644,13 @@ export function SettingsPage({
                 type="button"
                 className="btn btn-ghost btn-sm"
                 onClick={() =>
-                  void handleTest("dory", "dory", "LocalGguf", undefined, "dory2.0-4b")
+                  void handleTest(
+                    "dory",
+                    "dory",
+                    "LocalGguf",
+                    doryBaseUrl.trim() || undefined,
+                    "dory2.0-4b",
+                  )
                 }
               >
                 연결 테스트
@@ -812,6 +855,12 @@ export function SettingsPage({
               </div>
             </div>
 
+            {unsupportedReason ? (
+              <p className="inline-error" role="alert">
+                {unsupportedReason}
+              </p>
+            ) : null}
+
             {consentBlocked ? (
               <p className="inline-error" role="alert">
                 선택한 외부 CLI/클라우드 제공자를 사용하려면 위 &ldquo;외부 클라우드 전송 동의&rdquo;를 체크하세요.
@@ -822,7 +871,7 @@ export function SettingsPage({
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
-                disabled={recoachBusy || consentBlocked || !selectedSessionId}
+                disabled={recoachBusy || Boolean(unsupportedReason) || consentBlocked || !selectedSessionId}
                 onClick={() => void handleRecoachSubmit()}
               >
                 {recoachBusy ? "요청 중…" : "재코칭 실행"}
@@ -958,8 +1007,10 @@ export function SettingsPage({
                     {dlJobId ? (
                       <JobProgressBar
                         jobId={dlJobId}
+                        allowCancel={false}
+                        variant="download"
                         onComplete={() => {
-                          void loadData();
+                          void refreshRuntimeOnly();
                         }}
                       />
                     ) : null}

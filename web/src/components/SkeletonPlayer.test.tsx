@@ -1,7 +1,11 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { findNearestPoseFrame, SkeletonPlayer } from "./SkeletonPlayer";
+import {
+  computeContainedRect,
+  findNearestPoseFrame,
+  SkeletonPlayer,
+} from "./SkeletonPlayer";
 import type { PoseFrame } from "../types/api";
 
 function makePoseFrame(frameIdx: number, ptsMs: number): PoseFrame {
@@ -33,6 +37,34 @@ function makePoseFrame(frameIdx: number, ptsMs: number): PoseFrame {
     ],
   };
 }
+
+describe("computeContainedRect", () => {
+  it("computes exact pillarbox rect on wide desktop stage for 16:9, 4:3, and portrait media", () => {
+    const wide16x9 = computeContainedRect(1200, 540, 1920, 1080);
+    expect(wide16x9.height).toBeCloseTo(540);
+    expect(wide16x9.width).toBeCloseTo(960);
+    expect(wide16x9.left).toBeCloseTo(120);
+    expect(wide16x9.top).toBeCloseTo(0);
+
+    const fourByThree = computeContainedRect(800, 540, 640, 480);
+    expect(fourByThree.height).toBeCloseTo(540);
+    expect(fourByThree.width).toBeCloseTo(720);
+    expect(fourByThree.left).toBeCloseTo(40);
+    expect(fourByThree.top).toBeCloseTo(0);
+
+    const portrait = computeContainedRect(1200, 540, 1080, 1920);
+    expect(portrait.height).toBeCloseTo(540);
+    expect(portrait.width).toBeCloseTo(303.75);
+    expect(portrait.left).toBeCloseTo((1200 - 303.75) / 2);
+
+    // Letterbox (wide video inside tall stage)
+    const letterbox = computeContainedRect(600, 600, 1920, 1080);
+    expect(letterbox.width).toBeCloseTo(600);
+    expect(letterbox.height).toBeCloseTo(337.5);
+    expect(letterbox.left).toBeCloseTo(0);
+    expect(letterbox.top).toBeCloseTo(131.25);
+  });
+});
 
 describe("findNearestPoseFrame", () => {
   const frames = [
@@ -73,7 +105,7 @@ describe("SkeletonPlayer", () => {
     vi.unstubAllGlobals();
   });
 
-  it("syncs nearest pts_ms, changes speed 0.25x-1.5x, and steps 1 frame", async () => {
+  it("syncs nearest pts_ms, changes speed 0.25x-1.5x, and steps 1 frame via buttons and keyboard", async () => {
     const frames = [
       makePoseFrame(0, 0),
       makePoseFrame(1, 50),
@@ -125,6 +157,12 @@ describe("SkeletonPlayer", () => {
     expect(Math.round(video.currentTime * 1000)).toBe(48);
     expect(screen.getByTestId("active-pose-pts")).toHaveTextContent("50ms");
 
+    // Keyboard shortcuts ArrowRight / ArrowLeft
+    fireEvent.keyDown(window, { key: "ArrowRight" });
+    expect(Math.round(video.currentTime * 1000)).toBe(98);
+    fireEvent.keyDown(window, { key: "ArrowLeft" });
+    expect(Math.round(video.currentTime * 1000)).toBe(48);
+
     // Toggle skeleton overlay
     const toggleBtn = screen.getByRole("button", { name: /스켈레톤/ });
     expect(toggleBtn).toHaveAttribute("aria-pressed", "true");
@@ -132,13 +170,27 @@ describe("SkeletonPlayer", () => {
     expect(toggleBtn).toHaveAttribute("aria-pressed", "false");
   });
 
-  it("calls POST /api/sessions/:id/swap-corners and honors VIDEO_MISSING banner without crashing", async () => {
+  it("calls swap-corners with from_ms=0 or currentTimeMs when toggled, and honors VIDEO_MISSING banner", async () => {
     fetchMock
       .mockResolvedValueOnce(
         new Response(
           JSON.stringify({
             session_id: "sess-1",
             from_ms: 0,
+            rounds: [],
+            round_metrics: [],
+            key_events: [],
+            heatmap_grid_red: [],
+            heatmap_grid_blue: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            session_id: "sess-1",
+            from_ms: 2500,
             rounds: [],
             round_metrics: [],
             key_events: [],
@@ -163,7 +215,7 @@ describe("SkeletonPlayer", () => {
     render(
       <SkeletonPlayer
         sessionId="sess-1"
-        poses={[makePoseFrame(0, 0), makePoseFrame(1, 50)]}
+        poses={[makePoseFrame(0, 0), makePoseFrame(1, 2500)]}
         fps={20}
         durationMs={5000}
         onSwapCorners={onSwapCorners}
@@ -185,8 +237,27 @@ describe("SkeletonPlayer", () => {
       expect.objectContaining({ session_id: "sess-1", from_ms: 0 }),
     );
 
-    // Trigger video error -> VIDEO_MISSING banner shown while controls remain interactive
+    // Toggle 현재 시점 이후만 -> sends current video time
     const video = screen.getByTestId("skeleton-video") as HTMLVideoElement;
+    Object.defineProperty(video, "currentTime", {
+      value: 2.5,
+      writable: true,
+      configurable: true,
+    });
+    fireEvent.timeUpdate(video);
+    await user.click(screen.getByLabelText("현재 시점 이후만"));
+    await user.click(screen.getByRole("button", { name: /홍↔청/ }));
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/sessions/sess-1/swap-corners",
+        expect.objectContaining({
+          method: "POST",
+          body: JSON.stringify({ from_ms: 2500 }),
+        }),
+      );
+    });
+
+    // Trigger video error -> VIDEO_MISSING banner shown while controls remain interactive
     fireEvent.error(video);
 
     const alert = await screen.findByRole("alert");
@@ -195,13 +266,13 @@ describe("SkeletonPlayer", () => {
     expect(screen.getByRole("button", { name: "1프레임 →" })).toBeEnabled();
   });
 
-  it("executes imperative seekCommand at targetMs and playbackRate", () => {
+  it("executes immediate seekCommand when metadata loaded, and defers pending seek until loadedmetadata (clamped to durationMs)", () => {
     const { rerender } = render(
       <SkeletonPlayer
         sessionId="sess-1"
         poses={[makePoseFrame(0, 0), makePoseFrame(1, 1000), makePoseFrame(2, 3000)]}
         fps={30}
-        durationMs={10000}
+        durationMs={5000}
         seekCommand={null}
       />,
     );
@@ -212,19 +283,90 @@ describe("SkeletonPlayer", () => {
       writable: true,
       configurable: true,
     });
+    Object.defineProperty(video, "readyState", {
+      value: 0,
+      writable: true,
+      configurable: true,
+    });
 
+    // Before metadata loads: deferred and clamped to durationMs=5000
     rerender(
       <SkeletonPlayer
         sessionId="sess-1"
         poses={[makePoseFrame(0, 0), makePoseFrame(1, 1000), makePoseFrame(2, 3000)]}
         fps={30}
-        durationMs={10000}
-        seekCommand={{ targetMs: 3000, playbackRate: 0.5, seq: 1 }}
+        durationMs={5000}
+        seekCommand={{ targetMs: 8000, playbackRate: 0.5, seq: 1 }}
+      />,
+    );
+    expect(Math.round(video.currentTime * 1000)).toBe(0);
+
+    // Metadata arrives -> pending seek applied
+    Object.defineProperty(video, "readyState", { value: 1, writable: true, configurable: true });
+    fireEvent.loadedMetadata(video);
+    expect(Math.round(video.currentTime * 1000)).toBe(5000);
+    expect(video.playbackRate).toBe(0.5);
+
+    // Immediate seek once readyState >= 1
+    rerender(
+      <SkeletonPlayer
+        sessionId="sess-1"
+        poses={[makePoseFrame(0, 0), makePoseFrame(1, 1000), makePoseFrame(2, 3000)]}
+        fps={30}
+        durationMs={5000}
+        seekCommand={{ targetMs: 3000, playbackRate: 0.5, seq: 2 }}
       />,
     );
 
     expect(Math.round(video.currentTime * 1000)).toBe(3000);
     expect(video.playbackRate).toBe(0.5);
     expect(screen.getByTestId("active-pose-pts")).toHaveTextContent("3000ms");
+  });
+
+  it("aligns overlay canvas style to contained video rect when stage is letterboxed/pillarboxed", () => {
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
+      x: 0,
+      y: 0,
+      left: 0,
+      top: 0,
+      right: 1200,
+      bottom: 540,
+      width: 1200,
+      height: 540,
+      toJSON: () => ({}),
+    });
+
+    render(
+      <SkeletonPlayer
+        sessionId="sess-1"
+        poses={[makePoseFrame(0, 0)]}
+        headerWidth={1920}
+        headerHeight={1080}
+        fps={30}
+      />,
+    );
+
+    const canvas = screen.getByTestId("skeleton-canvas") as HTMLCanvasElement;
+    expect(canvas.style.width).toBe("960px");
+    expect(canvas.style.height).toBe("540px");
+    expect(canvas.style.left).toBe("120px");
+    expect(canvas.style.top).toBe("0px");
+  });
+
+  it("aborts in-flight video error probe when session URL changes", async () => {
+    let capturedSignal: AbortSignal | undefined;
+    fetchMock.mockImplementation((_url, init) => {
+      capturedSignal = init?.signal as AbortSignal | undefined;
+      return new Promise(() => {});
+    });
+
+    const { rerender } = render(
+      <SkeletonPlayer sessionId="sess-1" poses={[]} headerWidth={0} headerHeight={0} />,
+    );
+    fireEvent.error(screen.getByTestId("skeleton-video"));
+    expect(capturedSignal?.aborted).toBe(false);
+
+    rerender(<SkeletonPlayer sessionId="sess-2" poses={[]} headerWidth={0} headerHeight={0} />);
+    expect(capturedSignal?.aborted).toBe(true);
   });
 });

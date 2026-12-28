@@ -174,7 +174,7 @@ impl CoachProviderFactory for DefaultCoachProviderFactory {
         cloud_consent_granted: bool,
         configs: &[AiProviderConfigRow],
         secrets: &Arc<dyn SecretStore>,
-        _custom_dory_llama_bin: Option<&Path>,
+        custom_dory_llama_bin: Option<&Path>,
     ) -> std::result::Result<Option<Box<dyn CoachProvider>>, String> {
         let normalized_id = provider_id.map(str::trim).filter(|s| !s.is_empty());
         if matches!(normalized_id, Some("rule") | Some(RULE_COACH_PROVIDER_ID)) {
@@ -206,7 +206,7 @@ impl CoachProviderFactory for DefaultCoachProviderFactory {
                     "anthropic" => AiProviderType::Anthropic,
                     "openai" => AiProviderType::OpenAi,
                     "gemini" => AiProviderType::Gemini,
-                    "cli" | "claude" | "codex" => AiProviderType::Cli,
+                    "cli" | "claude" | "codex" | "gemini-cli" | "gemini_cli" => AiProviderType::Cli,
                     "rule" | RULE_COACH_PROVIDER_ID => return Ok(None),
                     other => {
                         return Err(format!("Unknown coaching provider '{other}'"));
@@ -230,12 +230,11 @@ impl CoachProviderFactory for DefaultCoachProviderFactory {
             .map(str::to_string)
             .or(default_model);
 
-        let num_ctx = extract_u32_param(inference_params, "num_ctx").or_else(|| {
-            params_json
-                .as_deref()
-                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-                .and_then(|val| extract_u32_param(Some(&val), "num_ctx"))
-        });
+        let parsed_cfg_params = params_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+        let num_ctx = extract_u32_param(inference_params, "num_ctx")
+            .or_else(|| extract_u32_param(parsed_cfg_params.as_ref(), "num_ctx"));
 
         match provider_type {
             AiProviderType::Rule => Ok(None),
@@ -275,11 +274,7 @@ impl CoachProviderFactory for DefaultCoachProviderFactory {
                 Ok(Some(Box::new(provider)))
             }
             AiProviderType::Cli => {
-                let tool = match id.to_ascii_lowercase().as_str() {
-                    "codex" => CliTool::Codex,
-                    "gemini" => CliTool::Gemini,
-                    _ => CliTool::Claude,
-                };
+                let tool = resolve_cli_tool(&id);
                 Ok(Some(Box::new(CliCoachProvider::new(
                     id,
                     tool,
@@ -289,25 +284,69 @@ impl CoachProviderFactory for DefaultCoachProviderFactory {
                 ))))
             }
             AiProviderType::ManagedLlama | AiProviderType::LocalGguf => {
-                let url = base_url.filter(|u| !u.trim().is_empty()).ok_or_else(|| {
-                    "Managed/local GGUF provider requires a running base_url".to_string()
-                })?;
-                let model = resolved_model.unwrap_or_else(|| "local-gguf".to_string());
-                let provider = ManagedLlamaServerProvider::from_base_url(
-                    id,
-                    url,
-                    model,
-                    supports_vision,
-                    None,
-                )
-                .map_err(|e| e.to_string())?;
-                Ok(Some(Box::new(provider)))
+                let loop_count = extract_u32_param(inference_params, "loop_count")
+                    .or_else(|| extract_u32_param(parsed_cfg_params.as_ref(), "loop_count"))
+                    .map(|n| u8::try_from(n).map_err(|_| format!("Invalid loop_count {n}; expected 1, 2, or 4")))
+                    .transpose()?;
+                if let Some(lc) = loop_count {
+                    boxing_coach::validate_dory_loop_count(lc).map_err(|e| e.to_string())?;
+                }
+                let effective_loop_count = if provider_type == AiProviderType::LocalGguf {
+                    loop_count.or(Some(1))
+                } else {
+                    loop_count
+                };
+                let effective_vision = supports_vision && effective_loop_count.is_none();
+
+                let cfg_bin = extract_str_param(inference_params, "custom_llama_bin")
+                    .or_else(|| extract_str_param(inference_params, "custom_dory_llama_bin"))
+                    .or_else(|| extract_str_param(parsed_cfg_params.as_ref(), "custom_llama_bin"))
+                    .or_else(|| extract_str_param(parsed_cfg_params.as_ref(), "custom_dory_llama_bin"))
+                    .map(PathBuf::from);
+                let resolved_bin = cfg_bin.as_deref().or(custom_dory_llama_bin);
+
+                if let Some(url) = base_url.filter(|u| !u.trim().is_empty()) {
+                    let model = resolved_model.unwrap_or_else(|| "dory2.0-4b".to_string());
+                    let provider = ManagedLlamaServerProvider::from_base_url(
+                        id,
+                        url,
+                        model,
+                        effective_vision,
+                        effective_loop_count,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    return Ok(Some(Box::new(provider)));
+                }
+
+                match resolved_bin {
+                    Some(bin) if !bin.is_file() => Err(format!(
+                        "Configured llama-server binary does not exist: {}",
+                        bin.display()
+                    )),
+                    Some(bin) => Err(format!(
+                        "llama-server binary '{}' found (loop_count={}), but a running base_url endpoint is required in sync provider factory mode",
+                        bin.display(),
+                        effective_loop_count.unwrap_or(1)
+                    )),
+                    None => Err(
+                        "Dory2.0/local GGUF provider requires either a running base_url or a valid custom_llama_bin path"
+                            .to_string(),
+                    ),
+                }
             }
             AiProviderType::LmStudio => Err(
-                "LM Studio provider adapter requires OpenAI-compatible base_url configuration"
+                "LM Studio recoach is not supported directly; use Ollama or OpenAI-Compatible provider"
                     .to_string(),
             ),
         }
+    }
+}
+
+fn resolve_cli_tool(id: &str) -> CliTool {
+    match id.to_ascii_lowercase().as_str() {
+        "codex" => CliTool::Codex,
+        "gemini" | "gemini-cli" | "gemini_cli" => CliTool::Gemini,
+        _ => CliTool::Claude,
     }
 }
 
@@ -316,6 +355,39 @@ fn extract_u32_param(params: Option<&Value>, key: &str) -> Option<u32> {
         .and_then(|v| v.get(key))
         .and_then(Value::as_u64)
         .and_then(|n| u32::try_from(n).ok())
+}
+
+fn extract_str_param(params: Option<&Value>, key: &str) -> Option<String> {
+    params
+        .and_then(|v| v.get(key))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn resolve_max_keyframes(
+    inference_params: Option<&Value>,
+    configs: &[AiProviderConfigRow],
+    provider_id: Option<&str>,
+) -> usize {
+    let from_req = extract_u32_param(inference_params, "max_keyframes");
+    let from_cfg = if from_req.is_some() {
+        None
+    } else {
+        let normalized_id = provider_id.map(str::trim).filter(|s| !s.is_empty());
+        let selected_cfg = match normalized_id {
+            Some(pid) => configs.iter().find(|c| c.id == pid),
+            None => configs.iter().find(|c| c.enabled),
+        };
+        selected_cfg
+            .and_then(|c| serde_json::from_str::<Value>(&c.default_params_json).ok())
+            .and_then(|v| extract_u32_param(Some(&v), "max_keyframes"))
+    };
+    from_req
+        .or(from_cfg)
+        .map(|n| (n as usize).clamp(1, 24))
+        .unwrap_or(MAX_KEYFRAMES_TOTAL)
 }
 
 struct DefaultMediaPipeline;
@@ -1704,7 +1776,13 @@ async fn run_analyze_job(
         .join("keyframes")
         .join(safe_path_segment(&session_id));
 
-    for ev_idx in select_keyframe_events(&key_events, MAX_KEYFRAMES_TOTAL) {
+    let analyze_configs = ctx.repo.list_ai_provider_configs().await.unwrap_or_default();
+    let max_keyframes = resolve_max_keyframes(
+        opts.inference_params.as_ref(),
+        &analyze_configs,
+        opts.provider_id.as_deref(),
+    );
+    for ev_idx in select_keyframe_events(&key_events, max_keyframes) {
         if token.is_cancelled() {
             finish_job(
                 &ctx,
@@ -2052,7 +2130,13 @@ async fn run_recoach_job(
     let mut red_jpegs = Vec::new();
     let mut blue_jpegs = Vec::new();
     let keyframes_dir = ctx.data_dir.join("keyframes");
-    for ev_idx in select_keyframe_events(&key_events, MAX_KEYFRAMES_TOTAL) {
+    let recoach_configs = ctx.repo.list_ai_provider_configs().await.unwrap_or_default();
+    let max_keyframes = resolve_max_keyframes(
+        inference_params.as_ref(),
+        &recoach_configs,
+        provider_id.as_deref(),
+    );
+    for ev_idx in select_keyframe_events(&key_events, max_keyframes) {
         if let Some(path_str) = key_events[ev_idx].keyframe_path.as_deref() {
             if validate_no_parent_traversal(path_str, "INVALID_KEYFRAME_PATH").is_err() {
                 continue;
@@ -2506,3 +2590,163 @@ pub async fn grade_previous_missions_for_session(
     }
     Ok(updates.len() as u32)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use boxing_storage::MemorySecretStore;
+
+    fn sample_cfg(
+        id: &str,
+        provider_type: AiProviderType,
+        base_url: Option<&str>,
+        default_params_json: &str,
+        supports_vision: bool,
+    ) -> AiProviderConfigRow {
+        AiProviderConfigRow {
+            id: id.to_string(),
+            tenant_id: "local".to_string(),
+            provider_type,
+            display_name: id.to_string(),
+            base_url: base_url.map(str::to_string),
+            default_model: None,
+            supports_vision,
+            default_params_json: default_params_json.to_string(),
+            secret_ref: None,
+            enabled: false,
+            priority: 50,
+            updated_at: "2026-12-28T00:00:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn resolve_cli_tool_maps_gemini_cli_without_affecting_cloud_gemini() {
+        assert_eq!(resolve_cli_tool("gemini-cli"), CliTool::Gemini);
+        assert_eq!(resolve_cli_tool("gemini_cli"), CliTool::Gemini);
+        assert_eq!(resolve_cli_tool("gemini"), CliTool::Gemini);
+        assert_eq!(resolve_cli_tool("codex"), CliTool::Codex);
+        assert_eq!(resolve_cli_tool("claude"), CliTool::Claude);
+
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let cli_provider = DefaultCoachProviderFactory
+            .create(Some("gemini-cli"), None, None, true, &[], &secrets, None)
+            .expect("gemini-cli should succeed")
+            .expect("gemini-cli should return a provider");
+        assert_eq!(cli_provider.provider_type(), AiProviderType::Cli);
+        assert_eq!(cli_provider.id(), "gemini-cli");
+
+        let cloud_provider = DefaultCoachProviderFactory
+            .create(Some("gemini"), None, None, true, &[], &secrets, None)
+            .expect("gemini cloud should succeed")
+            .expect("gemini cloud should return a provider");
+        assert_eq!(cloud_provider.provider_type(), AiProviderType::Gemini);
+    }
+
+    #[test]
+    fn dory_provider_validates_loop_count_and_custom_llama_bin() {
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+
+        // Invalid loop_count rejected
+        let bad_loop = sample_cfg(
+            "dory",
+            AiProviderType::LocalGguf,
+            Some("http://127.0.0.1:8080"),
+            r#"{"loop_count":3}"#,
+            true,
+        );
+        let err = DefaultCoachProviderFactory
+            .create(Some("dory"), None, None, false, &[bad_loop], &secrets, None)
+            .err()
+            .expect("loop_count 3 must fail");
+        assert!(err.contains("loop_count"));
+
+        // Valid base_url + loop_count forces text-only LocalGguf provider
+        let valid_url = sample_cfg(
+            "dory",
+            AiProviderType::LocalGguf,
+            Some("http://127.0.0.1:8080"),
+            r#"{"loop_count":2}"#,
+            true,
+        );
+        let prov = DefaultCoachProviderFactory
+            .create(Some("dory"), None, None, false, &[valid_url], &secrets, None)
+            .expect("dory with base_url and loop_count=2 should succeed")
+            .expect("dory provider expected");
+        assert_eq!(prov.provider_type(), AiProviderType::LocalGguf);
+        assert!(!prov.supports_vision());
+
+        // Missing binary path without base_url gives distinct error
+        let missing_bin = sample_cfg(
+            "dory",
+            AiProviderType::LocalGguf,
+            None,
+            r#"{"custom_llama_bin":"/nonexistent/llama-server-dory","loop_count":4}"#,
+            false,
+        );
+        let err2 = DefaultCoachProviderFactory
+            .create(
+                Some("dory"),
+                None,
+                None,
+                false,
+                &[missing_bin],
+                &secrets,
+                None,
+            )
+            .err()
+            .expect("nonexistent binary must fail");
+        assert!(err2.contains("does not exist"));
+
+        // Existing file binary path without base_url reports found + loop_count + base_url hint
+        let tmp = tempfile::NamedTempFile::new().expect("temp file");
+        let existing_cfg = sample_cfg(
+            "dory",
+            AiProviderType::LocalGguf,
+            None,
+            &format!(
+                r#"{{"custom_llama_bin":"{}","loop_count":4}}"#,
+                tmp.path().display()
+            ),
+            false,
+        );
+        let err3 = DefaultCoachProviderFactory
+            .create(
+                Some("dory"),
+                None,
+                None,
+                false,
+                &[existing_cfg],
+                &secrets,
+                None,
+            )
+            .err()
+            .expect("binary without running endpoint must explain base_url requirement");
+        assert!(err3.contains("loop_count=4"));
+        assert!(err3.contains("base_url"));
+    }
+
+    #[test]
+    fn resolve_max_keyframes_reads_request_or_config_and_clamps() {
+        let cfgs = vec![sample_cfg(
+            "ollama",
+            AiProviderType::Ollama,
+            Some("http://127.0.0.1:11434"),
+            r#"{"max_keyframes":10}"#,
+            true,
+        )];
+        assert_eq!(resolve_max_keyframes(None, &cfgs, Some("ollama")), 10);
+        assert_eq!(
+            resolve_max_keyframes(Some(&serde_json::json!({"max_keyframes": 99})), &cfgs, Some("ollama")),
+            24
+        );
+        assert_eq!(
+            resolve_max_keyframes(Some(&serde_json::json!({"max_keyframes": 0})), &cfgs, Some("ollama")),
+            1
+        );
+        assert_eq!(
+            resolve_max_keyframes(None, &[], Some("ollama")),
+            MAX_KEYFRAMES_TOTAL
+        );
+    }
+}
+

@@ -106,6 +106,70 @@ export function computeHeatmapGridsFromPoses(
   return { red, blue };
 }
 
+function avgDefined(values: Array<number | undefined>): number {
+  const valid = values.filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+  if (valid.length === 0) return 0;
+  return valid.reduce((sum, v) => sum + v, 0) / valid.length;
+}
+
+function averageScoreBreakdowns(items: RoundMetrics[]): RoundMetrics["score_breakdown"] {
+  const offenseItems = items
+    .map((m) => m.score_breakdown?.offense)
+    .filter((o): o is NonNullable<typeof o> => Boolean(o));
+  const defenseItems = items
+    .map((m) => m.score_breakdown?.defense)
+    .filter((d): d is NonNullable<typeof d> => Boolean(d));
+  const hasData = items.some((m) => m.score_breakdown?.has_data === true);
+  const firstWithWeights = items.find((m) => m.score_breakdown?.total_weights);
+
+  if (offenseItems.length === 0 && defenseItems.length === 0) {
+    return hasData ? { has_data: true } : {};
+  }
+
+  return {
+    has_data: hasData || offenseItems.length > 0 || defenseItems.length > 0,
+    ...(offenseItems.length > 0
+      ? {
+          offense: {
+            near_exchange_norm: avgDefined(offenseItems.map((o) => o.near_exchange_norm)),
+            diversity_entropy: avgDefined(offenseItems.map((o) => o.diversity_entropy)),
+            activity_rate_norm: avgDefined(offenseItems.map((o) => o.activity_rate_norm)),
+            speed_recoil_norm: avgDefined(offenseItems.map((o) => o.speed_recoil_norm)),
+            ring_control_norm: avgDefined(offenseItems.map((o) => o.ring_control_norm)),
+            speed_norm: avgDefined(offenseItems.map((o) => o.speed_norm)),
+            recoil_norm: avgDefined(offenseItems.map((o) => o.recoil_norm)),
+            weights: offenseItems[0]!.weights,
+            score: avgDefined(offenseItems.map((o) => o.score)),
+          },
+        }
+      : {}),
+    ...(defenseItems.length > 0
+      ? {
+          defense: {
+            guard_keep_pct: avgDefined(defenseItems.map((d) => d.guard_keep_pct)),
+            evasion_norm: avgDefined(defenseItems.map((d) => d.evasion_norm)),
+            exposure_pct: avgDefined(defenseItems.map((d) => d.exposure_pct)),
+            corner_trapped_pct: avgDefined(defenseItems.map((d) => d.corner_trapped_pct)),
+            guard_eval_frames: defenseItems.reduce(
+              (sum, d) => sum + (d.guard_eval_frames ?? 0),
+              0,
+            ),
+            exposure_eval_frames: defenseItems.reduce(
+              (sum, d) => sum + (d.exposure_eval_frames ?? 0),
+              0,
+            ),
+            weights: defenseItems[0]!.weights,
+            score: avgDefined(defenseItems.map((d) => d.score)),
+          },
+        }
+      : {}),
+    ...(firstWithWeights?.score_breakdown?.total_weights
+      ? { total_weights: firstWithWeights.score_breakdown.total_weights }
+      : {}),
+    total_score: avgDefined(items.map((m) => m.total_score)),
+  };
+}
+
 function aggregateCornerMetrics(
   items: RoundMetrics[],
   corner: Corner,
@@ -154,7 +218,7 @@ function aggregateCornerMetrics(
     offense_score: avg((m) => m.offense_score),
     defense_score: avg((m) => m.defense_score),
     total_score: avg((m) => m.total_score),
-    score_breakdown: last?.score_breakdown ?? {},
+    score_breakdown: averageScoreBreakdowns(filtered),
     confidence: first.confidence,
   };
 }
@@ -522,15 +586,40 @@ export function MetricsPanel({
     [activeMetrics],
   );
 
+  const selectedRound = useMemo(
+    () =>
+      selectedRoundId === "all"
+        ? null
+        : (rounds.find((r) => r.id === selectedRoundId) ?? null),
+    [rounds, selectedRoundId],
+  );
+
   const resolvedHeatmaps = useMemo(() => {
-    if (hasGridData(heatmapRed) || hasGridData(heatmapBlue)) {
+    const serverProvided = hasGridData(heatmapRed) || hasGridData(heatmapBlue);
+    if (selectedRound && poses.length > 0) {
+      const roundPoses = poses.filter(
+        (f) => f.pts_ms >= selectedRound.start_ms && f.pts_ms <= selectedRound.end_ms,
+      );
+      const grids = computeHeatmapGridsFromPoses(roundPoses, calibration);
+      return {
+        ...grids,
+        scopeLabel: `${selectedRound.round_number}R 포즈 기준`,
+      };
+    }
+    if (serverProvided) {
       return {
         red: heatmapRed ?? emptyGrid(),
         blue: heatmapBlue ?? emptyGrid(),
+        scopeLabel: "전체 세션 서버 집계 기준",
       };
     }
-    return computeHeatmapGridsFromPoses(poses, calibration);
-  }, [calibration, heatmapBlue, heatmapRed, poses]);
+    return {
+      ...computeHeatmapGridsFromPoses(poses, calibration),
+      scopeLabel: selectedRound
+        ? `전체 세션 포즈 기준 (${selectedRound.round_number}R 구간 데이터 없음)`
+        : "전체 세션 포즈 기준",
+    };
+  }, [calibration, heatmapBlue, heatmapRed, poses, selectedRound]);
 
   return (
     <section className="panel-card metrics-panel-card" aria-label="홍·청 대칭 지표">
@@ -586,6 +675,9 @@ export function MetricsPanel({
         />
       </div>
 
+      <p className="muted-text" style={{ margin: "0.75rem 0 0" }} data-testid="heatmap-scope-note">
+        링 컨트롤 히트맵: {resolvedHeatmaps.scopeLabel}
+      </p>
       <div className="metrics-visuals-grid">
         <HeatmapGrid
           grid={resolvedHeatmaps.red}

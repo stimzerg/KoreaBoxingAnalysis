@@ -1,7 +1,29 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SettingsPage } from "./SettingsPage";
+import type { JobEvent } from "../types/api";
+
+class MockWebSocket {
+  static instances: MockWebSocket[] = [];
+  url: string;
+  onopen: ((ev: Event) => void) | null = null;
+  onmessage: ((ev: MessageEvent) => void) | null = null;
+  onerror: ((ev: Event) => void) | null = null;
+  onclose: ((ev: CloseEvent) => void) | null = null;
+  close = vi.fn();
+
+  constructor(url: string) {
+    this.url = url;
+    MockWebSocket.instances.push(this);
+  }
+
+  emit(event: JobEvent) {
+    act(() => {
+      this.onmessage?.(new MessageEvent("message", { data: JSON.stringify(event) }));
+    });
+  }
+}
 
 const MOCK_PROVIDERS = {
   discovered: [
@@ -66,7 +88,21 @@ const MOCK_PROVIDERS = {
       has_api_key: false,
       secret_ref: null,
       enabled: true,
-      priority: 10,
+      priority: 15,
+      updated_at: "2026-12-28T10:00:00Z",
+    },
+    {
+      id: "anthropic",
+      provider_type: "Anthropic",
+      display_name: "Anthropic API",
+      base_url: null,
+      default_model: "claude-sonnet-4-20250514",
+      supports_vision: true,
+      default_params_json: "{}",
+      has_api_key: false,
+      secret_ref: null,
+      enabled: true,
+      priority: 25,
       updated_at: "2026-12-28T10:00:00Z",
     },
   ],
@@ -158,20 +194,28 @@ describe("SettingsPage", () => {
   const fetchMock = vi.fn<typeof fetch>();
 
   beforeEach(() => {
+    MockWebSocket.instances = [];
     fetchMock.mockReset();
     localStorage.clear();
     sessionStorage.clear();
     vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("WebSocket", MockWebSocket as unknown as typeof WebSocket);
   });
 
   afterEach(() => {
     vi.unstubAllGlobals();
   });
 
-  it("renders Gemma 4 default, Dory2.0 path+loop controls, CLI consent gate, clears API key after PUT, and disables placeholder download", async () => {
+  it("renders Gemma 4 default, Dory2.0 path+loop+baseUrl, preserves enabled/priority on PUT, tests connection, gates consent & lmstudio, recoaches gemini-cli, and downloads without cancel button", async () => {
+    let providerGetCalls = 0;
+    let runtimeGetCalls = 0;
+    const putBodies: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const recoachBodies: Array<Record<string, unknown>> = [];
+
     fetchMock.mockImplementation((input, init) => {
       const url = typeof input === "string" ? input : input.toString();
       if (url === "/api/ai/providers") {
+        providerGetCalls += 1;
         return Promise.resolve(
           new Response(JSON.stringify(MOCK_PROVIDERS), {
             status: 200,
@@ -180,6 +224,7 @@ describe("SettingsPage", () => {
         );
       }
       if (url === "/api/runtime/status") {
+        runtimeGetCalls += 1;
         return Promise.resolve(
           new Response(JSON.stringify(MOCK_RUNTIME), {
             status: 200,
@@ -187,7 +232,7 @@ describe("SettingsPage", () => {
           }),
         );
       }
-      if (url.startsWith("/api/sessions")) {
+      if (url.startsWith("/api/sessions") && (!init?.method || init.method === "GET")) {
         return Promise.resolve(
           new Response(
             JSON.stringify([
@@ -221,24 +266,63 @@ describe("SettingsPage", () => {
           ),
         );
       }
-      if (url === "/api/ai/providers/anthropic" && init?.method === "PUT") {
+      if (url.startsWith("/api/ai/providers/") && init?.method === "PUT") {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        putBodies.push({ url, body });
+        const id = url.split("/").pop() ?? "unknown";
         return Promise.resolve(
           new Response(
             JSON.stringify({
-              id: "anthropic",
-              provider_type: "Anthropic",
-              display_name: "Anthropic API",
-              base_url: null,
-              default_model: "claude-sonnet-4-20250514",
-              supports_vision: true,
-              default_params_json: "{}",
-              has_api_key: true,
-              secret_ref: "anthropic",
-              enabled: true,
-              priority: 50,
+              id,
+              provider_type: body.provider_type ?? "Anthropic",
+              display_name: body.display_name ?? id,
+              base_url: body.base_url ?? null,
+              default_model: body.default_model ?? null,
+              supports_vision: body.supports_vision ?? true,
+              default_params_json: body.default_params_json ?? "{}",
+              has_api_key: Boolean(body.api_key) || id === "anthropic",
+              secret_ref: id === "anthropic" ? "anthropic" : null,
+              enabled: body.enabled ?? false,
+              priority: body.priority ?? 50,
               updated_at: "2026-12-28T10:05:00Z",
             }),
             { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url === "/api/ai/providers/test" && init?.method === "POST") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              ok: true,
+              provider_id: "ollama",
+              provider_type: "Ollama",
+              status: "running",
+              message: "Connected (2 models)",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url === "/api/sessions/sess-1/recoach" && init?.method === "POST") {
+        recoachBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ job_id: "recoach-1", session_id: "sess-1", stage: "Queued" }),
+            { status: 202, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url === "/api/runtime/download" && init?.method === "POST") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              job_id: "dl-1",
+              artifact_id: "yolo26n-pose",
+              status: "downloading",
+              dest_path: "/data/models/pose/yolo26n-pose.onnx",
+            }),
+            { status: 202, headers: { "Content-Type": "application/json" } },
           ),
         );
       }
@@ -253,48 +337,116 @@ describe("SettingsPage", () => {
     const user = userEvent.setup();
     render(<SettingsPage />);
 
-    // Primary Gemma 4 & auto-detected providers
+    // Primary Gemma 4 save preserves existing priority=15 and enabled=true
     expect(await screen.findByText(/기본 로컬 AI: Google Gemma 4/)).toBeInTheDocument();
-    expect(screen.getAllByText(/gemma4:e4b/).length).toBeGreaterThanOrEqual(1);
-    expect(screen.getAllByText(/12B 자동 권장/).length).toBeGreaterThanOrEqual(1);
+    await user.click(screen.getByRole("button", { name: "Gemma 4 설정 저장" }));
+    await waitFor(() => {
+      expect(putBodies.some((p) => p.url === "/api/ai/providers/ollama")).toBe(true);
+    });
+    const gemmaPut = putBodies.find((p) => p.url === "/api/ai/providers/ollama")!.body;
+    expect(gemmaPut.priority).toBe(15);
+    expect(gemmaPut.enabled).toBe(true);
+    expect(JSON.parse(String(gemmaPut.default_params_json))).toEqual({
+      num_ctx: 16384,
+      max_keyframes: 8,
+    });
 
-    // Experimental Dory2.0 4B text-only panel
+    // Connection test
+    const testBtns = screen.getAllByRole("button", { name: "연결 테스트" });
+    await user.click(testBtns[0]!);
+    expect(await screen.findByText(/실행 중: Connected \(2 models\)/)).toBeInTheDocument();
+
+    // Experimental Dory2.0 4B text-only panel + base_url + loop_count
     expect(screen.getByRole("heading", { name: /NVIDIA Dory2\.0 4B/ })).toBeInTheDocument();
     expect(screen.getAllByText(/실험적 \/ 텍스트 전용/).length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByLabelText(/llama\.cpp#32766/)).toBeInTheDocument();
-    expect(screen.getByLabelText(/Loop 횟수/)).toHaveValue("1");
+    const doryBin = screen.getByLabelText(/llama\.cpp#32766/);
+    await user.type(doryBin, "/opt/llama/llama-server");
+    await user.type(screen.getByLabelText(/실행 중인 llama-server Base URL/), "http://127.0.0.1:8080");
     await user.selectOptions(screen.getByLabelText(/Loop 횟수/), "4");
-    expect(screen.getByLabelText(/Loop 횟수/)).toHaveValue("4");
+    await user.click(screen.getByRole("button", { name: "Dory2.0 설정 저장" }));
+    await waitFor(() => {
+      expect(putBodies.some((p) => p.url === "/api/ai/providers/dory")).toBe(true);
+    });
+    const doryPut = putBodies.find((p) => p.url === "/api/ai/providers/dory")!.body;
+    expect(doryPut.base_url).toBe("http://127.0.0.1:8080");
+    expect(JSON.parse(String(doryPut.default_params_json))).toEqual({
+      custom_llama_bin: "/opt/llama/llama-server",
+      loop_count: 4,
+    });
 
-    // CLI consent gate disables cloud/CLI recoach until checked
-    await user.selectOptions(screen.getByLabelText("재코칭 제공자"), "claude");
+    // LmStudio recoach disabled with clear notice
+    await user.selectOptions(screen.getByLabelText("재코칭 제공자"), "lmstudio");
+    expect(screen.getByRole("button", { name: "재코칭 실행" })).toBeDisabled();
+    expect(screen.getByText(/LM Studio 재코칭은 현재 직접 지원되지 않습니다/)).toBeInTheDocument();
+
+    // gemini-cli gated by consent and sends provider_id="gemini-cli"
+    await user.selectOptions(screen.getByLabelText("재코칭 제공자"), "gemini-cli");
     const recoachBtn = screen.getByRole("button", { name: "재코칭 실행" });
     expect(recoachBtn).toBeDisabled();
     await user.click(screen.getByLabelText(/외부 클라우드 전송 동의/));
     expect(recoachBtn).toBeEnabled();
+    await user.click(recoachBtn);
+    await waitFor(() => expect(recoachBodies).toHaveLength(1));
+    expect(recoachBodies[0]?.provider_id).toBe("gemini-cli");
+    expect(recoachBodies[0]?.cloud_consent_granted).toBe(true);
 
-    // API key input clears after save and never touches localStorage/sessionStorage
+    // API key input sends top-level api_key, preserves enabled=true/priority=25, clears input, never touches storage
     const keyInput = screen.getByLabelText("Anthropic API 키") as HTMLInputElement;
     await user.type(keyInput, "sk-ant-secret-12345");
     await user.click(screen.getByRole("button", { name: "Anthropic 키 저장" }));
-
     await waitFor(() => {
-      expect(fetchMock).toHaveBeenCalledWith(
-        "/api/ai/providers/anthropic",
-        expect.objectContaining({
-          method: "PUT",
-        }),
-      );
+      expect(putBodies.filter((p) => p.url === "/api/ai/providers/anthropic")).toHaveLength(1);
     });
+    const antPut1 = putBodies.find((p) => p.url === "/api/ai/providers/anthropic")!.body;
+    expect(antPut1.api_key).toBe("sk-ant-secret-12345");
+    expect(antPut1.enabled).toBe(true);
+    expect(antPut1.priority).toBe(25);
+    expect(String(antPut1.default_params_json ?? "{}")).not.toContain("sk-ant-secret");
     expect(keyInput.value).toBe("");
     expect(localStorage.length).toBe(0);
     expect(sessionStorage.length).toBe(0);
     expect(screen.getByText(/OS Keyring 저장됨/)).toBeInTheDocument();
+
+    // Saving again with empty key omits api_key (does not clear existing secret)
+    await user.click(screen.getByRole("button", { name: "Anthropic 키 저장" }));
+    await waitFor(() => {
+      expect(putBodies.filter((p) => p.url === "/api/ai/providers/anthropic")).toHaveLength(2);
+    });
+    const antPut2 = putBodies.filter((p) => p.url === "/api/ai/providers/anthropic")[1]!.body;
+    expect("api_key" in antPut2).toBe(false);
+
+    // Dirty edit before runtime download completes must NOT be clobbered
+    await user.clear(doryBin);
+    await user.type(doryBin, "/dirty/unsaved/path");
 
     // Runtime & model manager badges & disabled placeholder/manual_only downloads
     expect(screen.getByTestId("runtime-dl-gemma4-e4b")).toBeDisabled();
     expect(screen.getByTestId("runtime-dl-dory2.0-4b")).toBeDisabled();
     expect(screen.getByTestId("runtime-dl-yolo26n-pose")).toBeEnabled();
     expect(screen.getByText(/OpenMDW-1\.1/)).toBeInTheDocument();
+
+    // Start pinned download -> download progress bar hides cancel button & uses download wording
+    const beforeProviders = providerGetCalls;
+    const beforeRuntime = runtimeGetCalls;
+    await user.click(screen.getByTestId("runtime-dl-yolo26n-pose"));
+    expect(await screen.findByText("다운로드 대기")).toBeInTheDocument();
+    const dlBar = screen.getByLabelText("다운로드 진행 상태");
+    expect(dlBar.textContent).not.toContain("분석 취소");
+
+    // Complete download via WS -> refreshes ONLY runtime status and preserves dirty Dory input
+    const dlWs = MockWebSocket.instances.find((w) => w.url.includes("job_id=dl-1"));
+    expect(dlWs).toBeDefined();
+    dlWs!.emit({
+      job_id: "dl-1",
+      session_id: "runtime",
+      stage: "Completed",
+      progress_pct: 100,
+      eta_sec: 0,
+      message: "완료",
+    });
+
+    await waitFor(() => expect(runtimeGetCalls).toBe(beforeRuntime + 1));
+    expect(providerGetCalls).toBe(beforeProviders);
+    expect(doryBin).toHaveValue("/dirty/unsaved/path");
   });
 });

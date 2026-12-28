@@ -75,7 +75,13 @@ const SAMPLE_DETAIL: SessionDetailResponse = {
           ring_control_norm: 58,
           speed_norm: 56,
           recoil_norm: 82,
-          weights: { near_exchange: 0.3, diversity: 0.2, activity: 0.2, speed_recoil: 0.15, ring_control: 0.15 },
+          weights: {
+            near_exchange_norm: 0.3,
+            diversity_entropy: 0.2,
+            activity_rate_norm: 0.2,
+            speed_recoil_norm: 0.15,
+            ring_control_norm: 0.15,
+          },
           score: 74.5,
         },
         defense: {
@@ -85,7 +91,12 @@ const SAMPLE_DETAIL: SessionDetailResponse = {
           corner_trapped_pct: 10,
           guard_eval_frames: 100,
           exposure_eval_frames: 40,
-          weights: { guard_keep: 0.3, evasion: 0.25, non_exposure: 0.25, non_corner: 0.2 },
+          weights: {
+            guard_keep_pct: 0.3,
+            evasion_norm: 0.25,
+            non_exposure: 0.25,
+            non_corner_trapped: 0.2,
+          },
           score: 78.2,
         },
       },
@@ -211,7 +222,7 @@ describe("AnalysisPage", () => {
     vi.unstubAllGlobals();
   });
 
-  it("loads session/poses/role-models, handles scene jump to SkeletonPlayer, and reloads after corner swap", async () => {
+  it("loads session/poses/role-models, handles scene jump to SkeletonPlayer, and reloads after corner swap and round save", async () => {
     let detailCalls = 0;
     let posesCalls = 0;
 
@@ -259,6 +270,21 @@ describe("AnalysisPage", () => {
           ),
         );
       }
+      if (url === "/api/sessions/sess-1/rounds" && init?.method === "PATCH") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              session_id: "sess-1",
+              rounds: SAMPLE_DETAIL.rounds,
+              round_metrics: SAMPLE_DETAIL.round_metrics,
+              key_events: SAMPLE_DETAIL.key_events,
+              heatmap_grid_red: [],
+              heatmap_grid_blue: [],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
       return Promise.resolve(
         new Response(JSON.stringify({}), {
           status: 200,
@@ -282,6 +308,11 @@ describe("AnalysisPage", () => {
       writable: true,
       configurable: true,
     });
+    Object.defineProperty(video, "readyState", {
+      value: 1,
+      writable: true,
+      configurable: true,
+    });
 
     // Scene jump from CoachingPanel -> SkeletonPlayer (-2s @ 0.5x => 10000ms)
     await user.click(screen.getByRole("button", { name: /장면 재생/ }));
@@ -294,5 +325,120 @@ describe("AnalysisPage", () => {
       expect(detailCalls).toBe(2);
       expect(posesCalls).toBe(2);
     });
+
+    // Round save reloads session detail + poses
+    await user.click(screen.getByRole("button", { name: "라운드 저장" }));
+    await waitFor(() => {
+      expect(detailCalls).toBe(3);
+      expect(posesCalls).toBe(3);
+    });
+  });
+
+  it("tolerates 404 POSE_CACHE_MISSING and ignores stale slow responses from older reloads", async () => {
+    let detailCall = 0;
+    let resolveFirstDetail: ((res: Response) => void) | null = null;
+
+    fetchMock.mockImplementation((input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/sessions/sess-1") {
+        detailCall += 1;
+        if (detailCall === 2) {
+          return new Promise<Response>((resolve) => {
+            resolveFirstDetail = resolve;
+          });
+        }
+        const summary = detailCall === 3 ? "최신 리로드 요약" : "초기 요약";
+        const body = {
+          ...SAMPLE_DETAIL,
+          active_report: {
+            ...SAMPLE_DETAIL.active_report!,
+            report: {
+              ...SAMPLE_DETAIL.active_report!.report,
+              red: { ...SAMPLE_DETAIL.active_report!.report.red, summary_ko: summary },
+            },
+          },
+        };
+        return Promise.resolve(
+          new Response(JSON.stringify(body), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url === "/api/sessions/sess-1/poses") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ code: "POSE_CACHE_MISSING", error: "Missing .bpose" }),
+            { status: 404, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url === "/api/role-models") {
+        return Promise.resolve(
+          new Response(JSON.stringify([]), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (
+        (url === "/api/sessions/sess-1/swap-corners" && init?.method === "POST") ||
+        (url === "/api/sessions/sess-1/rounds" && init?.method === "PATCH")
+      ) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              session_id: "sess-1",
+              from_ms: 0,
+              rounds: SAMPLE_DETAIL.rounds,
+              round_metrics: SAMPLE_DETAIL.round_metrics,
+              key_events: SAMPLE_DETAIL.key_events,
+              heatmap_grid_red: [],
+              heatmap_grid_blue: [],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({}), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    });
+
+    const user = userEvent.setup();
+    render(<AnalysisPage sessionId="sess-1" />);
+
+    expect(await screen.findByText("초기 요약")).toBeInTheDocument();
+    expect(screen.getByText(/포즈 캐시\(\.bpose\)가 없어/)).toBeInTheDocument();
+
+    // Trigger slow reload #2 via swap, then fast reload #3 via round save
+    await user.click(screen.getByRole("button", { name: /홍↔청/ }));
+    await waitFor(() => expect(detailCall).toBe(2));
+
+    await user.click(screen.getByRole("button", { name: "라운드 저장" }));
+    expect(await screen.findByText("최신 리로드 요약")).toBeInTheDocument();
+
+    // Now resolve stale reload #2 with old content -> must NOT overwrite reload #3
+    resolveFirstDetail!(
+      new Response(
+        JSON.stringify({
+          ...SAMPLE_DETAIL,
+          active_report: {
+            ...SAMPLE_DETAIL.active_report!,
+            report: {
+              ...SAMPLE_DETAIL.active_report!.report,
+              red: { ...SAMPLE_DETAIL.active_report!.report.red, summary_ko: "오래된 응답" },
+            },
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.getByText("최신 리로드 요약")).toBeInTheDocument();
+    expect(screen.queryByText("오래된 응답")).not.toBeInTheDocument();
   });
 });

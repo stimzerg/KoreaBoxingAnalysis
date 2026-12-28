@@ -165,6 +165,7 @@ export function App() {
           <UploadCalibratePage onOpenSession={openSession} />
         ) : route.view === "analysis" ? (
           <AnalysisPage
+            key={route.sessionId}
             sessionId={route.sessionId}
             onBackToCalendar={() => navigate({ view: "calendar" })}
             onNavigateSettings={() => navigate({ view: "settings" })}

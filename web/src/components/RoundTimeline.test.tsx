@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RoundTimeline } from "./RoundTimeline";
@@ -107,5 +107,64 @@ describe("RoundTimeline", () => {
     const parsedBody = JSON.parse(String(callInit?.body));
     expect(parsedBody.rounds[0].end_ms).toBe(65000);
     expect(onSaved).toHaveBeenCalledTimes(1);
+  });
+
+  it("updates round boundary via pointer drag handle and saves", async () => {
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          session_id: "sess-1",
+          rounds: [
+            { ...SAMPLE_ROUNDS[0]!, end_ms: 75000 },
+            SAMPLE_ROUNDS[1]!,
+          ],
+          round_metrics: [],
+          key_events: [],
+          heatmap_grid_red: [],
+          heatmap_grid_blue: [],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+
+    const user = userEvent.setup();
+    const { container } = render(
+      <RoundTimeline
+        sessionId="sess-1"
+        rounds={SAMPLE_ROUNDS}
+        durationMs={300000}
+        onSeek={vi.fn()}
+      />,
+    );
+
+    const track = container.querySelector(".timeline-track") as HTMLElement;
+    vi.spyOn(track, "getBoundingClientRect").mockReturnValue({
+      x: 0,
+      y: 0,
+      left: 0,
+      top: 0,
+      right: 1000,
+      bottom: 68,
+      width: 1000,
+      height: 68,
+      toJSON: () => ({}),
+    });
+
+    const endHandle = screen.getByTestId("round-end-handle-r1");
+    fireEvent.pointerDown(endHandle, { clientX: 200 });
+    fireEvent.pointerMove(window, { clientX: 250 }); // 25% of 300_000ms = 75_000ms
+    fireEvent.pointerUp(window);
+
+    expect(screen.getByLabelText("1R 종료 (초)")).toHaveValue(75);
+    await user.click(screen.getByRole("button", { name: "라운드 저장" }));
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/sessions/sess-1/rounds",
+        expect.objectContaining({ method: "PATCH" }),
+      );
+    });
+    const parsedBody = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body));
+    expect(parsedBody.rounds[0].end_ms).toBe(75000);
   });
 });

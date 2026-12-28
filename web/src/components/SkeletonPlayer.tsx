@@ -297,6 +297,47 @@ function drawSkeletonOverlay(
   }
 }
 
+export interface ContainedRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * Computes the rendered image rectangle of `object-fit: contain` media inside a stage box.
+ */
+export function computeContainedRect(
+  stageWidth: number,
+  stageHeight: number,
+  mediaWidth: number,
+  mediaHeight: number,
+): ContainedRect {
+  if (stageWidth <= 0 || stageHeight <= 0) {
+    return { left: 0, top: 0, width: 0, height: 0 };
+  }
+  if (mediaWidth <= 0 || mediaHeight <= 0) {
+    return { left: 0, top: 0, width: stageWidth, height: stageHeight };
+  }
+  const stageAspect = stageWidth / stageHeight;
+  const mediaAspect = mediaWidth / mediaHeight;
+  if (mediaAspect > stageAspect) {
+    const width = stageWidth;
+    const height = stageWidth / mediaAspect;
+    return { left: 0, top: (stageHeight - height) / 2, width, height };
+  }
+  const height = stageHeight;
+  const width = stageHeight * mediaAspect;
+  return { left: (stageWidth - width) / 2, top: 0, width, height };
+}
+
+type VideoWithRVFC = HTMLVideoElement & {
+  requestVideoFrameCallback?: (
+    cb: (now: number, metadata: { mediaTime: number }) => void,
+  ) => number;
+  cancelVideoFrameCallback?: (handle: number) => void;
+};
+
 export function SkeletonPlayer({
   sessionId,
   videoUrl,
@@ -312,9 +353,15 @@ export function SkeletonPlayer({
   onTimeChange,
   onSwapCorners,
 }: SkeletonPlayerProps) {
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const lastSeqRef = useRef<number | null>(null);
+  const pendingSeekRef = useRef<{ targetMs: number; playbackRate?: number } | null>(
+    null,
+  );
+  const probeAbortRef = useRef<AbortController | null>(null);
+  const activeUrlRef = useRef<string>("");
 
   const [currentTimeMs, setCurrentTimeMs] = useState(0);
   const [playbackRate, setPlaybackRate] = useState(1);
@@ -324,10 +371,82 @@ export function SkeletonPlayer({
   const [swapError, setSwapError] = useState<string | null>(null);
   const [swapNotice, setSwapNotice] = useState<string | null>(null);
   const [videoMissing, setVideoMissing] = useState<VideoMissingState | null>(null);
+  const [intrinsicDims, setIntrinsicDims] = useState<{ width: number; height: number }>(
+    () => ({
+      width: headerWidth > 0 ? headerWidth : 0,
+      height: headerHeight > 0 ? headerHeight : 0,
+    }),
+  );
+  const [stageDims, setStageDims] = useState<{ width: number; height: number }>({
+    width: 0,
+    height: 0,
+  });
 
   const resolvedVideoUrl = videoUrl ?? getSessionVideoUrl(sessionId);
+  activeUrlRef.current = resolvedVideoUrl;
   const effectiveFps = Number.isFinite(fps) && fps > 0 ? fps : 30;
   const frameStepMs = 1000 / effectiveFps;
+  const hasValidHeaderDims = headerWidth > 0 && headerHeight > 0;
+  const mediaWidth =
+    intrinsicDims.width > 0
+      ? intrinsicDims.width
+      : hasValidHeaderDims
+        ? headerWidth
+        : 1280;
+  const mediaHeight =
+    intrinsicDims.height > 0
+      ? intrinsicDims.height
+      : hasValidHeaderDims
+        ? headerHeight
+        : 720;
+
+  useEffect(() => {
+    setIntrinsicDims((prev) => {
+      const video = videoRef.current;
+      if (video && video.videoWidth > 0 && video.videoHeight > 0) {
+        return { width: video.videoWidth, height: video.videoHeight };
+      }
+      if (headerWidth > 0 && headerHeight > 0) {
+        return { width: headerWidth, height: headerHeight };
+      }
+      return prev;
+    });
+  }, [headerWidth, headerHeight]);
+
+  // Measure rendered stage box so canvas tracks the exact object-fit:contain video rect.
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage) return;
+
+    const update = () => {
+      const rect = stage.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        setStageDims({ width: rect.width, height: rect.height });
+      }
+    };
+    update();
+
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(update);
+      observer.observe(stage);
+    }
+    window.addEventListener("resize", update);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", update);
+    };
+  }, []);
+
+  const contentRect = useMemo(() => {
+    if (stageDims.width <= 0 || stageDims.height <= 0) return null;
+    return computeContainedRect(
+      stageDims.width,
+      stageDims.height,
+      mediaWidth,
+      mediaHeight,
+    );
+  }, [mediaHeight, mediaWidth, stageDims.height, stageDims.width]);
 
   const sortedPoses = useMemo(() => {
     if (poses.length <= 1) return poses;
@@ -364,16 +483,19 @@ export function SkeletonPlayer({
     setVideoMissing(null);
     setSwapError(null);
     setSwapNotice(null);
+    pendingSeekRef.current = null;
+    return () => {
+      probeAbortRef.current?.abort();
+      probeAbortRef.current = null;
+    };
   }, [resolvedVideoUrl]);
 
   // Draw overlay whenever frame/toggle/size changes
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const width = headerWidth > 0 ? headerWidth : 1280;
-    const height = headerHeight > 0 ? headerHeight : 720;
-    if (canvas.width !== width) canvas.width = width;
-    if (canvas.height !== height) canvas.height = height;
+    if (canvas.width !== mediaWidth) canvas.width = mediaWidth;
+    if (canvas.height !== mediaHeight) canvas.height = mediaHeight;
 
     if (!showSkeleton) {
       const ctx = canvas.getContext("2d");
@@ -385,8 +507,8 @@ export function SkeletonPlayer({
       canvas,
       activeFrame,
       sortedPoses,
-      width,
-      height,
+      mediaWidth,
+      mediaHeight,
       redDisplayName,
       blueDisplayName,
       guardDropCorners,
@@ -395,20 +517,34 @@ export function SkeletonPlayer({
     activeFrame,
     blueDisplayName,
     guardDropCorners,
-    headerHeight,
-    headerWidth,
+    mediaHeight,
+    mediaWidth,
     redDisplayName,
     showSkeleton,
     sortedPoses,
   ]);
 
-  const applyTime = useCallback(
-    (nextMs: number) => {
+  const clampTargetMs = useCallback(
+    (rawMs: number): number => {
+      const video = videoRef.current;
+      const videoDurationMs =
+        video && Number.isFinite(video.duration) && video.duration > 0
+          ? video.duration * 1000
+          : 0;
       const maxMs =
         durationMs > 0
           ? durationMs
-          : sortedPoses[sortedPoses.length - 1]?.pts_ms ?? Infinity;
-      const clamped = Math.max(0, Math.min(maxMs, nextMs));
+          : videoDurationMs > 0
+            ? videoDurationMs
+            : sortedPoses[sortedPoses.length - 1]?.pts_ms ?? Infinity;
+      return Math.max(0, Math.min(maxMs, Number.isFinite(rawMs) ? rawMs : 0));
+    },
+    [durationMs, sortedPoses],
+  );
+
+  const applyTime = useCallback(
+    (nextMs: number) => {
+      const clamped = clampTargetMs(nextMs);
       const video = videoRef.current;
       if (video) {
         video.currentTime = clamped / 1000;
@@ -416,7 +552,7 @@ export function SkeletonPlayer({
       setCurrentTimeMs(clamped);
       onTimeChange?.(clamped);
     },
-    [durationMs, onTimeChange, sortedPoses],
+    [clampTargetMs, onTimeChange],
   );
 
   const applyPlaybackRate = useCallback((rate: number) => {
@@ -427,30 +563,123 @@ export function SkeletonPlayer({
     }
   }, []);
 
+  const commitSeekToVideo = useCallback(
+    (targetMs: number, nextRate?: number) => {
+      const clamped = clampTargetMs(targetMs);
+      const video = videoRef.current;
+      if (video) {
+        video.currentTime = clamped / 1000;
+        if (nextRate !== undefined) {
+          video.playbackRate = nextRate;
+        }
+        const playPromise = video.play();
+        if (playPromise && typeof playPromise.catch === "function") {
+          playPromise.catch(() => {
+            // Autoplay may be blocked or media missing in headless environments
+          });
+        }
+      }
+      if (nextRate !== undefined) {
+        setPlaybackRate(nextRate);
+      }
+      setCurrentTimeMs(clamped);
+      onTimeChange?.(clamped);
+    },
+    [clampTargetMs, onTimeChange],
+  );
+
   // Imperative seek + playback command (e.g. from CoachingPanel scene jump)
   useEffect(() => {
     if (!seekCommand || seekCommand.seq === lastSeqRef.current) return;
     lastSeqRef.current = seekCommand.seq;
-    const targetMs = Math.max(0, seekCommand.targetMs);
+    const clamped = clampTargetMs(seekCommand.targetMs);
     const video = videoRef.current;
-    if (video) {
-      video.currentTime = targetMs / 1000;
+    if (video && video.readyState === 0) {
+      pendingSeekRef.current = {
+        targetMs: clamped,
+        playbackRate: seekCommand.playbackRate,
+      };
       if (seekCommand.playbackRate !== undefined) {
-        video.playbackRate = seekCommand.playbackRate;
+        setPlaybackRate(seekCommand.playbackRate);
       }
-      const playPromise = video.play();
-      if (playPromise && typeof playPromise.catch === "function") {
-        playPromise.catch(() => {
-          // Autoplay may be blocked or media missing in headless environments
+      setCurrentTimeMs(clamped);
+      onTimeChange?.(clamped);
+      return;
+    }
+    pendingSeekRef.current = null;
+    commitSeekToVideo(clamped, seekCommand.playbackRate);
+  }, [clampTargetMs, commitSeekToVideo, onTimeChange, seekCommand]);
+
+  // Smooth frame-accurate sync while playing (requestVideoFrameCallback -> rAF fallback)
+  useEffect(() => {
+    const video = videoRef.current as VideoWithRVFC | null;
+    if (!video) return;
+
+    let rvfcId: number | null = null;
+    let rafId: number | null = null;
+    let cancelled = false;
+
+    const cancelPending = () => {
+      if (rvfcId !== null && typeof video.cancelVideoFrameCallback === "function") {
+        video.cancelVideoFrameCallback(rvfcId);
+        rvfcId = null;
+      }
+      if (rafId !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+    };
+
+    const syncNow = (mediaTimeSec?: number) => {
+      if (cancelled) return;
+      const ms = Math.round(
+        (mediaTimeSec !== undefined ? mediaTimeSec : video.currentTime) * 1000,
+      );
+      setCurrentTimeMs(ms);
+      onTimeChange?.(ms);
+    };
+
+    const scheduleNext = () => {
+      if (cancelled || video.paused || video.ended) return;
+      if (typeof video.requestVideoFrameCallback === "function") {
+        rvfcId = video.requestVideoFrameCallback((_now, meta) => {
+          rvfcId = null;
+          syncNow(meta?.mediaTime);
+          scheduleNext();
+        });
+      } else if (typeof requestAnimationFrame === "function") {
+        rafId = requestAnimationFrame(() => {
+          rafId = null;
+          syncNow();
+          scheduleNext();
         });
       }
+    };
+
+    const onPlay = () => {
+      cancelPending();
+      scheduleNext();
+    };
+    const onPauseOrEnd = () => {
+      cancelPending();
+      syncNow();
+    };
+
+    video.addEventListener("play", onPlay);
+    video.addEventListener("pause", onPauseOrEnd);
+    video.addEventListener("ended", onPauseOrEnd);
+    if (!video.paused && !video.ended) {
+      scheduleNext();
     }
-    if (seekCommand.playbackRate !== undefined) {
-      setPlaybackRate(seekCommand.playbackRate);
-    }
-    setCurrentTimeMs(targetMs);
-    onTimeChange?.(targetMs);
-  }, [onTimeChange, seekCommand]);
+
+    return () => {
+      cancelled = true;
+      cancelPending();
+      video.removeEventListener("play", onPlay);
+      video.removeEventListener("pause", onPauseOrEnd);
+      video.removeEventListener("ended", onPauseOrEnd);
+    };
+  }, [onTimeChange, resolvedVideoUrl]);
 
   const stepFrame = useCallback(
     (deltaFrames: number) => {
@@ -463,7 +692,7 @@ export function SkeletonPlayer({
     [applyTime, currentTimeMs, frameStepMs],
   );
 
-  // Clean keyboard shortcuts (Left/Right frame step, Space play/pause)
+  // Clean keyboard shortcuts (Left/Right frame step)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -488,6 +717,26 @@ export function SkeletonPlayer({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [stepFrame]);
 
+  const handleLoadedMetadata = () => {
+    const video = videoRef.current;
+    if (!video) return;
+    if (video.videoWidth > 0 && video.videoHeight > 0) {
+      setIntrinsicDims({ width: video.videoWidth, height: video.videoHeight });
+    }
+    const stage = stageRef.current;
+    if (stage) {
+      const rect = stage.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        setStageDims({ width: rect.width, height: rect.height });
+      }
+    }
+    if (pendingSeekRef.current) {
+      const pending = pendingSeekRef.current;
+      pendingSeekRef.current = null;
+      commitSeekToVideo(pending.targetMs, pending.playbackRate);
+    }
+  };
+
   const handleTimeUpdate = () => {
     const video = videoRef.current;
     if (!video) return;
@@ -504,13 +753,27 @@ export function SkeletonPlayer({
         "원본 영상 파일을 찾을 수 없거나 이동/삭제되었습니다. 스켈레톤·지표·코칭 데이터는 계속 확인할 수 있습니다.",
     });
 
+    probeAbortRef.current?.abort();
+    const controller = new AbortController();
+    probeAbortRef.current = controller;
+    const probedUrl = resolvedVideoUrl;
+
     // Probe Range header once to surface exact backend error envelope when reachable
-    fetch(resolvedVideoUrl, { headers: { Range: "bytes=0-0" } })
+    fetch(probedUrl, {
+      headers: { Range: "bytes=0-0" },
+      signal: controller.signal,
+    })
       .then(async (res) => {
+        if (controller.signal.aborted || activeUrlRef.current !== probedUrl) {
+          return;
+        }
         if (!res || res.ok) return;
         const ct = res.headers.get("Content-Type") ?? "";
         if (ct.includes("application/json")) {
           const body = (await res.json()) as { code?: string; error?: string };
+          if (controller.signal.aborted || activeUrlRef.current !== probedUrl) {
+            return;
+          }
           if (body?.code || body?.error) {
             setVideoMissing({
               code: body.code ?? "VIDEO_MISSING",
@@ -522,7 +785,7 @@ export function SkeletonPlayer({
         }
       })
       .catch(() => {
-        // Keep default VIDEO_MISSING message
+        // Ignore aborts / network failures and keep default VIDEO_MISSING message
       });
   };
 
@@ -550,6 +813,17 @@ export function SkeletonPlayer({
     }
   };
 
+  const canvasStyle = contentRect
+    ? {
+        left: `${contentRect.left}px`,
+        top: `${contentRect.top}px`,
+        width: `${contentRect.width}px`,
+        height: `${contentRect.height}px`,
+        right: "auto",
+        bottom: "auto",
+      }
+    : undefined;
+
   return (
     <section className="panel-card skeleton-player-card" aria-label="스켈레톤 영상 플레이어">
       {videoMissing ? (
@@ -574,8 +848,13 @@ export function SkeletonPlayer({
       ) : null}
 
       <div
+        ref={stageRef}
         className="player-stage"
-        style={{ aspectRatio: `${headerWidth} / ${headerHeight}` }}
+        style={
+          hasValidHeaderDims
+            ? { aspectRatio: `${mediaWidth} / ${mediaHeight}` }
+            : undefined
+        }
       >
         <video
           ref={videoRef}
@@ -585,6 +864,7 @@ export function SkeletonPlayer({
           controls
           preload="metadata"
           playsInline
+          onLoadedMetadata={handleLoadedMetadata}
           onTimeUpdate={handleTimeUpdate}
           onSeeked={handleTimeUpdate}
           onError={handleVideoError}
@@ -593,6 +873,7 @@ export function SkeletonPlayer({
           ref={canvasRef}
           data-testid="skeleton-canvas"
           className="player-canvas"
+          style={canvasStyle}
           aria-hidden="true"
         />
       </div>

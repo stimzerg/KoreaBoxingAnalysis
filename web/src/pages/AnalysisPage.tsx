@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ApiClientError,
   getRoleModels,
@@ -38,6 +38,9 @@ export function AnalysisPage({
   onBackToCalendar,
   onNavigateSettings,
 }: AnalysisPageProps) {
+  const loadSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
   const [detail, setDetail] = useState<SessionDetailResponse | null>(null);
   const [poses, setPoses] = useState<PoseFrame[]>([]);
   const [poseDims, setPoseDims] = useState<{ width: number; height: number; fps: number }>({
@@ -57,7 +60,16 @@ export function AnalysisPage({
   const [recoachStarting, setRecoachStarting] = useState(false);
   const [recoachError, setRecoachError] = useState<string | null>(null);
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadSeqRef.current += 1;
+    };
+  }, []);
+
   const loadAll = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     setError(null);
     try {
@@ -71,6 +83,8 @@ export function AnalysisPage({
         }),
         getRoleModels().catch(() => [] as RoleModelEntry[]),
       ]);
+
+      if (!mountedRef.current || seq !== loadSeqRef.current) return;
 
       setDetail(sessionDetail);
       setRoleModels(modelsRes);
@@ -92,13 +106,16 @@ export function AnalysisPage({
         setPoseMissingNotice("포즈 캐시(.bpose)가 없어 스켈레톤 오버레이를 표시할 수 없습니다.");
       }
     } catch (err) {
+      if (!mountedRef.current || seq !== loadSeqRef.current) return;
       if (err instanceof ApiClientError) {
         setError(`세션 불러오기 실패 (${err.code}): ${err.message}`);
       } else {
         setError("세션 분석 데이터를 불러오지 못했습니다.");
       }
     } finally {
-      setLoading(false);
+      if (mountedRef.current && seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [sessionId]);
 

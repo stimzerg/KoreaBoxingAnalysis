@@ -11,15 +11,32 @@ export interface JobProgressBarProps {
   jobId: string;
   sessionId?: string;
   initialStage?: JobStage;
+  allowCancel?: boolean;
+  variant?: "analysis" | "download";
   onComplete?: (event: JobEvent) => void;
   onError?: (event: JobEvent) => void;
   onOpenSession?: (sessionId: string) => void;
 }
 
+const DOWNLOAD_STAGE_LABELS: Record<JobStage, string> = {
+  Queued: "다운로드 대기",
+  ExtractingAudio: "다운로드 중",
+  DetectingRounds: "다운로드 중",
+  TrackingPose: "다운로드 중",
+  ComputingMetrics: "무결성 검증 중",
+  ExtractingKeyframes: "다운로드 중",
+  GeneratingCoach: "다운로드 중",
+  Completed: "다운로드 완료",
+  Failed: "다운로드 실패",
+  Cancelled: "다운로드 취소됨",
+};
+
 export function JobProgressBar({
   jobId,
   sessionId,
   initialStage = "Queued",
+  allowCancel = true,
+  variant = "analysis",
   onComplete,
   onError,
   onOpenSession,
@@ -75,12 +92,16 @@ export function JobProgressBar({
 
   const isTerminal = TERMINAL_JOB_STAGES.has(stage);
   const clampedPct = Math.round(Math.max(0, Math.min(100, progressPct)));
-  const stageLabel = getJobStageLabel(stage);
+  const stageLabel =
+    variant === "download"
+      ? (DOWNLOAD_STAGE_LABELS[stage] ?? getJobStageLabel(stage))
+      : getJobStageLabel(stage);
   const etaLabel = isTerminal ? null : formatEtaSec(etaSec);
   const showDetailMessage =
     message.trim().length > 0 && message.trim() !== stageLabel;
 
   const handleCancel = async () => {
+    if (!allowCancel) return;
     setCancelling(true);
     setActionError(null);
     try {
@@ -100,7 +121,7 @@ export function JobProgressBar({
   return (
     <section
       className={`job-progress stage-${stage.toLowerCase()}`}
-      aria-label="분석 진행 상태"
+      aria-label={variant === "download" ? "다운로드 진행 상태" : "분석 진행 상태"}
     >
       <div className="job-progress-header">
         <div className="job-progress-title">
@@ -114,7 +135,7 @@ export function JobProgressBar({
           ) : null}
         </div>
         <div className="job-progress-actions">
-          {!isTerminal ? (
+          {!isTerminal && allowCancel ? (
             <button
               type="button"
               className="btn btn-secondary btn-sm"

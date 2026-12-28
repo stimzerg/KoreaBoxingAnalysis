@@ -88,7 +88,7 @@ fn infer_provider_type(id: &str) -> AiProviderType {
         "lmstudio" | "lm_studio" => AiProviderType::LmStudio,
         "managed_llama" => AiProviderType::ManagedLlama,
         "local_gguf" | "dory" => AiProviderType::LocalGguf,
-        "cli" | "claude" | "codex" => AiProviderType::Cli,
+        "cli" | "claude" | "codex" | "gemini-cli" | "gemini_cli" => AiProviderType::Cli,
         "rule" => AiProviderType::Rule,
         _ => AiProviderType::OpenAiCompat,
     }
@@ -456,7 +456,21 @@ pub async fn test_ai_provider(
             }
         }
         AiProviderType::LocalGguf | AiProviderType::ManagedLlama => {
-            match state.custom_dory_llama_bin.as_deref() {
+            let saved_bin = saved
+                .as_ref()
+                .and_then(|c| serde_json::from_str::<Value>(&c.default_params_json).ok())
+                .and_then(|v| {
+                    v.get("custom_llama_bin")
+                        .or_else(|| v.get("custom_dory_llama_bin"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(std::path::PathBuf::from)
+                });
+            let candidate = saved_bin
+                .as_deref()
+                .or(state.custom_dory_llama_bin.as_deref());
+            match candidate {
                 Some(path) if path.is_file() => (
                     true,
                     "configured".to_string(),
@@ -524,3 +538,17 @@ pub async fn test_ai_provider(
         message,
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn infer_provider_type_distinguishes_gemini_cli_and_cloud_gemini() {
+        assert_eq!(infer_provider_type("gemini-cli"), AiProviderType::Cli);
+        assert_eq!(infer_provider_type("gemini_cli"), AiProviderType::Cli);
+        assert_eq!(infer_provider_type("gemini"), AiProviderType::Gemini);
+        assert_eq!(infer_provider_type("claude"), AiProviderType::Cli);
+    }
+}
+
