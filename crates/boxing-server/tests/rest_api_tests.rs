@@ -1,0 +1,1510 @@
+use std::path::Path;
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{header, Method, Request, StatusCode};
+use boxing_coach::RoleModelCatalog;
+use boxing_domain::{
+    Corner, DateSource, DetectedPerson, Keypoint, Point2D, PoseFrame, RingCalibration,
+    RoundSegment,
+};
+use boxing_metrics::compute_session_metrics;
+use boxing_server::{build_router, AppState};
+use boxing_storage::{
+    read_bpose, write_bpose, BposeFile, BposeHeader, MemorySecretStore, NewBoxerProfile, NewSession,
+    SecretStore, StorageRepo, BPOSE_VERSION,
+};
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use tower::ServiceExt;
+
+async fn setup_test_app() -> (
+    axum::Router,
+    AppState,
+    Arc<MemorySecretStore>,
+    TempDir,
+) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = StorageRepo::open_sqlite(Path::new(":memory:"))
+        .await
+        .expect("open sqlite");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let secrets_dyn: Arc<dyn SecretStore> = secrets.clone();
+    let catalog_json = include_str!("../../../catalog/role_models.seed.json");
+    let catalog = Arc::new(RoleModelCatalog::from_json_str(catalog_json).expect("catalog"));
+    let mut state = AppState::new(repo, secrets_dyn, tmp.path().to_path_buf(), catalog);
+    // Point ffprobe/ffmpeg at non-existent binaries so tests deterministically exercise fallbacks.
+    state.ffprobe_bin = tmp.path().join("missing-ffprobe");
+    state.ffmpeg_bin = tmp.path().join("missing-ffmpeg");
+    let router = build_router(state.clone());
+    (router, state, secrets, tmp)
+}
+
+async fn json_body(resp: axum::response::Response) -> Value {
+    let bytes = resp.into_body().collect().await.expect("collect body").to_bytes();
+    serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+        panic!(
+            "expected JSON body, parse error: {e}; raw={}",
+            String::from_utf8_lossy(&bytes)
+        )
+    })
+}
+
+fn kpt(x: f32, y: f32) -> Keypoint {
+    Keypoint { x, y, conf: 0.95 }
+}
+
+fn make_boxer(
+    corner: Corner,
+    track_id: u32,
+    base_x: f32,
+    foot_y: f32,
+    left_wrist: (f32, f32),
+    right_wrist: (f32, f32),
+) -> DetectedPerson {
+    let sh_y = foot_y - 310.0;
+    let hip_y = foot_y - 190.0;
+    let knee_y = foot_y - 95.0;
+    let left_sh = (base_x + 25.0, sh_y);
+    let right_sh = (base_x - 25.0, sh_y);
+    let left_el = (
+        (left_sh.0 + left_wrist.0) * 0.5,
+        (left_sh.1 + left_wrist.1) * 0.5 + 8.0,
+    );
+    let right_el = (
+        (right_sh.0 + right_wrist.0) * 0.5,
+        (right_sh.1 + right_wrist.1) * 0.5 + 8.0,
+    );
+    let nose = (base_x + 12.0, foot_y - 355.0);
+    let kpts = [
+        kpt(nose.0, nose.1),
+        kpt(nose.0 - 8.0, nose.1 - 10.0),
+        kpt(nose.0 + 8.0, nose.1 - 10.0),
+        kpt(nose.0 - 18.0, nose.1 - 6.0),
+        kpt(nose.0 + 18.0, nose.1 - 6.0),
+        kpt(left_sh.0, left_sh.1),
+        kpt(right_sh.0, right_sh.1),
+        kpt(left_el.0, left_el.1),
+        kpt(right_el.0, right_el.1),
+        kpt(left_wrist.0, left_wrist.1),
+        kpt(right_wrist.0, right_wrist.1),
+        kpt(base_x + 18.0, hip_y),
+        kpt(base_x - 18.0, hip_y),
+        kpt(base_x + 30.0, knee_y),
+        kpt(base_x - 30.0, knee_y),
+        kpt(base_x + 42.0, foot_y),
+        kpt(base_x - 42.0, foot_y),
+    ];
+    DetectedPerson {
+        corner: Some(corner),
+        track_id,
+        bbox: [base_x - 60.0, foot_y - 400.0, base_x + 60.0, foot_y],
+        conf: 0.95,
+        kpts,
+        smooth_kpts: kpts,
+    }
+}
+
+fn build_asymmetric_frames() -> Vec<PoseFrame> {
+    let mut frames = Vec::new();
+    let foot_y = 600.0;
+    let sh_y = foot_y - 310.0;
+    for i in 0..40u32 {
+        let pts_ms = u64::from(i) * 100;
+        // Red throws clean jabs every 600ms; Blue stays stationary with guard up.
+        let red_ext = match i % 6 {
+            2 => 155.0,
+            _ => 12.0,
+        };
+        let red = make_boxer(
+            Corner::Red,
+            1,
+            300.0,
+            foot_y,
+            (325.0 + red_ext, sh_y),
+            (285.0, sh_y - 25.0),
+        );
+        let blue = make_boxer(
+            Corner::Blue,
+            2,
+            560.0,
+            foot_y,
+            (595.0, sh_y - 25.0),
+            (545.0, sh_y - 25.0),
+        );
+        frames.push(PoseFrame {
+            frame_idx: i,
+            pts_ms,
+            persons: vec![red, blue],
+        });
+    }
+    frames
+}
+
+#[tokio::test]
+async fn video_stream_supports_range_blocks_traversal_and_reports_missing() {
+    let (app, state, _secrets, tmp) = setup_test_app().await;
+    let video_path = tmp.path().join("spar_2026-12-28.mp4");
+    let content: Vec<u8> = (0..100u8).collect();
+    std::fs::write(&video_path, &content).expect("write dummy video");
+
+    let session = state
+        .repo
+        .create_session(&NewSession {
+            id: "sess-video-1".to_string(),
+            video_path: video_path.to_string_lossy().to_string(),
+            proxy_path: None,
+            video_hash: None,
+            recorded_date: "2026-12-28".to_string(),
+            date_source: DateSource::Filename,
+            duration_ms: 1000,
+            fps: 30.0,
+            width: 1280,
+            height: 720,
+            red_profile_id: None,
+            blue_profile_id: None,
+            red_display_name: None,
+            blue_display_name: None,
+            primary_corner: None,
+            ring_preset_id: None,
+            calibration_json: None,
+            pose_cache_path: None,
+            pose_model_id: None,
+            status: "registered".to_string(),
+        })
+        .await
+        .expect("create session");
+
+    // 1. Valid Range: bytes=0-15 -> 206 Partial Content
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/sessions/{}/video", session.id))
+                .header(header::RANGE, "bytes=0-15")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        resp.headers().get(header::CONTENT_RANGE).unwrap(),
+        "bytes 0-15/100"
+    );
+    assert_eq!(resp.headers().get(header::ACCEPT_RANGES).unwrap(), "bytes");
+    assert_eq!(resp.headers().get(header::CONTENT_LENGTH).unwrap(), "16");
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], &content[0..16]);
+
+    // 2. Traversal query override ?path=../../etc/passwd -> 403 Forbidden
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/sessions/{}/video?path=../../etc/passwd",
+                    session.id
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // 3. Unregistered path stored in DB containing '..' -> 403 Forbidden
+    let bad_session = state
+        .repo
+        .create_session(&NewSession {
+            id: "sess-traversal".to_string(),
+            video_path: "../../etc/passwd".to_string(),
+            proxy_path: None,
+            video_hash: None,
+            recorded_date: "2026-12-28".to_string(),
+            date_source: DateSource::Manual,
+            duration_ms: 0,
+            fps: 0.0,
+            width: 0,
+            height: 0,
+            red_profile_id: None,
+            blue_profile_id: None,
+            red_display_name: None,
+            blue_display_name: None,
+            primary_corner: None,
+            ring_preset_id: None,
+            calibration_json: None,
+            pose_cache_path: None,
+            pose_model_id: None,
+            status: "registered".to_string(),
+        })
+        .await
+        .expect("create bad session");
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/sessions/{}/video", bad_session.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // 4. Out-of-bounds Range -> 416 Range Not Satisfiable
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/sessions/{}/video", session.id))
+                .header(header::RANGE, "bytes=200-300")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+    // 5. Missing file on disk -> 404 VIDEO_MISSING
+    std::fs::remove_file(&video_path).expect("remove dummy video");
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/sessions/{}/video", session.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let err = json_body(resp).await;
+    assert_eq!(err["code"], "VIDEO_MISSING");
+}
+
+#[tokio::test]
+async fn swap_corners_endpoint_flips_metrics_without_pose_reinference() {
+    let (app, state, _secrets, tmp) = setup_test_app().await;
+    let bpose_path = tmp.path().join("poses").join("sess-swap.bpose");
+    let frames = build_asymmetric_frames();
+    let round = RoundSegment {
+        id: "r1".to_string(),
+        round_number: 1,
+        label: "1R".to_string(),
+        start_ms: 0,
+        end_ms: 4000,
+        is_partial: false,
+        detect_source: "manual".to_string(),
+        confidence: 1.0,
+        corner_swapped: false,
+    };
+    let calib = RingCalibration::default();
+    let bpose = BposeFile {
+        header: BposeHeader {
+            version: BPOSE_VERSION,
+            fps: 10.0,
+            width: 1280,
+            height: 720,
+            model_id: "test-mock".to_string(),
+            frame_count: frames.len() as u32,
+            ring_json: serde_json::to_string(&calib).unwrap(),
+        },
+        frames: frames.clone(),
+    };
+    write_bpose(&bpose_path, &bpose).expect("write bpose");
+
+    let initial = compute_session_metrics(&frames, std::slice::from_ref(&round), Some(&calib));
+    let before_red = initial
+        .round_metrics
+        .iter()
+        .find(|m| m.corner == Corner::Red)
+        .unwrap()
+        .clone();
+    let before_blue = initial
+        .round_metrics
+        .iter()
+        .find(|m| m.corner == Corner::Blue)
+        .unwrap()
+        .clone();
+    assert!(
+        before_red.punch_total > before_blue.punch_total,
+        "expected red punch_total ({}) > blue ({})",
+        before_red.punch_total,
+        before_blue.punch_total
+    );
+    assert!(
+        (before_red.offense_score - before_blue.offense_score).abs() > 1.0,
+        "expected distinct offense scores before swap"
+    );
+
+    let video_path = tmp.path().join("swap.mp4");
+    std::fs::write(&video_path, b"dummy").unwrap();
+    state
+        .repo
+        .create_session(&NewSession {
+            id: "sess-swap".to_string(),
+            video_path: video_path.to_string_lossy().to_string(),
+            proxy_path: None,
+            video_hash: None,
+            recorded_date: "2026-12-28".to_string(),
+            date_source: DateSource::Manual,
+            duration_ms: 4000,
+            fps: 10.0,
+            width: 1280,
+            height: 720,
+            red_profile_id: None,
+            blue_profile_id: None,
+            red_display_name: None,
+            blue_display_name: None,
+            primary_corner: None,
+            ring_preset_id: None,
+            calibration_json: Some(serde_json::to_string(&calib).unwrap()),
+            pose_cache_path: Some(bpose_path.to_string_lossy().to_string()),
+            pose_model_id: Some("test-mock".to_string()),
+            status: "completed".to_string(),
+        })
+        .await
+        .unwrap();
+    state
+        .repo
+        .replace_rounds("sess-swap", &[round])
+        .await
+        .unwrap();
+    state
+        .repo
+        .replace_round_metrics_and_events(
+            "sess-swap",
+            &initial.round_metrics,
+            &initial.key_events,
+        )
+        .await
+        .unwrap();
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/sessions/sess-swap/swap-corners")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "from_ms": 0 }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert_eq!(body["rounds"][0]["corner_swapped"], true);
+
+    let after_metrics = state.repo.list_round_metrics("sess-swap").await.unwrap();
+    let after_red = after_metrics
+        .iter()
+        .find(|m| m.corner == Corner::Red)
+        .unwrap();
+    let after_blue = after_metrics
+        .iter()
+        .find(|m| m.corner == Corner::Blue)
+        .unwrap();
+
+    assert!((after_red.offense_score - before_blue.offense_score).abs() < 1e-4);
+    assert!((after_blue.offense_score - before_red.offense_score).abs() < 1e-4);
+    assert_eq!(after_red.punch_total, before_blue.punch_total);
+    assert_eq!(after_blue.punch_total, before_red.punch_total);
+
+    let reloaded = read_bpose(&bpose_path).expect("reload bpose");
+    assert_eq!(reloaded.frames[0].persons[0].corner, Some(Corner::Blue));
+    assert_eq!(reloaded.frames[0].persons[1].corner, Some(Corner::Red));
+}
+
+#[tokio::test]
+async fn ai_provider_put_stores_api_key_only_in_secret_store() {
+    let (app, state, secrets, _tmp) = setup_test_app().await;
+    let fake_secret = "sk-ant-super-secret-value-12345";
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/ai/providers/anthropic")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "provider_type": "Anthropic",
+                        "display_name": "Anthropic Claude",
+                        "default_model": "claude-sonnet-4-20250514",
+                        "supports_vision": true,
+                        "api_key": fake_secret,
+                        "enabled": true,
+                        "priority": 10
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let put_json = json_body(resp).await;
+    assert_eq!(put_json["has_api_key"], true);
+    assert!(
+        !put_json.to_string().contains(fake_secret),
+        "PUT response must never leak raw api_key"
+    );
+
+    // Check SecretStore holds the key.
+    assert_eq!(
+        secrets.get_secret("anthropic").unwrap().as_deref(),
+        Some(fake_secret)
+    );
+
+    // Check SQLite row holds only secret_ref, never plaintext key.
+    let configs = state.repo.list_ai_provider_configs().await.unwrap();
+    let cfg = configs.iter().find(|c| c.id == "anthropic").unwrap();
+    assert_eq!(cfg.secret_ref.as_deref(), Some("anthropic"));
+    let serialized = serde_json::to_string(cfg).unwrap();
+    assert!(!serialized.contains(fake_secret));
+
+    // Check GET /api/ai/providers masks secret.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/ai/providers")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let get_json = json_body(resp).await;
+    assert!(!get_json.to_string().contains(fake_secret));
+    let found = get_json["configs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "anthropic")
+        .unwrap();
+    assert_eq!(found["has_api_key"], true);
+
+    // Check POST /api/ai/providers/test reports configured for anthropic and ok for rule.
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/ai/providers/test")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "provider_id": "anthropic" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let test_json = json_body(resp).await;
+    assert_eq!(test_json["ok"], true);
+    assert!(!test_json.to_string().contains(fake_secret));
+}
+
+#[tokio::test]
+async fn create_session_defaults_names_to_hongpro_cheongpro() {
+    let (app, _state, _secrets, tmp) = setup_test_app().await;
+    let video_path = tmp.path().join("sparring_2026-12-20.mp4");
+    std::fs::write(&video_path, b"mp4-stub").unwrap();
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "video_path": video_path.to_string_lossy()
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let body = json_body(resp).await;
+    assert_eq!(body["red_display_name"], "홍프로");
+    assert_eq!(body["blue_display_name"], "청프로");
+    assert_eq!(body["recorded_date"], "2026-12-20");
+    assert_eq!(body["date_source"], "Filename");
+}
+
+#[tokio::test]
+async fn upload_sanitizes_filename_and_streams_into_data_dir_videos() {
+    let (app, _state, _secrets, tmp) = setup_test_app().await;
+    let boundary = "----BoxingBoundary123";
+    let payload = format!(
+        "--{boundary}\r\n\
+         Content-Disposition: form-data; name=\"file\"; filename=\"../../evil_2026-11-05.mp4\"\r\n\
+         Content-Type: video/mp4\r\n\r\n\
+         FAKEVIDEO123456\r\n\
+         --{boundary}--\r\n"
+    );
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/sessions/upload")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let body = json_body(resp).await;
+    let saved_path = Path::new(body["video_path"].as_str().unwrap());
+    assert!(saved_path.starts_with(tmp.path().join("videos")));
+    assert!(saved_path.exists());
+    let file_name = saved_path.file_name().unwrap().to_string_lossy();
+    assert!(!file_name.contains(".."));
+    assert!(file_name.ends_with("evil_2026-11-05.mp4"));
+    assert_eq!(std::fs::read(saved_path).unwrap(), b"FAKEVIDEO123456");
+    assert_eq!(body["red_display_name"], "홍프로");
+    assert_eq!(body["blue_display_name"], "청프로");
+}
+
+#[cfg(not(target_os = "windows"))]
+#[tokio::test]
+async fn pick_video_dialog_returns_501_on_non_windows() {
+    let (app, _state, _secrets, _tmp) = setup_test_app().await;
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/dialog/pick-video")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+    let body = json_body(resp).await;
+    assert_eq!(body["code"], "NATIVE_DIALOG_UNSUPPORTED");
+}
+
+#[tokio::test]
+async fn patch_rounds_and_get_poses_work_with_bpose_cache() {
+    let (app, state, _secrets, tmp) = setup_test_app().await;
+    let bpose_path = tmp.path().join("poses").join("sess-patch.bpose");
+    let frames = build_asymmetric_frames();
+    let calib = RingCalibration::default();
+    write_bpose(
+        &bpose_path,
+        &BposeFile {
+            header: BposeHeader {
+                version: BPOSE_VERSION,
+                fps: 10.0,
+                width: 1280,
+                height: 720,
+                model_id: "test-mock".to_string(),
+                frame_count: frames.len() as u32,
+                ring_json: serde_json::to_string(&calib).unwrap(),
+            },
+            frames,
+        },
+    )
+    .unwrap();
+
+    state
+        .repo
+        .create_session(&NewSession {
+            id: "sess-patch".to_string(),
+            video_path: tmp.path().join("p.mp4").to_string_lossy().to_string(),
+            proxy_path: None,
+            video_hash: None,
+            recorded_date: "2026-12-10".to_string(),
+            date_source: DateSource::Manual,
+            duration_ms: 4000,
+            fps: 10.0,
+            width: 1280,
+            height: 720,
+            red_profile_id: None,
+            blue_profile_id: None,
+            red_display_name: None,
+            blue_display_name: None,
+            primary_corner: None,
+            ring_preset_id: None,
+            calibration_json: Some(serde_json::to_string(&calib).unwrap()),
+            pose_cache_path: Some(bpose_path.to_string_lossy().to_string()),
+            pose_model_id: Some("test-mock".to_string()),
+            status: "completed".to_string(),
+        })
+        .await
+        .unwrap();
+
+    let rounds = vec![
+        RoundSegment {
+            id: "r1".to_string(),
+            round_number: 1,
+            label: "1R".to_string(),
+            start_ms: 0,
+            end_ms: 2000,
+            is_partial: false,
+            detect_source: "manual".to_string(),
+            confidence: 1.0,
+            corner_swapped: false,
+        },
+        RoundSegment {
+            id: "r2".to_string(),
+            round_number: 2,
+            label: "2R".to_string(),
+            start_ms: 2000,
+            end_ms: 3900,
+            is_partial: false,
+            detect_source: "manual".to_string(),
+            confidence: 1.0,
+            corner_swapped: false,
+        },
+    ];
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri("/api/sessions/sess-patch/rounds")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "rounds": rounds }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let patched = json_body(resp).await;
+    assert_eq!(patched["round_metrics"].as_array().unwrap().len(), 4);
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/sessions/sess-patch/poses?round_id=r1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let poses = json_body(resp).await;
+    let returned_frames = poses["frames"].as_array().unwrap();
+    assert!(!returned_frames.is_empty());
+    assert!(returned_frames
+        .iter()
+        .all(|f| f["pts_ms"].as_u64().unwrap() <= 2000));
+}
+
+#[tokio::test]
+async fn ring_presets_calendar_trends_and_role_models_work() {
+    let (app, state, _secrets, _tmp) = setup_test_app().await;
+
+    // Ring presets POST -> GET -> PATCH
+    let calib = RingCalibration {
+        corners: [
+            Point2D { x: 10.0, y: 10.0 },
+            Point2D { x: 500.0, y: 10.0 },
+            Point2D { x: 500.0, y: 500.0 },
+            Point2D { x: 10.0, y: 500.0 },
+        ],
+        width_m: 6.0,
+        height_m: 6.0,
+        red_post: Point2D { x: 10.0, y: 10.0 },
+        blue_post: Point2D { x: 500.0, y: 500.0 },
+    };
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/ring-presets")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "name": "A링", "calibration": calib }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let created = json_body(resp).await;
+    let preset_id = created["id"].as_str().unwrap().to_string();
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri("/api/ring-presets")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "id": preset_id, "name": "A링 수정" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(json_body(resp).await["name"], "A링 수정");
+
+    // Seed boxer profile + session + round metrics for calendar & trends
+    state
+        .repo
+        .upsert_boxer_profile(&NewBoxerProfile {
+            id: "kim".to_string(),
+            name: "김철수".to_string(),
+            stance: "orthodox".to_string(),
+            weight_class: Some("welter".to_string()),
+            notes: None,
+            is_anonymous: false,
+        })
+        .await
+        .unwrap();
+    let round = RoundSegment {
+        id: "tr-r1".to_string(),
+        round_number: 1,
+        label: "1R".to_string(),
+        start_ms: 0,
+        end_ms: 3000,
+        is_partial: false,
+        detect_source: "manual".to_string(),
+        confidence: 1.0,
+        corner_swapped: false,
+    };
+    state
+        .repo
+        .create_session(&NewSession {
+            id: "tr-s1".to_string(),
+            video_path: "/tmp/nonexistent.mp4".to_string(),
+            proxy_path: None,
+            video_hash: None,
+            recorded_date: "2026-12-15".to_string(),
+            date_source: DateSource::Manual,
+            duration_ms: 3000,
+            fps: 10.0,
+            width: 1280,
+            height: 720,
+            red_profile_id: Some("kim".to_string()),
+            blue_profile_id: None,
+            red_display_name: Some("김철수".to_string()),
+            blue_display_name: None,
+            primary_corner: Some(Corner::Red),
+            ring_preset_id: None,
+            calibration_json: None,
+            pose_cache_path: None,
+            pose_model_id: None,
+            status: "completed".to_string(),
+        })
+        .await
+        .unwrap();
+    state
+        .repo
+        .replace_rounds("tr-s1", std::slice::from_ref(&round))
+        .await
+        .unwrap();
+    let out = compute_session_metrics(&build_asymmetric_frames(), &[round], None);
+    state
+        .repo
+        .replace_round_metrics_and_events("tr-s1", &out.round_metrics, &out.key_events)
+        .await
+        .unwrap();
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/calendar?month=2026-12")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let cal = json_body(resp).await;
+    assert_eq!(cal.as_array().unwrap().len(), 1);
+    assert_eq!(cal[0]["date"], "2026-12-15");
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/trends?profile_id=kim&from=2026-12-01&to=2026-12-31")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let trends = json_body(resp).await;
+    assert_eq!(trends["points"].as_array().unwrap().len(), 1);
+    assert_eq!(trends["points"][0]["corner"], "Red");
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/role-models")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let rm = json_body(resp).await;
+    assert!(!rm.as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn video_stream_blocks_symlinks_and_handles_range_edge_cases() {
+    let (app, state, _secrets, tmp) = setup_test_app().await;
+    let videos_dir = tmp.path().join("videos");
+    std::fs::create_dir_all(&videos_dir).unwrap();
+    let video_path = videos_dir.join("range_edge.mp4");
+    let content: Vec<u8> = (0..100u8).collect();
+    std::fs::write(&video_path, &content).unwrap();
+
+    state
+        .repo
+        .create_session(&NewSession {
+            id: "sess-edge".to_string(),
+            video_path: video_path.to_string_lossy().to_string(),
+            proxy_path: None,
+            video_hash: None,
+            recorded_date: "2026-12-28".to_string(),
+            date_source: DateSource::Manual,
+            duration_ms: 1000,
+            fps: 30.0,
+            width: 1280,
+            height: 720,
+            red_profile_id: None,
+            blue_profile_id: None,
+            red_display_name: None,
+            blue_display_name: None,
+            primary_corner: None,
+            ring_preset_id: None,
+            calibration_json: None,
+            pose_cache_path: None,
+            pose_model_id: None,
+            status: "registered".to_string(),
+        })
+        .await
+        .unwrap();
+
+    // Suffix range bytes=-10
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/sessions/sess-edge/video")
+                .header(header::RANGE, "bytes=-10")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        resp.headers().get(header::CONTENT_RANGE).unwrap(),
+        "bytes 90-99/100"
+    );
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], &content[90..100]);
+
+    // Open-ended range bytes=90-
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/sessions/sess-edge/video")
+                .header(header::RANGE, "bytes=90-")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        resp.headers().get(header::CONTENT_RANGE).unwrap(),
+        "bytes 90-99/100"
+    );
+
+    // Non-digit sign in Range header -> 416
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/sessions/sess-edge/video")
+                .header(header::RANGE, "bytes=+0-+5")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+    // Case-insensitive query path override -> 403
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/sessions/sess-edge/video?PATH=../../etc/passwd")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // Symlink inside managed videos directory pointing outside -> 403
+    #[cfg(unix)]
+    {
+        let secret_file = tmp.path().join("outside_secret.txt");
+        std::fs::write(&secret_file, b"TOP_SECRET").unwrap();
+        let symlink_path = videos_dir.join("escape.mp4");
+        std::os::unix::fs::symlink(&secret_file, &symlink_path).unwrap();
+
+        state
+            .repo
+            .create_session(&NewSession {
+                id: "sess-symlink".to_string(),
+                video_path: symlink_path.to_string_lossy().to_string(),
+                proxy_path: None,
+                video_hash: None,
+                recorded_date: "2026-12-28".to_string(),
+                date_source: DateSource::Manual,
+                duration_ms: 1000,
+                fps: 30.0,
+                width: 1280,
+                height: 720,
+                red_profile_id: None,
+                blue_profile_id: None,
+                red_display_name: None,
+                blue_display_name: None,
+                primary_corner: None,
+                ring_preset_id: None,
+                calibration_json: None,
+                pose_cache_path: None,
+                pose_model_id: None,
+                status: "registered".to_string(),
+            })
+            .await
+            .unwrap();
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/sessions/sess-symlink/video")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let err = json_body(resp).await;
+        assert_eq!(err["code"], "INVALID_VIDEO_PATH");
+    }
+
+    // Missing file even with Range header -> 404 VIDEO_MISSING
+    std::fs::remove_file(&video_path).unwrap();
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/sessions/sess-edge/video")
+                .header(header::RANGE, "bytes=0-15")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(json_body(resp).await["code"], "VIDEO_MISSING");
+}
+
+#[tokio::test]
+async fn list_and_get_session_detail_and_clip_export_work() {
+    let (_app, mut state, _secrets, tmp) = setup_test_app().await;
+    let video_path = tmp.path().join("clip_src.mp4");
+    std::fs::write(&video_path, b"VIDEO").unwrap();
+
+    #[cfg(unix)]
+    let app = {
+        use std::os::unix::fs::PermissionsExt;
+        let fake_ffmpeg = tmp.path().join("fake-ffmpeg.sh");
+        // Write the output file passed as the final argument by export_highlight_clip_mp4.
+        std::fs::write(
+            &fake_ffmpeg,
+            "#!/bin/sh\nout=\"\"\nfor arg in \"$@\"; do out=\"$arg\"; done\nprintf 'MP4CLIP' > \"$out\"\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_ffmpeg).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_ffmpeg, perms).unwrap();
+        state.ffmpeg_bin = fake_ffmpeg;
+        build_router(state.clone())
+    };
+    #[cfg(not(unix))]
+    let app = {
+        let _ = &mut state;
+        _app
+    };
+
+    state
+        .repo
+        .upsert_boxer_profile(&NewBoxerProfile {
+            id: "p-red".to_string(),
+            name: "이영희".to_string(),
+            stance: "orthodox".to_string(),
+            weight_class: Some("light".to_string()),
+            notes: None,
+            is_anonymous: false,
+        })
+        .await
+        .unwrap();
+
+    state
+        .repo
+        .create_session(&NewSession {
+            id: "sess-list-1".to_string(),
+            video_path: video_path.to_string_lossy().to_string(),
+            proxy_path: None,
+            video_hash: None,
+            recorded_date: "2026-12-18".to_string(),
+            date_source: DateSource::Manual,
+            duration_ms: 5000,
+            fps: 30.0,
+            width: 1280,
+            height: 720,
+            red_profile_id: Some("p-red".to_string()),
+            blue_profile_id: None,
+            red_display_name: Some("이영희".to_string()),
+            blue_display_name: None,
+            primary_corner: Some(Corner::Red),
+            ring_preset_id: None,
+            calibration_json: None,
+            pose_cache_path: None,
+            pose_model_id: None,
+            status: "registered".to_string(),
+        })
+        .await
+        .unwrap();
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/sessions?from=2026-12-01&to=2026-12-31&name=%EC%9D%B4%EC%98%81%ED%9D%AC&profile_id=p-red")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let list = json_body(resp).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["id"], "sess-list-1");
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/sessions?from=bad-date")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(resp).await["code"], "INVALID_DATE");
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/sessions/sess-list-1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let detail = json_body(resp).await;
+    assert_eq!(detail["session"]["id"], "sess-list-1");
+    assert!(detail["missions"].as_array().unwrap().is_empty());
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/sessions/nonexistent")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(json_body(resp).await["code"], "SESSION_NOT_FOUND");
+
+    // Invalid clip range -> 400
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/sessions/sess-list-1/clips")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "start_ms": 2000, "end_ms": 1000 }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(resp).await["code"], "INVALID_CLIP_RANGE");
+
+    // Happy-path clip export using fake ffmpeg on Unix
+    #[cfg(unix)]
+    {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/sessions/sess-list-1/clips")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "start_ms": 500, "end_ms": 2500, "label": "잽 하이라이트" })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let clip = json_body(resp).await;
+        let clip_path = Path::new(clip["clip_path"].as_str().unwrap());
+        assert!(clip_path.starts_with(tmp.path().join("clips")));
+        assert_eq!(std::fs::read(clip_path).unwrap(), b"MP4CLIP");
+        assert_eq!(clip["label"], "잽 하이라이트");
+    }
+
+    // Missing source video -> 404 VIDEO_MISSING
+    std::fs::remove_file(&video_path).unwrap();
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/sessions/sess-list-1/clips")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "start_ms": 500, "end_ms": 1500 }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(json_body(resp).await["code"], "VIDEO_MISSING");
+}
+
+#[tokio::test]
+async fn upload_rejects_multiple_files_invalid_corner_and_caps_long_names() {
+    let (app, _state, _secrets, tmp) = setup_test_app().await;
+    let boundary = "----EdgeUploadBoundary";
+
+    // Overlong filename (>240 bytes) is capped safely and preserves .mp4 extension.
+    let long_name = format!("{}.mp4", "a".repeat(240));
+    let payload = format!(
+        "--{boundary}\r\n\
+         Content-Disposition: form-data; name=\"file\"; filename=\"{long_name}\"\r\n\
+         Content-Type: video/mp4\r\n\r\nDATA\r\n\
+         --{boundary}--\r\n"
+    );
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/sessions/upload")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let created = json_body(resp).await;
+    let saved = Path::new(created["video_path"].as_str().unwrap());
+    let name = saved.file_name().unwrap().to_string_lossy();
+    assert!(name.len() <= 200, "expected capped filename, got len={}", name.len());
+    assert!(name.ends_with(".mp4"));
+    std::fs::remove_file(saved).unwrap();
+
+    // Duplicate file field -> 400 and cleans up first file.
+    let payload = format!(
+        "--{boundary}\r\n\
+         Content-Disposition: form-data; name=\"file\"; filename=\"one.mp4\"\r\n\r\nONE\r\n\
+         --{boundary}\r\n\
+         Content-Disposition: form-data; name=\"video\"; filename=\"two.mp4\"\r\n\r\nTWO\r\n\
+         --{boundary}--\r\n"
+    );
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/sessions/upload")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(resp).await["code"], "MULTIPLE_FILES_NOT_ALLOWED");
+    assert_eq!(std::fs::read_dir(tmp.path().join("videos")).unwrap().count(), 0);
+
+    // Invalid primary_corner -> 400 and cleans up uploaded file.
+    let payload = format!(
+        "--{boundary}\r\n\
+         Content-Disposition: form-data; name=\"file\"; filename=\"ok.mp4\"\r\n\r\nDATA\r\n\
+         --{boundary}\r\n\
+         Content-Disposition: form-data; name=\"primary_corner\"\r\n\r\ngreen\r\n\
+         --{boundary}--\r\n"
+    );
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/sessions/upload")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(resp).await["code"], "INVALID_PRIMARY_CORNER");
+    assert_eq!(std::fs::read_dir(tmp.path().join("videos")).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn patch_rounds_preserves_existing_rounds_when_pose_cache_missing() {
+    let (app, state, _secrets, tmp) = setup_test_app().await;
+    state
+        .repo
+        .create_session(&NewSession {
+            id: "sess-atomic".to_string(),
+            video_path: tmp.path().join("v.mp4").to_string_lossy().to_string(),
+            proxy_path: None,
+            video_hash: None,
+            recorded_date: "2026-12-10".to_string(),
+            date_source: DateSource::Manual,
+            duration_ms: 4000,
+            fps: 10.0,
+            width: 1280,
+            height: 720,
+            red_profile_id: None,
+            blue_profile_id: None,
+            red_display_name: None,
+            blue_display_name: None,
+            primary_corner: None,
+            ring_preset_id: None,
+            calibration_json: None,
+            pose_cache_path: Some(tmp.path().join("missing.bpose").to_string_lossy().to_string()),
+            pose_model_id: None,
+            status: "completed".to_string(),
+        })
+        .await
+        .unwrap();
+
+    let original_round = RoundSegment {
+        id: "r-orig".to_string(),
+        round_number: 1,
+        label: "1R".to_string(),
+        start_ms: 0,
+        end_ms: 2000,
+        is_partial: false,
+        detect_source: "manual".to_string(),
+        confidence: 1.0,
+        corner_swapped: false,
+    };
+    state
+        .repo
+        .replace_rounds("sess-atomic", &[original_round])
+        .await
+        .unwrap();
+
+    let replacement = RoundSegment {
+        id: "r-new".to_string(),
+        round_number: 1,
+        label: "1R".to_string(),
+        start_ms: 0,
+        end_ms: 3000,
+        is_partial: false,
+        detect_source: "manual".to_string(),
+        confidence: 1.0,
+        corner_swapped: false,
+    };
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri("/api/sessions/sess-atomic/rounds")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "rounds": [replacement] }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(json_body(resp).await["code"], "POSE_CACHE_MISSING");
+
+    let persisted = state.repo.list_rounds("sess-atomic").await.unwrap();
+    assert_eq!(persisted.len(), 1);
+    assert_eq!(persisted[0].id, "r-orig");
+}
+
+#[tokio::test]
+async fn ai_provider_rejects_nested_secret_in_params_and_supports_key_clear() {
+    let (app, _state, secrets, _tmp) = setup_test_app().await;
+
+    // Nested secret key in default_params_json -> 400
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/ai/providers/openai")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "provider_type": "OpenAi",
+                        "default_params_json": r#"{"nested":{"API_KEY":"sk-leak"}}"#
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(resp).await["code"], "SECRET_IN_PARAMS_FORBIDDEN");
+
+    // Store then clear key via empty string.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/ai/providers/openai")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "provider_type": "OpenAi",
+                        "api_key": "sk-openai-temp",
+                        "default_params_json": r#"{"max_tokens":512}"#
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(json_body(resp).await["has_api_key"], true);
+    assert_eq!(
+        secrets.get_secret("openai").unwrap().as_deref(),
+        Some("sk-openai-temp")
+    );
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/ai/providers/openai")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "api_key": "" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(json_body(resp).await["has_api_key"], false);
+    assert_eq!(secrets.get_secret("openai").unwrap(), None);
+}
+
+#[tokio::test]
+async fn trends_validates_date_params_and_ring_preset_patch_by_id() {
+    let (app, _state, _secrets, _tmp) = setup_test_app().await;
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/trends?from=not-a-date")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(resp).await["code"], "INVALID_DATE");
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/ring-presets")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "name": "B링", "calibration": RingCalibration::default() }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let preset_id = json_body(resp).await["id"].as_str().unwrap().to_string();
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/ring-presets/{preset_id}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "name": "B링 변경" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(json_body(resp).await["name"], "B링 변경");
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/ring-presets")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let list = json_body(resp).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["name"], "B링 변경");
+}
