@@ -90,7 +90,7 @@ fn aggregate_metrics(req: &CornerCoachRequest) -> AggregatedMetrics {
 }
 
 fn is_weakness_event(ev: &KeyEvent) -> bool {
-    ev.severity == "warn"
+    matches!(ev.severity.as_str(), "high" | "medium" | "warn")
         || matches!(
             ev.event_type.as_str(),
             "guard_drop" | "recoil_delay" | "corner_trapped" | "fatigue_drop"

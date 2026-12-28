@@ -589,3 +589,110 @@ fn rule_coach_handles_empty_events_without_fabricating_ids() {
         _p.provider_type()
     }
 }
+
+#[test]
+fn prompt_prioritizes_boxing_metrics_severities_over_30_events() {
+    let mut events = Vec::new();
+    for idx in 0..35u64 {
+        let mut ev = sample_event(
+            &format!("ev-punch-{idx:02}"),
+            Corner::Red,
+            "punch",
+            "info",
+            "일반 펀치",
+        );
+        ev.start_ms = idx * 1_000;
+        ev.end_ms = ev.start_ms + 400;
+        ev.peak_ms = ev.start_ms + 200;
+        events.push(ev);
+    }
+
+    let mut late_drop = sample_event("ev-late-drop", Corner::Red, "guard_drop", "high", "반대손 가드 드롭");
+    late_drop.start_ms = 60_000;
+    late_drop.end_ms = 60_500;
+    late_drop.peak_ms = 60_250;
+
+    let mut late_recoil = sample_event("ev-late-recoil", Corner::Red, "recoil_delay", "medium", "회수 지연");
+    late_recoil.start_ms = 65_000;
+    late_recoil.end_ms = 65_400;
+    late_recoil.peak_ms = 65_200;
+
+    let mut late_slip = sample_event("ev-late-slip", Corner::Red, "slip_weave", "info", "슬립 회피");
+    late_slip.start_ms = 70_000;
+    late_slip.end_ms = 70_500;
+    late_slip.peak_ms = 70_250;
+
+    let mut late_combo = sample_event("ev-late-combo", Corner::Red, "combo", "info", "연타 연결");
+    late_combo.start_ms = 75_000;
+    late_combo.end_ms = 76_000;
+    late_combo.peak_ms = 75_500;
+
+    events.extend([late_drop, late_recoil, late_slip, late_combo]);
+
+    let req = sample_request(
+        Corner::Red,
+        "홍프로",
+        "청프로",
+        events,
+        sample_metrics(Corner::Red, 70.0, 4, 280.0, 45.0, 2, Some(-15.0)),
+        false,
+    );
+
+    let (_system, user) = build_corner_prompt(&req);
+    let json_part = user.split_once('\n').expect("telemetry JSON on second line").1;
+    let payload: serde_json::Value = serde_json::from_str(json_part).expect("valid telemetry JSON");
+    let selected = payload["events"].as_array().expect("events array");
+    assert_eq!(selected.len(), 30);
+
+    let selected_ids: HashSet<&str> = selected
+        .iter()
+        .map(|ev| ev["id"].as_str().expect("event id"))
+        .collect();
+
+    for must_keep in ["ev-late-drop", "ev-late-recoil", "ev-late-slip", "ev-late-combo"] {
+        assert!(
+            selected_ids.contains(must_keep),
+            "expected priority event {must_keep} to survive truncation"
+        );
+    }
+    let punch_kept = selected_ids
+        .iter()
+        .filter(|id| id.starts_with("ev-punch-"))
+        .count();
+    assert_eq!(punch_kept, 26);
+    assert!(
+        !selected_ids.contains("ev-punch-34"),
+        "expected late plain punch events to be dropped first"
+    );
+
+    // Also verify rule coach classifies boxing-metrics "high"/"medium" severities as weaknesses
+    // even for generic event types not hardcoded in the event_type fallback list.
+    let severity_red = sample_request(
+        Corner::Red,
+        "홍프로",
+        "청프로",
+        vec![
+            sample_event("ev-high-custom", Corner::Red, "exposure_spike", "high", "위험 노출"),
+            sample_event("ev-info-combo", Corner::Red, "combo", "info", "깔끔한 연타"),
+        ],
+        sample_metrics(Corner::Red, 72.0, 2, 240.0, 50.0, 2, None),
+        false,
+    );
+    let severity_blue = sample_request(
+        Corner::Blue,
+        "청프로",
+        "홍프로",
+        vec![
+            sample_event("ev-med-custom", Corner::Blue, "exposure_spike", "medium", "주의 노출"),
+            sample_event("ev-info-slip", Corner::Blue, "slip_weave", "info", "회피 성공"),
+        ],
+        sample_metrics(Corner::Blue, 75.0, 1, 220.0, 50.0, 3, None),
+        false,
+    );
+    let report = DeterministicRuleCoach.generate_report(&severity_red, &severity_blue);
+    assert_eq!(report.red.weaknesses[0].event_ids, vec!["ev-high-custom"]);
+    assert_eq!(report.red.strengths[0].event_ids, vec!["ev-info-combo"]);
+    assert_eq!(report.blue.weaknesses[0].event_ids, vec!["ev-med-custom"]);
+    assert_eq!(report.blue.strengths[0].event_ids, vec!["ev-info-slip"]);
+}
+

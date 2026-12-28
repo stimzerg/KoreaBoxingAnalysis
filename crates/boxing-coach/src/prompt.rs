@@ -53,20 +53,31 @@ struct CompactTelemetry<'a> {
     catalog_candidates: Vec<CompactCatalogCandidate<'a>>,
 }
 
+fn event_priority(ev: &KeyEvent) -> u8 {
+    match ev.severity.as_str() {
+        "high" | "warn" => 0,
+        "medium" => 1,
+        "strength" => 2,
+        _ if matches!(
+            ev.event_type.as_str(),
+            "combo" | "slip_weave" | "near_exchange"
+        ) =>
+        {
+            2
+        }
+        _ => 3,
+    }
+}
+
 fn select_prompt_events(events: &[KeyEvent], target_corner: Corner) -> Vec<CompactEvent<'_>> {
     let mut indexed: Vec<(usize, &KeyEvent)> = events.iter().enumerate().collect();
     if indexed.len() > MAX_PROMPT_EVENTS {
         indexed.sort_by_key(|(idx, ev)| {
             let corner_rank = u8::from(ev.corner != target_corner);
-            let priority = match ev.severity.as_str() {
-                "warn" => 0,
-                "strength" => 1,
-                _ => 2,
-            };
-            (corner_rank, priority, *idx)
+            (corner_rank, event_priority(ev), ev.start_ms, *idx)
         });
         indexed.truncate(MAX_PROMPT_EVENTS);
-        indexed.sort_by_key(|(idx, _)| *idx);
+        indexed.sort_by_key(|(idx, ev)| (ev.start_ms, *idx));
     }
     indexed
         .into_iter()
