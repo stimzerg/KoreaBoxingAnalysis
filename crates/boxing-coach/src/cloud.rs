@@ -7,9 +7,10 @@ use boxing_storage::SecretStore;
 use serde_json::{json, Value};
 
 use crate::provider::{
-    build_http_client, build_openai_chat_body, encode_jpeg_base64, extract_openai_chat_content,
-    openai_chat_url, prepare_prompts, strip_trailing_slash, truncate_error_body,
-    wrap_thinking_if_present, CoachProvider, CornerCoachRequest, DEFAULT_PROVIDER_TIMEOUT,
+    build_http_client, build_openai_chat_body, encode_jpeg_base64, openai_chat_url,
+    post_openai_chat_with_schema_fallback, prepare_prompts, strip_trailing_slash,
+    truncate_error_body, wrap_thinking_if_present, CoachProvider, CornerCoachRequest,
+    DEFAULT_PROVIDER_TIMEOUT,
 };
 use crate::{CoachError, Result};
 
@@ -18,6 +19,23 @@ const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com";
 const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com";
 const ANTHROPIC_API_VERSION: &str = "2023-06-01";
 const CLOUD_MAX_TOKENS: u32 = 4096;
+
+fn validate_gemini_model_id(model_id: &str) -> Result<()> {
+    if model_id.is_empty() {
+        return Err(CoachError::Provider(
+            "gemini model_id must not be empty".to_string(),
+        ));
+    }
+    if model_id
+        .chars()
+        .any(|c| matches!(c, '/' | '?' | '#') || c.is_whitespace() || c.is_ascii_control())
+    {
+        return Err(CoachError::Provider(format!(
+            "gemini model_id {model_id:?} contains disallowed URL or control characters"
+        )));
+    }
+    Ok(())
+}
 
 pub struct CloudApiProvider {
     id: String,
@@ -196,31 +214,17 @@ impl CloudApiProvider {
         };
         let url = openai_chat_url(&self.base_url);
         let body = build_openai_chat_body(&self.model, req, self.supports_vision, false, temperature);
+        let allow_fallback = self.provider_type == AiProviderType::OpenAiCompat;
 
-        let resp = self
-            .client
-            .post(url)
-            .bearer_auth(api_key)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| CoachError::Provider(format!("{label} request failed: {e}")))?;
-
-        let status = resp.status();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| CoachError::Provider(format!("{label} response read failed: {e}")))?;
-        if !status.is_success() {
-            return Err(CoachError::Provider(format!(
-                "{label} returned HTTP {status}: {}",
-                truncate_error_body(&text)
-            )));
-        }
-
-        let json: Value = serde_json::from_str(&text)
-            .map_err(|e| CoachError::Provider(format!("{label} invalid JSON response: {e}")))?;
-        extract_openai_chat_content(&json, label)
+        post_openai_chat_with_schema_fallback(
+            &self.client,
+            &url,
+            Some(api_key),
+            body,
+            label,
+            allow_fallback,
+        )
+        .await
     }
 
     async fn call_gemini(
@@ -246,7 +250,12 @@ impl CloudApiProvider {
         }
 
         let model_id = self.model.strip_prefix("models/").unwrap_or(&self.model);
-        let url = format!("{}/v1beta/models/{model_id}:generateContent", self.base_url);
+        validate_gemini_model_id(model_id)?;
+        let url = if self.base_url.ends_with("/v1beta") {
+            format!("{}/models/{model_id}:generateContent", self.base_url)
+        } else {
+            format!("{}/v1beta/models/{model_id}:generateContent", self.base_url)
+        };
         let body = json!({
             "systemInstruction": {
                 "parts": [{ "text": system }]

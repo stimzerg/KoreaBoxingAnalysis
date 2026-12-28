@@ -47,6 +47,8 @@ fn model_supports_vision(model_name: &str) -> bool {
     [
         "gemma4",
         "gemma-4",
+        "qwen3.5",
+        "qwen-3.5",
         "qwen3-vl",
         "qwen2.5-vl",
         "qwen2-vl",
@@ -64,9 +66,9 @@ async fn probe_ollama(client: &reqwest::Client, base_url: &str) -> DiscoveredPro
     let url = format!("{}/api/tags", strip_trailing_slash(base_url));
     let mut models = Vec::new();
     let status = match client.get(url).send().await {
-        Ok(resp) if resp.status().is_success() => {
-            if let Ok(json) = resp.json::<Value>().await {
-                if let Some(arr) = json.get("models").and_then(Value::as_array) {
+        Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
+            Ok(json) => match json.get("models").and_then(Value::as_array) {
+                Some(arr) => {
                     for entry in arr {
                         if let Some(name) = entry.get("name").and_then(Value::as_str) {
                             if !name.trim().is_empty() {
@@ -74,10 +76,12 @@ async fn probe_ollama(client: &reqwest::Client, base_url: &str) -> DiscoveredPro
                             }
                         }
                     }
+                    "running"
                 }
-            }
-            "running"
-        }
+                None => "unreachable",
+            },
+            Err(_) => "unreachable",
+        },
         _ => "unreachable",
     };
 
@@ -107,9 +111,9 @@ async fn probe_lm_studio(client: &reqwest::Client, base_url: &str) -> Discovered
 
     let mut models = Vec::new();
     let status = match client.get(url).send().await {
-        Ok(resp) if resp.status().is_success() => {
-            if let Ok(json) = resp.json::<Value>().await {
-                if let Some(arr) = json.get("data").and_then(Value::as_array) {
+        Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
+            Ok(json) => match json.get("data").and_then(Value::as_array) {
+                Some(arr) => {
                     for entry in arr {
                         if let Some(id) = entry.get("id").and_then(Value::as_str) {
                             if !id.trim().is_empty() {
@@ -117,10 +121,12 @@ async fn probe_lm_studio(client: &reqwest::Client, base_url: &str) -> Discovered
                             }
                         }
                     }
+                    "running"
                 }
-            }
-            "running"
-        }
+                None => "unreachable",
+            },
+            Err(_) => "unreachable",
+        },
         _ => "unreachable",
     };
 

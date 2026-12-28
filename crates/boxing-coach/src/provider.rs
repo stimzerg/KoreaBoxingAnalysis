@@ -279,6 +279,65 @@ pub(crate) fn extract_openai_chat_content(resp_json: &Value, label: &str) -> Res
     Ok(wrap_thinking_if_present(&content, reasoning))
 }
 
+pub(crate) async fn send_openai_chat_request(
+    client: &reqwest::Client,
+    url: &str,
+    bearer_token: Option<&str>,
+    body: &Value,
+    label: &str,
+) -> Result<(reqwest::StatusCode, String)> {
+    let mut req = client.post(url).json(body);
+    if let Some(token) = bearer_token {
+        req = req.bearer_auth(token);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| CoachError::Provider(format!("{label} request failed: {e}")))?;
+
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| CoachError::Provider(format!("{label} response read failed: {e}")))?;
+    Ok((status, text))
+}
+
+pub(crate) async fn post_openai_chat_with_schema_fallback(
+    client: &reqwest::Client,
+    url: &str,
+    bearer_token: Option<&str>,
+    mut body: Value,
+    label: &str,
+    allow_json_object_fallback: bool,
+) -> Result<String> {
+    let (status, text) = send_openai_chat_request(client, url, bearer_token, &body, label).await?;
+
+    let (status, text) = if allow_json_object_fallback
+        && matches!(status.as_u16(), 400 | 422)
+        && body
+            .pointer("/response_format/type")
+            .and_then(Value::as_str)
+            == Some("json_schema")
+    {
+        body["response_format"] = json!({ "type": "json_object" });
+        send_openai_chat_request(client, url, bearer_token, &body, label).await?
+    } else {
+        (status, text)
+    };
+
+    if !status.is_success() {
+        return Err(CoachError::Provider(format!(
+            "{label} returned HTTP {status}: {}",
+            truncate_error_body(&text)
+        )));
+    }
+
+    let json: Value = serde_json::from_str(&text)
+        .map_err(|e| CoachError::Provider(format!("{label} invalid JSON response: {e}")))?;
+    extract_openai_chat_content(&json, label)
+}
+
 pub(crate) fn truncate_error_body(body: &str) -> String {
     const MAX_CHARS: usize = 300;
     match body.char_indices().nth(MAX_CHARS) {

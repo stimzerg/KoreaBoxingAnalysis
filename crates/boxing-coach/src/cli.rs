@@ -27,7 +27,24 @@ pub fn validate_cli_model_name(model: &str) -> Result<()> {
     if model.chars().any(|c| {
         c.is_whitespace()
             || c.is_ascii_control()
-            || matches!(c, '&' | '|' | ';' | '<' | '>' | '`' | '$' | '^' | '%' | '\r' | '\n')
+            || matches!(
+                c,
+                '&' | '|'
+                    | ';'
+                    | '<'
+                    | '>'
+                    | '`'
+                    | '$'
+                    | '^'
+                    | '%'
+                    | '"'
+                    | '\''
+                    | '!'
+                    | '('
+                    | ')'
+                    | '\r'
+                    | '\n'
+            )
     }) {
         return Err(CoachError::Provider(format!(
             "CLI model name {model:?} contains disallowed whitespace, control, or shell metacharacters"

@@ -71,13 +71,7 @@ const RECOACH_PROVIDER_OPTIONS: ReadonlyArray<{
   unsupportedReason?: string;
 }> = [
   { id: "ollama", label: "Google Gemma 4 (Ollama)", requiresConsent: false },
-  {
-    id: "lmstudio",
-    label: "LM Studio (미지원 — OpenAI-Compatible 사용)",
-    requiresConsent: false,
-    unsupportedReason:
-      "LM Studio 재코칭은 현재 직접 지원되지 않습니다. Ollama 또는 OpenAI-Compatible API를 사용하세요.",
-  },
+  { id: "lmstudio", label: "LM Studio (로컬 OpenAI 호환)", requiresConsent: false },
   { id: "dory", label: "Dory2.0 4B (실험/텍스트 전용)", requiresConsent: false },
   { id: "claude", label: "Claude CLI (공식 로그인)", requiresConsent: true },
   { id: "codex", label: "Codex CLI (공식 로그인)", requiresConsent: true },
@@ -187,8 +181,14 @@ export function SettingsPage({
       if (doryCfg) {
         setDoryBaseUrl(doryCfg.base_url ?? "");
         const params = safeParseJsonObject(doryCfg.default_params_json);
-        if (typeof params.custom_llama_bin === "string") {
-          setDoryBinPath(params.custom_llama_bin);
+        const hydratedBin =
+          typeof params.custom_llama_bin === "string" && params.custom_llama_bin.trim()
+            ? params.custom_llama_bin
+            : typeof params.custom_dory_llama_bin === "string"
+              ? params.custom_dory_llama_bin
+              : null;
+        if (hydratedBin !== null) {
+          setDoryBinPath(hydratedBin);
         }
         if (
           params.loop_count === 1 ||

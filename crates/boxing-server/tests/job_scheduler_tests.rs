@@ -351,8 +351,9 @@ struct MockCoachFactory {
     entered: Option<Arc<Notify>>,
 }
 
+#[async_trait]
 impl CoachProviderFactory for MockCoachFactory {
-    fn create(
+    async fn create(
         &self,
         provider_id: Option<&str>,
         model_name: Option<&str>,
@@ -2075,3 +2076,279 @@ async fn normalized_calibration_scales_to_decoded_pose_dims_and_filters_spectato
     }
 }
 
+#[tokio::test]
+async fn recoach_with_lm_studio_via_default_factory_falls_back_from_json_schema() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = StorageRepo::open_sqlite(Path::new(":memory:"))
+        .await
+        .expect("open sqlite");
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+    let catalog = Arc::new(
+        RoleModelCatalog::from_json_str(include_str!("../../../catalog/role_models.seed.json"))
+            .expect("catalog"),
+    );
+
+    // Seed mock LM Studio server that rejects json_schema with HTTP 400 and succeeds with json_object.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let lm_addr = listener.local_addr().unwrap();
+    let req_formats = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let req_formats_clone = req_formats.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let header_end = loop {
+                let Ok(n) = stream.read(&mut chunk).await else {
+                    break None;
+                };
+                if n == 0 {
+                    break None;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break Some(pos + 4);
+                }
+            };
+            let Some(hend) = header_end else { continue };
+            let head = String::from_utf8_lossy(&buf[..hend]);
+            let content_len = head
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            while buf.len() < hend + content_len {
+                let Ok(n) = stream.read(&mut chunk).await else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let body: Value =
+                serde_json::from_slice(&buf[hend..(hend + content_len).min(buf.len())])
+                    .unwrap_or(Value::Null);
+            let fmt = body
+                .pointer("/response_format/type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            req_formats_clone.lock().await.push(fmt.clone());
+            if fmt == "json_schema" {
+                let err_body = r#"{"error":"json_schema unsupported"}"#;
+                let resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    err_body.len(),
+                    err_body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                continue;
+            }
+            let msg_str = body["messages"].to_string();
+            let (corner, ev_id) = if msg_str.contains("ev-blue-lm") {
+                ("Blue", "ev-blue-lm")
+            } else {
+                ("Red", "ev-red-lm")
+            };
+            let report = json!({
+                "corner": corner,
+                "summary_ko": "전반적으로 잽 운영은 안정적이었으나 근접 교환 직후 가드 복귀가 늦었습니다.",
+                "offense_review_ko": "거리 탐색용 잽과 스트레이트 연결이 안정적이었습니다.",
+                "defense_review_ko": "중거리 가드는 무난하지만 훅 대응 시 턱이 들렸습니다.",
+                "strengths": [{
+                    "title_ko": "안정적인 잽",
+                    "detail_ko": "앞손 잽으로 거리를 꾸준히 조절했습니다.",
+                    "solution_ko": "투잽 이후 측면 스텝을 추가하세요.",
+                    "event_ids": [ev_id]
+                }],
+                "weaknesses": [{
+                    "title_ko": "가드 드롭",
+                    "detail_ko": "스트레이트 후 반대손이 내려갔습니다.",
+                    "solution_ko": "반대손을 볼에 고정하세요.",
+                    "event_ids": [ev_id]
+                }],
+                "drills": [{
+                    "category": "방어",
+                    "name_ko": "거울 앞 가드 고정 드릴",
+                    "sets_rounds": "3라운드 × 2분",
+                    "focus_ko": "펀치 순간 반대손 위치를 확인합니다."
+                }],
+                "missions": [{
+                    "title_ko": "가드 드롭률 줄이기",
+                    "metric_key": "guard_drop_rate",
+                    "operator": "Lte",
+                    "target_value": 10.0,
+                    "baseline_value": 20.0
+                }],
+                "role_model_ids": []
+            });
+            let resp_body = json!({
+                "choices": [{
+                    "message": { "role": "assistant", "content": report.to_string() }
+                }]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    repo.upsert_ai_provider_config(&boxing_storage::NewAiProviderConfig {
+        id: "lmstudio".to_string(),
+        provider_type: AiProviderType::LmStudio,
+        display_name: "LM Studio".to_string(),
+        base_url: Some(format!("http://{lm_addr}")),
+        default_model: Some("qwen3.5-9b".to_string()),
+        supports_vision: true,
+        default_params_json: "{}".to_string(),
+        secret_ref: None,
+        enabled: true,
+        priority: 20,
+    })
+    .await
+    .unwrap();
+
+    // Write valid .bpose cache and seed round metrics + key events.
+    let cache_dir = tmp.path().join("cache");
+    tokio::fs::create_dir_all(&cache_dir).await.unwrap();
+    let bpose_path = cache_dir.join("sess-lm.bpose");
+    write_bpose(
+        &bpose_path,
+        &BposeFile {
+            header: BposeHeader {
+                version: BPOSE_VERSION,
+                fps: 10.0,
+                width: 1000,
+                height: 800,
+                model_id: "mock-pose".to_string(),
+                frame_count: 1,
+                ring_json: "{}".to_string(),
+            },
+            frames: vec![PoseFrame {
+                frame_idx: 0,
+                pts_ms: 0,
+                persons: vec![],
+            }],
+        },
+    )
+    .unwrap();
+
+    let vpath = tmp.path().join("videos").join("sess-lm.mp4");
+    tokio::fs::create_dir_all(vpath.parent().unwrap()).await.unwrap();
+    tokio::fs::write(&vpath, b"fake").await.unwrap();
+
+    repo.create_session(&NewSession {
+        id: "sess-lm".to_string(),
+        video_path: vpath.to_string_lossy().to_string(),
+        proxy_path: None,
+        video_hash: None,
+        recorded_date: "2026-12-28".to_string(),
+        date_source: DateSource::Manual,
+        duration_ms: 10_000,
+        fps: 10.0,
+        width: 1000,
+        height: 800,
+        red_profile_id: None,
+        blue_profile_id: None,
+        red_display_name: Some("홍프로".to_string()),
+        blue_display_name: Some("청프로".to_string()),
+        primary_corner: Some(Corner::Red),
+        ring_preset_id: None,
+        calibration_json: None,
+        pose_cache_path: Some(bpose_path.to_string_lossy().to_string()),
+        pose_model_id: None,
+        status: "completed".to_string(),
+    })
+    .await
+    .unwrap();
+
+    let rounds = vec![RoundSegment {
+        id: "r1".to_string(),
+        round_number: 1,
+        label: "R1".to_string(),
+        start_ms: 0,
+        end_ms: 10_000,
+        is_partial: false,
+        detect_source: "manual".to_string(),
+        confidence: 1.0,
+        corner_swapped: false,
+    }];
+    let metrics = vec![
+        sample_round_metrics("r1", Corner::Red, 10, 2),
+        sample_round_metrics("r1", Corner::Blue, 10, 2),
+    ];
+    let events = vec![
+        boxing_domain::KeyEvent {
+            id: "ev-red-lm".to_string(),
+            round_id: "r1".to_string(),
+            corner: Corner::Red,
+            event_type: "guard_drop".to_string(),
+            start_ms: 1000,
+            end_ms: 2000,
+            peak_ms: 1400,
+            metric_value: 200.0,
+            severity: "high".to_string(),
+            summary_hint: "가드 드롭".to_string(),
+            keyframe_path: None,
+        },
+        boxing_domain::KeyEvent {
+            id: "ev-blue-lm".to_string(),
+            round_id: "r1".to_string(),
+            corner: Corner::Blue,
+            event_type: "guard_drop".to_string(),
+            start_ms: 3000,
+            end_ms: 4000,
+            peak_ms: 3400,
+            metric_value: 200.0,
+            severity: "high".to_string(),
+            summary_hint: "가드 드롭".to_string(),
+            keyframe_path: None,
+        },
+    ];
+    repo.replace_rounds_and_metrics_and_events("sess-lm", &rounds, &metrics, &events)
+        .await
+        .unwrap();
+
+    let scheduler = JobScheduler::new(repo.clone(), secrets, tmp.path().to_path_buf(), catalog);
+    let mut rx = scheduler.subscribe();
+    let job_id = scheduler.enqueue_recoach("sess-lm", Some("lmstudio".to_string()), None, None);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let ev = tokio::time::timeout_at(deadline, rx.recv())
+            .await
+            .expect("recoach timeout")
+            .expect("recv ok");
+        if ev.job_id == job_id && matches!(ev.stage, JobStage::Completed | JobStage::Failed) {
+            assert_eq!(ev.stage, JobStage::Completed, "recoach failed: {}", ev.message);
+            break;
+        }
+    }
+    server.abort();
+
+    let formats = req_formats.lock().await.clone();
+    assert_eq!(
+        formats,
+        vec!["json_schema", "json_object", "json_schema", "json_object"]
+    );
+    let active = repo
+        .get_active_coaching_report("sess-lm")
+        .await
+        .unwrap()
+        .expect("lmstudio report persisted");
+    assert_eq!(active.provider_id, "lmstudio");
+    assert_eq!(active.model_name, "qwen3.5-9b");
+    assert!(active.language_check_passed);
+}
