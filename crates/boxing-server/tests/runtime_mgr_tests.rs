@@ -697,6 +697,7 @@ fn checked_in_manifest_is_valid_and_honest() {
         "yolo26m-pose",
         "yolo11n-pose",
         "rtmpose-m",
+        "rtmdet-m-person",
         "llama-server-vulkan-cpu",
         "llama-server-cuda",
         "gemma4-e4b",

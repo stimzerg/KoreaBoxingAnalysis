@@ -107,7 +107,19 @@
       "dest_rel_path": "models/pose/rtmpose-m.onnx",
       "license_note": "Apache-2.0 (OpenMMLab RTMPose-M; commercial-friendly Phase 2 replacement option for AGPL YOLO models).",
       "status": "placeholder",
-      "notes": "Unpinned placeholder. Export via MMPose/MMDeploy SimCC pipeline (see tools/export_onnx.py --model rtmpose-m), then pin URL and real SHA-256."
+      "notes": "Unpinned placeholder. Pairs with Apache-2.0 companion person detector rtmdet-m-person (models/pose/rtmdet-m-person.onnx). Export via MMPose/MMDeploy SimCC pipeline (see tools/export_onnx.py --model rtmpose-m), then pin URL and real SHA-256."
+    },
+    {
+      "id": "rtmdet-m-person",
+      "kind": "pose_model",
+      "version": "unpinned-template",
+      "url": "",
+      "sha256": "",
+      "size_bytes": 0,
+      "dest_rel_path": "models/pose/rtmdet-m-person.onnx",
+      "license_note": "Apache-2.0 (OpenMMLab RTMDet-M person detector paired with RTMPose-M for commercial-friendly top-down pose estimation).",
+      "status": "placeholder",
+      "notes": "Unpinned placeholder companion detector for rtmpose-m. Export via MMDeploy or run tools/export_onnx.py --model rtmdet-m-person --hash-only <path>, then pin URL and real SHA-256."
     },
     {
       "id": "llama-server-vulkan-cpu",

@@ -58,6 +58,31 @@ YOLO_MODEL_SPECS: dict[str, dict[str, Any]] = {
 }
 
 
+APACHE_MODEL_SPECS: dict[str, dict[str, Any]] = {
+    "rtmpose-m": {
+        "dest_rel_path": "models/pose/rtmpose-m.onnx",
+        "output_format": "Apache-2.0 SimCC [1,17,384],[1,17,512] (MMDeploy)",
+        "license_note": (
+            "Apache-2.0 (OpenMMLab RTMPose-M; commercial-friendly Phase 2 replacement option)."
+        ),
+    },
+    "rtmdet-m-person": {
+        "dest_rel_path": "models/pose/rtmdet-m-person.onnx",
+        "output_format": "Apache-2.0 RTMDet-M person detector (640x640, MMDeploy)",
+        "license_note": (
+            "Apache-2.0 (OpenMMLab RTMDet-M person detector paired with RTMPose-M for commercial-friendly top-down pose estimation)."
+        ),
+    },
+    "yolox-s-person": {
+        "dest_rel_path": "models/pose/yolox-s-person.onnx",
+        "output_format": "Apache-2.0 YOLOX-S person detector (640x640, raw 0..255)",
+        "license_note": (
+            "Apache-2.0 (Megvii YOLOX-S person detector alternative paired with RTMPose-M for commercial-friendly top-down pose estimation)."
+        ),
+    },
+}
+
+
 def compute_sha256(path: Path) -> tuple[str, int]:
     """Stream-compute lowercase SHA-256 hex digest and file size in bytes."""
     hasher = hashlib.sha256()
@@ -98,14 +123,21 @@ def build_manifest_snippet(
     }
 
 
-def print_rtmpose_guidance() -> None:
+def print_rtmpose_guidance(model_id: str = "rtmpose-m") -> None:
     print(
-        "RTMPose-M (Apache-2.0) export uses MMPose / MMDeploy rather than Ultralytics:\n"
-        "  1. Install mmpose, mmengine, mmcv, and mmdeploy in an isolated Python venv.\n"
-        "  2. Download the official OpenMMLab RTMPose-M SimCC checkpoint + config.\n"
-        "  3. Export with mmdeploy/tools/deploy.py targeting onnxruntime_static (256x192).\n"
-        "  4. Run this script with `--model rtmpose-m --hash-only /path/to/rtmpose-m.onnx`\n"
-        "     to generate the exact SHA-256 and size_bytes snippet for manifest/manifest.json.",
+        f"{model_id} (Apache-2.0) two-stage top-down pose pipeline uses MMPose / MMDeploy:\n"
+        "  1. Install mmpose, mmdet, mmengine, mmcv, and mmdeploy in an isolated Python venv.\n"
+        "  2. Export RTMPose-M SimCC pose model (192x256 -> outputs simcc_x [1,17,384], simcc_y [1,17,512])\n"
+        "     and place at: data/models/pose/rtmpose-m.onnx\n"
+        "  3. Export a companion Apache-2.0 person detector and place alongside it:\n"
+        "     - Preferred: RTMDet-M person detector (640x640, ImageNet norm) -> data/models/pose/rtmdet-m-person.onnx\n"
+        "     - Alternative: YOLOX-S person detector (640x640, raw 0..255)  -> data/models/pose/yolox-s-person.onnx\n"
+        "     (Also auto-detected: rtmdet-nano-person.onnx [320], yolox-m-person.onnx [640], yolox-tiny-person.onnx [416])\n"
+        "  4. Generate real SHA-256 and size_bytes snippets for manifest/manifest.json:\n"
+        "     python3 tools/export_onnx.py --model rtmpose-m --hash-only /path/to/rtmpose-m.onnx\n"
+        "     python3 tools/export_onnx.py --model rtmdet-m-person --hash-only /path/to/rtmdet-m-person.onnx\n"
+        "     python3 tools/export_onnx.py --model yolox-s-person --hash-only /path/to/yolox-s-person.onnx\n"
+        "  5. Select 'rtmpose-m' in Upload & Calibrate or set it as default in AI/Runtime Settings.",
         file=sys.stdout,
     )
 
@@ -197,8 +229,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--model",
-        choices=[*YOLO_MODEL_SPECS.keys(), "rtmpose-m"],
-        help="Target pose model ID.",
+        choices=[*YOLO_MODEL_SPECS.keys(), *APACHE_MODEL_SPECS.keys()],
+        help="Target pose or person detector model ID.",
     )
     parser.add_argument(
         "--weights",
@@ -231,8 +263,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.list:
         for model_id, spec in YOLO_MODEL_SPECS.items():
-            print(f"{model_id:14s}  {spec['dest_rel_path']:32s}  {spec['output_format']}")
-        print("rtmpose-m       models/pose/rtmpose-m.onnx        Apache-2.0 SimCC (MMDeploy)")
+            print(f"{model_id:16s}  {spec['dest_rel_path']:34s}  {spec['output_format']}")
+        for model_id, spec in APACHE_MODEL_SPECS.items():
+            print(f"{model_id:16s}  {spec['dest_rel_path']:34s}  {spec['output_format']}")
         return 0
 
     if not args.model:
@@ -244,27 +277,20 @@ def main(argv: list[str] | None = None) -> int:
         if not target.is_file():
             print(f"Error: file not found: {target}", file=sys.stderr)
             return 1
-        if args.model == "rtmpose-m":
-            dest_rel = "models/pose/rtmpose-m.onnx"
-            license_note = (
-                "Apache-2.0 (OpenMMLab RTMPose-M; commercial-friendly Phase 2 replacement option)."
-            )
-        else:
-            dest_rel = YOLO_MODEL_SPECS[args.model]["dest_rel_path"]
-            license_note = YOLO_MODEL_SPECS[args.model]["license_note"]
+        spec = APACHE_MODEL_SPECS.get(args.model) or YOLO_MODEL_SPECS[args.model]
         snippet = build_manifest_snippet(
             model_id=args.model,
             onnx_path=target,
             version=args.version,
             url=args.url,
-            license_note=license_note,
-            dest_rel_path=dest_rel,
+            license_note=spec["license_note"],
+            dest_rel_path=spec["dest_rel_path"],
         )
         print(json.dumps(snippet, indent=2, ensure_ascii=False))
         return 0
 
-    if args.model == "rtmpose-m":
-        print_rtmpose_guidance()
+    if args.model in APACHE_MODEL_SPECS:
+        print_rtmpose_guidance(args.model)
         return 0
 
     return export_yolo_model(args)

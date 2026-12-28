@@ -128,6 +128,13 @@ export function SettingsPage({
 
   // Re-coach state
   const [selectedSessionId, setSelectedSessionId] = useState("");
+  const [defaultPoseModelId, setDefaultPoseModelId] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem("kba_default_pose_model_id") ?? "";
+    } catch {
+      return "";
+    }
+  });
   const [selectedProviderId, setSelectedProviderId] = useState("ollama");
   const [recoachModelOverride, setRecoachModelOverride] = useState("");
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
@@ -930,6 +937,64 @@ export function SettingsPage({
                   </span>
                 </div>
               ) : null}
+            </div>
+
+            <div className="pose-model-readiness-strip" aria-label="포즈 모델 기본 설정 및 라이선스 준비 상태">
+              <div>
+                <div style={{ marginBottom: "0.3rem" }}>
+                  <strong>포즈 모델 기본 선택 &amp; 라이선스 준비 상태</strong>
+                </div>
+                {(() => {
+                  const rtmposeReady = Boolean(
+                    runtime?.artifacts.some((a) => a.id === "rtmpose-m" && a.installed),
+                  );
+                  const rtmdetReady = Boolean(
+                    runtime?.artifacts.some((a) => a.id === "rtmdet-m-person" && a.installed),
+                  );
+                  const commercialReady = rtmposeReady && rtmdetReady;
+                  return (
+                    <span
+                      className={`mission-pill ${commercialReady ? "pill-achieved" : "pill-partial"}`}
+                    >
+                      {commercialReady
+                        ? "상업용 Apache-2.0 준비 완료"
+                        : "개인 평가 모드 (YOLO26)"}
+                    </span>
+                  );
+                })()}
+              </div>
+              <div className="field-group" style={{ minWidth: "260px" }}>
+                <label htmlFor="default-pose-model-select">기본 포즈 추정 모델</label>
+                <select
+                  id="default-pose-model-select"
+                  value={defaultPoseModelId}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setDefaultPoseModelId(next);
+                    try {
+                      if (next) {
+                        window.localStorage.setItem("kba_default_pose_model_id", next);
+                      } else {
+                        window.localStorage.removeItem("kba_default_pose_model_id");
+                      }
+                    } catch {
+                      // Ignore storage failure
+                    }
+                    setNotice(
+                      next
+                        ? `기본 포즈 모델이 '${next}'로 저장되었습니다.`
+                        : "기본 포즈 모델이 기본값(yolo26n-pose)으로 초기화되었습니다.",
+                    );
+                  }}
+                >
+                  <option value="">기본값 (yolo26n-pose · AGPL-3.0)</option>
+                  <option value="yolo26n-pose">yolo26n-pose (경량 CPU · AGPL-3.0)</option>
+                  <option value="yolo26s-pose">yolo26s-pose (균형 · AGPL-3.0)</option>
+                  <option value="yolo26m-pose">yolo26m-pose (고정밀 GPU · AGPL-3.0)</option>
+                  <option value="yolo11n-pose">yolo11n-pose (레거시 NMS · AGPL-3.0)</option>
+                  <option value="rtmpose-m">rtmpose-m (상업용 Apache-2.0 · RTMDet 동반 필요)</option>
+                </select>
+              </div>
             </div>
 
             <div className="artifact-list">

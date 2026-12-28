@@ -12,6 +12,7 @@ import {
   ApiClientError,
   createRingPreset,
   createSession,
+  getRuntimeStatus,
   listRingPresets,
   patchRingPresetById,
   pickVideoDialog,
@@ -27,8 +28,19 @@ import {
   type Point2D,
   type RingCalibration,
   type RingPresetRow,
+  type RuntimeStatusResponse,
   type SessionRow,
 } from "../types/api";
+
+export const POSE_MODEL_STORAGE_KEY = "kba_default_pose_model_id";
+export const POSE_MODEL_OPTIONS: ReadonlyArray<{ id: string; label: string }> = [
+  { id: "", label: "기본값 (yolo26n-pose · 개인용 AGPL-3.0)" },
+  { id: "yolo26n-pose", label: "yolo26n-pose (경량 CPU · AGPL-3.0)" },
+  { id: "yolo26s-pose", label: "yolo26s-pose (균형 · AGPL-3.0)" },
+  { id: "yolo26m-pose", label: "yolo26m-pose (고정밀 GPU · AGPL-3.0)" },
+  { id: "yolo11n-pose", label: "yolo11n-pose (레거시 NMS · AGPL-3.0)" },
+  { id: "rtmpose-m", label: "rtmpose-m (상업용 Apache-2.0 · RTMDet 동반 필요)" },
+];
 
 export interface UploadCalibratePageProps {
   onOpenSession?: (sessionId: string) => void;
@@ -190,6 +202,14 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
   const [activeJob, setActiveJob] = useState<{ jobId: string; stage: JobStage } | null>(
     null,
   );
+  const [runtimeStatus, setRuntimeStatus] = useState<RuntimeStatusResponse | null>(null);
+  const [selectedPoseModelId, setSelectedPoseModelId] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem(POSE_MODEL_STORAGE_KEY) ?? "";
+    } catch {
+      return "";
+    }
+  });
 
   const svgRef = useRef<SVGSVGElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -204,6 +224,14 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
       })
       .catch(() => {
         // Non-blocking; presets can still be created
+      });
+    getRuntimeStatus()
+      .then((rt) => {
+        if (!active || !rt || !Array.isArray(rt.artifacts)) return;
+        setRuntimeStatus(rt);
+      })
+      .catch(() => {
+        // Non-blocking when runtime status endpoint is unavailable
       });
     return () => {
       active = false;
@@ -415,7 +443,11 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
     setBusy(true);
     setError(null);
     try {
-      const res = await analyzeSession(registeredSession.id);
+      const res = selectedPoseModelId
+        ? await analyzeSession(registeredSession.id, {
+            pose_model_id: selectedPoseModelId,
+          })
+        : await analyzeSession(registeredSession.id);
       setActiveJob({ jobId: res.job_id, stage: res.stage });
     } catch (err) {
       if (err instanceof ApiClientError) {
@@ -881,6 +913,38 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
                   </dd>
                 </div>
               </dl>
+              <div className="pose-model-box">
+                <div className="field-group">
+                  <label htmlFor="pose-model-select">포즈 추정 모델</label>
+                  <select
+                    id="pose-model-select"
+                    value={selectedPoseModelId}
+                    onChange={(e) => setSelectedPoseModelId(e.target.value)}
+                  >
+                    {POSE_MODEL_OPTIONS.map((opt) => {
+                      const installed = opt.id
+                        ? Boolean(
+                            runtimeStatus?.artifacts.some(
+                              (a) => a.id === opt.id && a.installed,
+                            ),
+                          )
+                        : false;
+                      return (
+                        <option key={opt.id || "default"} value={opt.id}>
+                          {opt.label}
+                          {installed ? " (설치됨)" : ""}
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+                {selectedPoseModelId === "rtmpose-m" ? (
+                  <p className="pose-model-hint">
+                    Apache-2.0 상업용 포즈 파이프라인: <code>models/pose/rtmdet-m-person.onnx</code>{" "}
+                    (또는 <code>yolox-s-person.onnx</code>) 동반 사람 검출 모델이 필요합니다.
+                  </p>
+                ) : null}
+              </div>
               <div className="registered-actions">
                 <button
                   type="button"

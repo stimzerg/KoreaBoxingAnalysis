@@ -536,4 +536,91 @@ describe("UploadCalibratePage", () => {
       globalThis.Image = origImage;
     }
   });
+
+  it("allows selecting Apache-2.0 rtmpose-m and sends pose_model_id to analyze API", async () => {
+    window.localStorage.clear();
+    let analyzeBody: Record<string, unknown> | null = null;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url === "/api/ring-presets" && method === "GET") {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url === "/api/runtime/status" && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            data_dir: "/data",
+            ffmpeg_found: true,
+            ffprobe_found: true,
+            artifacts: [
+              { id: "rtmpose-m", installed: true },
+              { id: "rtmdet-m-person", installed: false },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url === "/api/sessions" && method === "POST") {
+        return new Response(
+          JSON.stringify({
+            id: "sess-rtm",
+            tenant_id: "local",
+            owner_user_id: null,
+            video_path: "/videos/rtm.mp4",
+            proxy_path: null,
+            video_hash: null,
+            recorded_date: "2026-12-28",
+            date_source: "Manual",
+            duration_ms: 120000,
+            fps: 60,
+            width: 1920,
+            height: 1080,
+            red_profile_id: null,
+            blue_profile_id: null,
+            red_display_name: "홍프로",
+            blue_display_name: "청프로",
+            primary_corner: null,
+            ring_preset_id: null,
+            calibration_json: null,
+            pose_cache_path: null,
+            pose_model_id: null,
+            status: "registered",
+            created_at: "2026-12-28T10:00:00Z",
+          }),
+          { status: 201, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url === "/api/sessions/sess-rtm/analyze" && method === "POST") {
+        analyzeBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        return new Response(
+          JSON.stringify({
+            job_id: "job-rtm",
+            session_id: "sess-rtm",
+            stage: "Queued",
+          }),
+          { status: 202, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    const user = userEvent.setup();
+    render(<UploadCalibratePage />);
+
+    await user.type(screen.getByLabelText("영상 파일 경로"), "/videos/rtm.mp4");
+    await user.click(screen.getByRole("button", { name: "경로로 세션 등록" }));
+
+    const select = (await screen.findByLabelText("포즈 추정 모델")) as HTMLSelectElement;
+    expect(select.innerHTML).toContain("(설치됨)");
+    await user.selectOptions(select, "rtmpose-m");
+    expect(screen.getByText(/rtmdet-m-person\.onnx/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "분석 시작" }));
+    await waitFor(() => {
+      expect(analyzeBody).toEqual({ pose_model_id: "rtmpose-m" });
+    });
+  });
 });

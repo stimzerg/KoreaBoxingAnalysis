@@ -594,4 +594,47 @@ describe("SettingsPage", () => {
     expect(testBodies[0]?.provider_id).toBe("codex");
     expect(testBodies[1]?.provider_id).toBe("gemini-cli");
   });
+
+  it("persists default pose model preference and displays Apache-2.0 readiness status", async () => {
+    window.localStorage.clear();
+    fetchMock.mockImplementation((input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/ai/providers") {
+        return Promise.resolve(
+          new Response(JSON.stringify({ discovered: [], configs: [] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url === "/api/runtime/status") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              ...MOCK_RUNTIME,
+              artifacts: [
+                { ...MOCK_RUNTIME.artifacts[0], id: "rtmpose-m", installed: true },
+                { ...MOCK_RUNTIME.artifacts[0], id: "rtmdet-m-person", installed: true },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    });
+
+    const user = userEvent.setup();
+    render(<SettingsPage />);
+
+    expect(await screen.findByText("상업용 Apache-2.0 준비 완료")).toBeInTheDocument();
+    const poseSelect = screen.getByLabelText("기본 포즈 추정 모델") as HTMLSelectElement;
+    await user.selectOptions(poseSelect, "rtmpose-m");
+    expect(window.localStorage.getItem("kba_default_pose_model_id")).toBe("rtmpose-m");
+  });
 });

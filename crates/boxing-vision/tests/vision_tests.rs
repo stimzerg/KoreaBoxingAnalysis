@@ -1118,4 +1118,179 @@ fn identical_all_black_pair_tracks_and_assigns_corners_across_five_rounds() {
     }
 }
 
+#[test]
+fn rtmpose_center_scale_and_simcc_roundtrip() {
+    use boxing_vision::{compute_bbox_center_scale, decode_simcc_keypoints};
+
+    // Degenerate or non-finite boxes return None
+    assert!(compute_bbox_center_scale([10.0, 20.0, 10.0, 80.0], 192, 256, 1.25).is_none());
+    assert!(compute_bbox_center_scale([f32::NAN, 20.0, 50.0, 80.0], 192, 256, 1.25).is_none());
+    assert!(compute_bbox_center_scale([10.0, 20.0, 50.0, 80.0], 0, 256, 1.25).is_none());
+    assert!(compute_bbox_center_scale([10.0, 20.0, 50.0, 80.0], 192, 256, 0.0).is_none());
+
+    // Tall box [100, 50, 200, 350] => center (150, 200), padded w=125, h=375.
+    // aspect = 192 / 256 = 0.75 => w < 0.75 * 375 (281.25), so w expands to 281.25.
+    let (center, scale) = compute_bbox_center_scale([100.0, 50.0, 200.0, 350.0], 192, 256, 1.25)
+        .expect("valid bbox center/scale");
+    assert!((center[0] - 150.0).abs() < 1e-4);
+    assert!((center[1] - 200.0).abs() < 1e-4);
+    assert!((scale[1] - 375.0).abs() < 1e-4);
+    assert!((scale[0] - 281.25).abs() < 1e-4);
+
+    // SimCC bins at split_ratio = 2.0 => x_bins=384, y_bins=512
+    let x_bins = 384_usize;
+    let y_bins = 512_usize;
+    let mut sx = vec![-1.0_f32; 17 * x_bins];
+    let mut sy = vec![-1.0_f32; 17 * y_bins];
+
+    // Keypoint 0 right at crop center: in_x=96 (bin 192), in_y=128 (bin 256)
+    sx[192] = 0.94;
+    sy[256] = 0.88;
+
+    // Keypoint 1 at clamped confidence (> 1.0) and NaN bin ignored
+    sx[x_bins + 10] = f32::NAN;
+    sx[x_bins] = 1.4; // bin 0 => x0 = 150 - 281.25/2 = 9.375
+    sy[y_bins + 511] = 0.72; // bin 511 => y_in = 255.5
+
+    // Keypoint 2 all negative => confidence clamped to 0.0
+    sx[2 * x_bins + 5] = -0.2;
+    sy[2 * y_bins + 5] = -0.1;
+
+    // Keypoint 3 all NaN => zeroed keypoint
+    sx[3 * x_bins..4 * x_bins].fill(f32::NAN);
+
+    let kpts = decode_simcc_keypoints(
+        &sx, &sy, x_bins, y_bins, 2.0, 2.0, center, scale, 192, 256,
+    )
+    .expect("decode SimCC");
+
+    assert!((kpts[0].x - 150.0).abs() < 1e-3);
+    assert!((kpts[0].y - 200.0).abs() < 1e-3);
+    assert!((kpts[0].conf - 0.88).abs() < 1e-4);
+
+    let expected_x1 = center[0] - scale[0] * 0.5;
+    let expected_y1 = center[1] - scale[1] * 0.5 + (255.5 / 256.0) * scale[1];
+    assert!((kpts[1].x - expected_x1).abs() < 1e-3);
+    assert!((kpts[1].y - expected_y1).abs() < 1e-3);
+    assert!((kpts[1].conf - 0.72).abs() < 1e-4);
+
+    assert_eq!(kpts[2].conf, 0.0);
+    assert_eq!(kpts[3].conf, 0.0);
+    assert_eq!(kpts[3].x, 0.0);
+
+    // Undersized buffer returns error
+    assert!(decode_simcc_keypoints(&sx[..10], &sy, x_bins, y_bins, 2.0, 2.0, center, scale, 192, 256).is_err());
+}
+
+#[test]
+fn rtmpose_crop_resize_imagenet_normalization_and_bounds() {
+    use boxing_vision::crop_resize_rgb_imagenet_nchw;
+
+    // 4x4 uniform RGB image with (200, 100, 50)
+    let mut rgb = Vec::with_capacity(4 * 4 * 3);
+    for _ in 0..16 {
+        rgb.extend_from_slice(&[200, 100, 50]);
+    }
+
+    // Center crop strictly inside image: every pixel equals normalized (200, 100, 50)
+    let crop = crop_resize_rgb_imagenet_nchw(&rgb, 4, 4, [2.0, 2.0], [2.0, 2.0], 2, 2)
+        .expect("inside crop");
+    assert_eq!(crop.len(), 3 * 4);
+    let exp_r = (200.0_f32 - 123.675) / 58.395;
+    let exp_g = (100.0_f32 - 116.28) / 57.12;
+    let exp_b = (50.0_f32 - 103.53) / 57.375;
+    for i in 0..4 {
+        assert!((crop[i] - exp_r).abs() < 1e-4);
+        assert!((crop[4 + i] - exp_g).abs() < 1e-4);
+        assert!((crop[8 + i] - exp_b).abs() < 1e-4);
+    }
+
+    // Crop completely outside image: zero-filled before ImageNet normalization
+    let oob = crop_resize_rgb_imagenet_nchw(&rgb, 4, 4, [20.0, 20.0], [2.0, 2.0], 2, 2)
+        .expect("oob crop");
+    let zero_r = (0.0_f32 - 123.675) / 58.395;
+    let zero_g = (0.0_f32 - 116.28) / 57.12;
+    let zero_b = (0.0_f32 - 103.53) / 57.375;
+    assert!((oob[0] - zero_r).abs() < 1e-4);
+    assert!((oob[4] - zero_g).abs() < 1e-4);
+    assert!((oob[8] - zero_b).abs() < 1e-4);
+
+    // Invalid inputs rejected
+    assert!(crop_resize_rgb_imagenet_nchw(&rgb[..3], 4, 4, [2.0, 2.0], [2.0, 2.0], 2, 2).is_err());
+    assert!(crop_resize_rgb_imagenet_nchw(&rgb, 4, 4, [2.0, 2.0], [0.0, 2.0], 2, 2).is_err());
+}
+
+#[test]
+fn rtmdet_and_yolox_person_detectors_filter_and_nms() {
+    use boxing_vision::{
+        assemble_top_down_detections, letterbox_top_left_rgb_nchw, parse_rtmdet_person_output,
+        parse_yolox_person_output, PersonDetectorPreprocess,
+    };
+
+    // 1. Top-left letterbox sets pad=(0, 0) and scales 1280x720 -> 640 => scale=0.5
+    let img = vec![128u8; 4 * 2 * 3];
+    let (lb, scale_lb, pad_lb) =
+        letterbox_top_left_rgb_nchw(&img, 4, 2, 8, PersonDetectorPreprocess::YoloxRaw255)
+            .expect("letterbox");
+    assert_eq!(pad_lb, (0.0, 0.0));
+    assert!((scale_lb - 2.0).abs() < 1e-5);
+    assert_eq!(lb.len(), 3 * 64);
+    assert!((lb[0] - 128.0).abs() < 1e-4);
+    // Bottom padded region uses 114.0 fill
+    assert!((lb[7 * 8] - 114.0).abs() < 1e-4);
+
+    // 2. RTMDet (1, 4, 5) + labels [0, 0, 2, 0]
+    let rtm_dets: Vec<f32> = vec![
+        50.0, 100.0, 150.0, 300.0, 0.90, // person A
+        52.0, 102.0, 152.0, 302.0, 0.70, // duplicate of A -> NMS suppressed
+        10.0, 10.0, 100.0, 200.0, 0.99,  // label=2 (car) -> ignored
+        200.0, 80.0, 280.0, 260.0, 0.80, // person B
+    ];
+    let rtm_labels = [0_i64, 0, 2, 0];
+    let rtm_boxes = parse_rtmdet_person_output(
+        &rtm_dets,
+        4,
+        Some(&rtm_labels),
+        0.5,
+        (0.0, 0.0),
+        0.5,
+        0.45,
+    );
+    assert_eq!(rtm_boxes.len(), 2);
+    assert!((rtm_boxes[0].bbox[0] - 100.0).abs() < 1e-3);
+    assert!((rtm_boxes[0].bbox[2] - 300.0).abs() < 1e-3);
+    assert!((rtm_boxes[1].bbox[0] - 400.0).abs() < 1e-3);
+
+    // 3. YOLOX end-to-end (1, 3, 6)
+    let yx6: Vec<f32> = vec![
+        10.0, 20.0, 60.0, 120.0, 0.85, 0.0, // person
+        10.0, 20.0, 60.0, 120.0, 0.95, 1.0, // bicycle (class 1) -> ignored
+        100.0, 30.0, 160.0, 150.0, 0.20, 0.0, // below threshold
+    ];
+    let yx6_boxes = parse_yolox_person_output(&yx6, 3, 6, 1.0, (0.0, 0.0), 0.5, 0.45);
+    assert_eq!(yx6_boxes.len(), 1);
+    assert!((yx6_boxes[0].score - 0.85).abs() < 1e-4);
+
+    // 4. YOLOX decoded (1, 3, 7): [cx, cy, w, h, obj, cls0, cls1]
+    let yx7: Vec<f32> = vec![
+        100.0, 150.0, 60.0, 120.0, 0.9, 0.8, 0.1, // person score=0.72
+        102.0, 151.0, 60.0, 120.0, 0.8, 0.7, 0.1, // overlapping duplicate -> suppressed
+        200.0, 150.0, 60.0, 120.0, 0.9, 0.3, 0.9, // cls1 > cls0 -> ignored
+    ];
+    let yx7_boxes = parse_yolox_person_output(&yx7, 3, 7, 1.0, (0.0, 0.0), 0.5, 0.45);
+    assert_eq!(yx7_boxes.len(), 1);
+    assert!((yx7_boxes[0].bbox[0] - 70.0).abs() < 1e-3);
+    assert!((yx7_boxes[0].score - 0.72).abs() < 1e-4);
+
+    // 5. Assemble top-down DetectedPerson list
+    let kpts = vec![make_kpts((100.0, 200.0, 0.9), (120.0, 200.0, 0.9))];
+    let dets = assemble_top_down_detections(&yx7_boxes, &kpts);
+    assert_eq!(dets.len(), 1);
+    assert_eq!(dets[0].corner, None);
+    assert_eq!(dets[0].bbox, yx7_boxes[0].bbox);
+    assert_eq!(dets[0].kpts[15].x, 100.0);
+    assert_eq!(dets[0].smooth_kpts[16].x, 120.0);
+}
+
+
 

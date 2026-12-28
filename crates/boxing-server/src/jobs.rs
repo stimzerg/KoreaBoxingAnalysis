@@ -218,6 +218,58 @@ fn resolve_pose_model_path(
     ))
 }
 
+#[cfg(any(feature = "onnx-dynamic", test))]
+pub(crate) fn is_rtmpose_model_id(model_id: &str) -> bool {
+    model_id.trim().to_ascii_lowercase().starts_with("rtmpose")
+}
+
+#[cfg(any(feature = "onnx-dynamic", test))]
+const RTMPOSE_COMPANION_DETECTORS: &[(&str, u32, boxing_vision::PersonDetectorPreprocess)] = &[
+    (
+        "rtmdet-m-person.onnx",
+        640,
+        boxing_vision::PersonDetectorPreprocess::RtmDetImageNet,
+    ),
+    (
+        "rtmdet-nano-person.onnx",
+        320,
+        boxing_vision::PersonDetectorPreprocess::RtmDetImageNet,
+    ),
+    (
+        "yolox-s-person.onnx",
+        640,
+        boxing_vision::PersonDetectorPreprocess::YoloxRaw255,
+    ),
+    (
+        "yolox-m-person.onnx",
+        640,
+        boxing_vision::PersonDetectorPreprocess::YoloxRaw255,
+    ),
+    (
+        "yolox-tiny-person.onnx",
+        416,
+        boxing_vision::PersonDetectorPreprocess::YoloxRaw255,
+    ),
+];
+
+#[cfg(any(feature = "onnx-dynamic", test))]
+fn resolve_rtmpose_companion_detector_path(
+    data_dir: &Path,
+) -> std::result::Result<(PathBuf, u32, boxing_vision::PersonDetectorPreprocess), String> {
+    let models_root = data_dir.join("models");
+    for (filename, input_size, preprocess) in RTMPOSE_COMPANION_DETECTORS {
+        for candidate in [models_root.join("pose").join(filename), models_root.join(filename)] {
+            if is_safe_regular_file_within(&models_root, &candidate) {
+                return Ok((candidate, *input_size, *preprocess));
+            }
+        }
+    }
+    Err(format!(
+        "RTMPose-M requires a companion Apache-2.0 person detector ONNX file under {}; place models/pose/rtmdet-m-person.onnx (or yolox-s-person.onnx). See: python3 tools/export_onnx.py --model rtmpose-m",
+        models_root.display()
+    ))
+}
+
 #[cfg(feature = "onnx-dynamic")]
 fn find_bundled_onnx_runtime(data_dir: &Path) -> Option<PathBuf> {
     let rt_dir = data_dir.join("runtime").join("onnxruntime");
@@ -239,14 +291,50 @@ fn find_bundled_onnx_runtime(data_dir: &Path) -> Option<PathBuf> {
 impl PoseDetectorFactory for DefaultPoseDetectorFactory {
     fn create(
         &self,
-        _session: &SessionRow,
+        session: &SessionRow,
         opts: &AnalyzeOptions,
     ) -> std::result::Result<Box<dyn PoseDetector>, String> {
         #[cfg(feature = "onnx-dynamic")]
         {
-            let (model_id, model_path) =
-                resolve_pose_model_path(&self.data_dir, opts.pose_model_id.as_deref())?;
-            let detector = if let Some(rt_path) = find_bundled_onnx_runtime(&self.data_dir) {
+            let requested = opts
+                .pose_model_id
+                .as_deref()
+                .or(session.pose_model_id.as_deref());
+            let (model_id, model_path) = resolve_pose_model_path(&self.data_dir, requested)?;
+            let rt_opt = find_bundled_onnx_runtime(&self.data_dir);
+            if is_rtmpose_model_id(&model_id) {
+                let (det_path, det_size, det_preprocess) =
+                    resolve_rtmpose_companion_detector_path(&self.data_dir)?;
+                let detector = if let Some(rt_path) = rt_opt {
+                    boxing_vision::RtmPoseOnnxDetector::load_with_runtime(
+                        rt_path,
+                        &det_path,
+                        &model_path,
+                        model_id,
+                        det_size,
+                        det_preprocess,
+                        DEFAULT_POSE_CONF_THRESH,
+                    )
+                } else {
+                    boxing_vision::RtmPoseOnnxDetector::load(
+                        &det_path,
+                        &model_path,
+                        model_id,
+                        det_size,
+                        det_preprocess,
+                        DEFAULT_POSE_CONF_THRESH,
+                    )
+                }
+                .map_err(|e| {
+                    format!(
+                        "Failed to load RTMPose ONNX model {} (detector {}): {e}",
+                        model_path.display(),
+                        det_path.display()
+                    )
+                })?;
+                return Ok(Box::new(detector));
+            }
+            let detector = if let Some(rt_path) = rt_opt {
                 boxing_vision::YoloPoseOnnxDetector::load_with_runtime(
                     rt_path,
                     &model_path,
@@ -267,7 +355,7 @@ impl PoseDetectorFactory for DefaultPoseDetectorFactory {
         }
         #[cfg(not(feature = "onnx-dynamic"))]
         {
-            let _ = (&self.data_dir, opts);
+            let _ = (&self.data_dir, session, opts);
             Err("ONNX PoseDetector runtime is not enabled in this build; enable feature 'onnx-dynamic' or inject a PoseDetectorFactory".to_string())
         }
     }
@@ -3649,6 +3737,107 @@ http.server.HTTPServer((host, port), H).serve_forever()
             missing_err.contains("not found under"),
             "got: {missing_err}"
         );
+    }
+
+    #[test]
+    fn rtmpose_model_detection_and_companion_detector_resolution() {
+        assert!(is_rtmpose_model_id("rtmpose-m"));
+        assert!(is_rtmpose_model_id("  RTMpose-s "));
+        assert!(!is_rtmpose_model_id("yolo26n-pose"));
+        assert!(!is_rtmpose_model_id(""));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pose_dir = dir.path().join("models").join("pose");
+        std::fs::create_dir_all(&pose_dir).expect("create pose dir");
+
+        // Missing companion detector yields actionable error
+        let missing_err = resolve_rtmpose_companion_detector_path(dir.path())
+            .expect_err("missing companion must fail");
+        assert!(missing_err.contains("rtmdet-m-person.onnx"), "got: {missing_err}");
+        assert!(missing_err.contains("yolox-s-person.onnx"), "got: {missing_err}");
+
+        // Reject symlink companion detector on Unix
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("outside-det.onnx");
+            std::fs::write(&outside, b"det").expect("write outside");
+            let sym = pose_dir.join("rtmdet-m-person.onnx");
+            std::os::unix::fs::symlink(&outside, &sym).expect("symlink");
+            assert!(
+                resolve_rtmpose_companion_detector_path(dir.path()).is_err(),
+                "symlink companion detector must be ignored/rejected"
+            );
+            std::fs::remove_file(&sym).expect("remove symlink");
+        }
+
+        // Falls back to yolox-s-person.onnx when RTMDet is absent
+        let yolox = pose_dir.join("yolox-s-person.onnx");
+        std::fs::write(&yolox, b"yolox").expect("write yolox");
+        let (path, size, prep) =
+            resolve_rtmpose_companion_detector_path(dir.path()).expect("resolve yolox");
+        assert_eq!(path, yolox);
+        assert_eq!(size, 640);
+        assert_eq!(prep, boxing_vision::PersonDetectorPreprocess::YoloxRaw255);
+
+        // Prefers rtmdet-m-person.onnx when present
+        let rtmdet = pose_dir.join("rtmdet-m-person.onnx");
+        std::fs::write(&rtmdet, b"rtmdet").expect("write rtmdet");
+        let (path, size, prep) =
+            resolve_rtmpose_companion_detector_path(dir.path()).expect("resolve rtmdet");
+        assert_eq!(path, rtmdet);
+        assert_eq!(size, 640);
+        assert_eq!(prep, boxing_vision::PersonDetectorPreprocess::RtmDetImageNet);
+    }
+
+    #[cfg(feature = "onnx-dynamic")]
+    #[test]
+    fn default_pose_detector_factory_reports_missing_rtmpose_companion() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pose_dir = dir.path().join("models").join("pose");
+        std::fs::create_dir_all(&pose_dir).expect("create pose dir");
+        std::fs::write(pose_dir.join("rtmpose-m.onnx"), b"fake").expect("write rtmpose");
+
+        let factory = DefaultPoseDetectorFactory {
+            data_dir: dir.path().to_path_buf(),
+        };
+        let session = SessionRow {
+            id: "s-rtm".to_string(),
+            tenant_id: "local".to_string(),
+            owner_user_id: None,
+            video_path: "v.mp4".to_string(),
+            proxy_path: None,
+            video_hash: None,
+            recorded_date: "2026-12-28".to_string(),
+            date_source: boxing_domain::DateSource::Filename,
+            duration_ms: 1000,
+            fps: 60.0,
+            width: 1920,
+            height: 1080,
+            red_profile_id: None,
+            blue_profile_id: None,
+            red_display_name: "홍프로".to_string(),
+            blue_display_name: "청프로".to_string(),
+            primary_corner: None,
+            ring_preset_id: None,
+            calibration_json: None,
+            pose_cache_path: None,
+            pose_model_id: None,
+            status: "created".to_string(),
+            created_at: "2026-12-28T00:00:00Z".to_string(),
+        };
+
+        let err = factory
+            .create(
+                &session,
+                &AnalyzeOptions {
+                    pose_model_id: Some("rtmpose-m".to_string()),
+                    ..Default::default()
+                },
+            )
+            .err()
+            .expect("missing companion must error");
+        assert!(err.contains("companion Apache-2.0 person detector"), "got: {err}");
+        assert!(err.contains("rtmdet-m-person.onnx"), "got: {err}");
     }
 }
 
