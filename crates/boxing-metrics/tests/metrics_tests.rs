@@ -1,5 +1,6 @@
 use boxing_domain::{
-    Corner, DetectedPerson, Keypoint, Point2D, PoseFrame, PunchType, RingCalibration, RoundSegment,
+    ConfidenceLevel, Corner, DetectedPerson, Keypoint, Point2D, PoseFrame, PunchType,
+    RingCalibration, RoundSegment,
 };
 use boxing_metrics::{
     compute_session_metrics, estimate_stance, smooth_pose_frames, Homography, OneEuroFilter,
@@ -676,3 +677,313 @@ fn near_exchange_slip_combo_and_empty_inputs() {
         .iter()
         .any(|e| e.corner == Corner::Blue && e.event_type == "slip_weave"));
 }
+
+#[test]
+fn exposure_pct_is_decoupled_from_guard_keep_pct() {
+    let foot_y = 600.0;
+    let sh_y = foot_y - 310.0;
+
+    // Case A: Blue holds guard UP (100%) with static head during Red's near-exchange jab.
+    // Exposure must be > 0 (not equal to 100 - guard_keep_pct == 0).
+    let mut frames_a = Vec::new();
+    for step in 0..=60u32 {
+        let pts_ms = u64::from(step) * 20; // 0..=1200ms
+        let ext = {
+            let d = (pts_ms as f32 - 500.0).abs();
+            if d < 140.0 {
+                1.0 - d / 140.0
+            } else {
+                0.0
+            }
+        };
+        let lx = 450.0 + 165.0 * ext;
+        let ly = sh_y - 20.0 + 5.0 * ext;
+        let red = make_orthodox_person(
+            Corner::Red,
+            1,
+            430.0,
+            foot_y,
+            (lx, ly),
+            (425.0, sh_y - 25.0),
+            (0.0, 0.0),
+        );
+        let blue = make_southpaw_person(Corner::Blue, 2, 620.0, foot_y);
+        frames_a.push(PoseFrame {
+            frame_idx: step,
+            pts_ms,
+            persons: vec![red, blue],
+        });
+    }
+    let out_a = compute_session_metrics(
+        &frames_a,
+        &[make_round("r1", 1, 0, 1200)],
+        Some(&sample_calibration()),
+    );
+    let blue_a = out_a
+        .round_metrics
+        .iter()
+        .find(|m| m.corner == Corner::Blue)
+        .unwrap();
+    let def_a = &blue_a.score_breakdown["defense"];
+    let exp_a = def_a["exposure_pct"].as_f64().unwrap();
+    let eval_a = def_a["exposure_eval_frames"].as_u64().unwrap();
+    assert!((blue_a.guard_keep_pct - 100.0).abs() < 1e-3);
+    assert!(eval_a > 0);
+    assert!(
+        exp_a > 50.0,
+        "expected static head under near-exchange to trigger exposure_pct > 50, got {exp_a}"
+    );
+    assert!(
+        (exp_a - (100.0 - f64::from(blue_a.guard_keep_pct))).abs() > 10.0,
+        "exposure_pct must be decoupled from 100 - guard_keep_pct"
+    );
+
+    // Case B: Red drops both hands below shoulders (guard_keep_pct == 0%), no opponent punches.
+    // Exposure must remain 0.0 with exposure_eval_frames == 0.
+    let mut frames_b = Vec::new();
+    for step in 0..=20u32 {
+        let pts_ms = u64::from(step) * 30;
+        let red = make_orthodox_person(
+            Corner::Red,
+            1,
+            430.0,
+            foot_y,
+            (455.0, sh_y + 60.0),
+            (405.0, sh_y + 60.0),
+            (0.0, 0.0),
+        );
+        let blue = make_southpaw_person(Corner::Blue, 2, 700.0, foot_y);
+        frames_b.push(PoseFrame {
+            frame_idx: step,
+            pts_ms,
+            persons: vec![red, blue],
+        });
+    }
+    let out_b = compute_session_metrics(
+        &frames_b,
+        &[make_round("r1", 1, 0, 600)],
+        Some(&sample_calibration()),
+    );
+    let red_b = out_b
+        .round_metrics
+        .iter()
+        .find(|m| m.corner == Corner::Red)
+        .unwrap();
+    let def_b = &red_b.score_breakdown["defense"];
+    assert!(red_b.guard_keep_pct.abs() < 1e-3);
+    assert_eq!(def_b["exposure_eval_frames"].as_u64().unwrap(), 0);
+    assert!(def_b["exposure_pct"].as_f64().unwrap().abs() < 1e-6);
+}
+
+#[test]
+fn empty_and_zero_guard_corners_score_zero_defense() {
+    let foot_y = 600.0;
+    let sh_y = foot_y - 310.0;
+
+    // Case A: Blue completely absent.
+    let mut frames_absent = Vec::new();
+    for step in 0..=20u32 {
+        let pts_ms = u64::from(step) * 30;
+        let red = make_orthodox_person(
+            Corner::Red,
+            1,
+            640.0,
+            460.0,
+            (690.0, 125.0),
+            (635.0, 125.0),
+            (0.0, 0.0),
+        );
+        frames_absent.push(PoseFrame {
+            frame_idx: step,
+            pts_ms,
+            persons: vec![red],
+        });
+    }
+    let out_a = compute_session_metrics(
+        &frames_absent,
+        &[make_round("r1", 1, 0, 600)],
+        Some(&sample_calibration()),
+    );
+    let blue_a = out_a
+        .round_metrics
+        .iter()
+        .find(|m| m.corner == Corner::Blue)
+        .unwrap();
+    assert_eq!(blue_a.offense_score, 0.0);
+    assert_eq!(blue_a.defense_score, 0.0);
+    assert_eq!(blue_a.total_score, 0.0);
+    assert_eq!(blue_a.confidence, ConfidenceLevel::Low);
+    assert_eq!(blue_a.score_breakdown["has_data"], false);
+
+    // Case B: Blue present in center with valid ankles/bbox, but all arm/wrist keypoints occluded (conf=0).
+    let mut frames_no_guard = Vec::new();
+    for step in 0..=20u32 {
+        let pts_ms = u64::from(step) * 30;
+        let red = make_orthodox_person(
+            Corner::Red,
+            1,
+            430.0,
+            foot_y,
+            (450.0, sh_y - 25.0),
+            (425.0, sh_y - 25.0),
+            (0.0, 0.0),
+        );
+        let mut blue = make_southpaw_person(Corner::Blue, 2, 640.0, 460.0);
+        for idx in [5usize, 6, 7, 8, 9, 10] {
+            blue.kpts[idx].conf = 0.0;
+            blue.smooth_kpts[idx].conf = 0.0;
+        }
+        frames_no_guard.push(PoseFrame {
+            frame_idx: step,
+            pts_ms,
+            persons: vec![red, blue],
+        });
+    }
+    let out_b = compute_session_metrics(
+        &frames_no_guard,
+        &[make_round("r1", 1, 0, 600)],
+        Some(&sample_calibration()),
+    );
+    let blue_b = out_b
+        .round_metrics
+        .iter()
+        .find(|m| m.corner == Corner::Blue)
+        .unwrap();
+    assert_eq!(blue_b.score_breakdown["defense"]["guard_eval_frames"], 0);
+    assert_eq!(blue_b.defense_score, 0.0);
+    assert!(
+        (blue_b.total_score - 0.5 * blue_b.offense_score).abs() < 1e-4,
+        "expected total_score = 0.5 * offense_score when guard_eval_frames == 0"
+    );
+    assert_eq!(blue_b.confidence, ConfidenceLevel::Low);
+}
+
+#[test]
+fn uncalibrated_floor_ignores_unassigned_persons_and_suppresses_corner_trapped() {
+    let mut frames_base = Vec::new();
+    let mut frames_with_spectators = Vec::new();
+    for step in 0..=30u32 {
+        let pts_ms = u64::from(step) * 30; // 0..=900ms (>= 500ms corner trap threshold)
+        let red = make_orthodox_person(
+            Corner::Red,
+            1,
+            400.0,
+            600.0,
+            (450.0, 265.0),
+            (395.0, 265.0),
+            (0.0, 0.0),
+        );
+        let blue = make_southpaw_person(Corner::Blue, 2, 600.0, 600.0);
+        frames_base.push(PoseFrame {
+            frame_idx: step,
+            pts_ms,
+            persons: vec![red.clone(), blue.clone()],
+        });
+
+        let mut spec1 = make_orthodox_person(
+            Corner::Red,
+            99,
+            0.0,
+            0.0,
+            (0.0, 0.0),
+            (0.0, 0.0),
+            (0.0, 0.0),
+        );
+        spec1.corner = None;
+        let mut spec2 = make_orthodox_person(
+            Corner::Blue,
+            100,
+            3000.0,
+            3000.0,
+            (3000.0, 3000.0),
+            (3000.0, 3000.0),
+            (0.0, 0.0),
+        );
+        spec2.corner = None;
+        frames_with_spectators.push(PoseFrame {
+            frame_idx: step,
+            pts_ms,
+            persons: vec![red, blue, spec1, spec2],
+        });
+    }
+
+    let rounds = vec![make_round("r1", 1, 0, 900)];
+    let out_base = compute_session_metrics(&frames_base, &rounds, None);
+    let out_spec = compute_session_metrics(&frames_with_spectators, &rounds, None);
+
+    assert!(
+        out_spec
+            .key_events
+            .iter()
+            .all(|e| e.event_type != "corner_trapped"),
+        "uncalibrated mode must not emit corner_trapped events"
+    );
+    assert_eq!(out_base.heatmap_grid_red, out_spec.heatmap_grid_red);
+    assert_eq!(out_base.heatmap_grid_blue, out_spec.heatmap_grid_blue);
+    for rm in &out_spec.round_metrics {
+        assert_eq!(rm.score_breakdown["defense"]["corner_trapped_pct"], 0.0);
+    }
+}
+
+#[test]
+fn missing_floor_point_does_not_teleport_to_origin() {
+    // Center of sample_calibration trapezoid is around (640, 460).
+    let mut frames = Vec::new();
+    let total_steps = 10u32;
+    for step in 0..total_steps {
+        let pts_ms = u64::from(step) * 50;
+        let mut red = make_orthodox_person(
+            Corner::Red,
+            1,
+            640.0,
+            460.0,
+            (690.0, 125.0),
+            (635.0, 125.0),
+            (0.0, 0.0),
+        );
+        if step == 5 {
+            // Invalidate ankles and bbox on one frame.
+            red.kpts[15].conf = 0.0;
+            red.kpts[16].conf = 0.0;
+            red.smooth_kpts[15].conf = 0.0;
+            red.smooth_kpts[16].conf = 0.0;
+            red.bbox = [0.0, 0.0, 0.0, 0.0];
+        }
+        let blue = make_southpaw_person(Corner::Blue, 2, 760.0, 460.0);
+        frames.push(PoseFrame {
+            frame_idx: step,
+            pts_ms,
+            persons: vec![red, blue],
+        });
+    }
+
+    let out = compute_session_metrics(
+        &frames,
+        &[make_round("r1", 1, 0, 500)],
+        Some(&sample_calibration()),
+    );
+    let red_m = out
+        .round_metrics
+        .iter()
+        .find(|m| m.corner == Corner::Red)
+        .unwrap();
+
+    assert!(
+        red_m.distance_moved_m < 1e-3,
+        "missing floor frame must not teleport to origin (distance_moved_m={})",
+        red_m.distance_moved_m
+    );
+    assert!(
+        red_m.center_control_pct > 99.0,
+        "missing floor frame must be excluded from center_control_pct denominator, got {}",
+        red_m.center_control_pct
+    );
+    let red_heatmap_sum: u32 = out
+        .heatmap_grid_red
+        .iter()
+        .flat_map(|row| row.iter())
+        .sum();
+    assert_eq!(red_heatmap_sum, total_steps - 1);
+    assert_eq!(out.heatmap_grid_red[0][0], 0);
+}
+

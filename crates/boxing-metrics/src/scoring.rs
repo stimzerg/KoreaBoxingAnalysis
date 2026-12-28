@@ -26,6 +26,9 @@ const RECOIL_SLOW_MS: f32 = 550.0;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ScoreInputs<'a> {
+    pub has_data: bool,
+    pub guard_eval_frames: u32,
+    pub exposure_eval_frames: u32,
     pub near_exchange_rate: f32,
     pub punch_total: u32,
     pub punch_breakdown: &'a BTreeMap<PunchType, u32>,
@@ -75,6 +78,7 @@ fn diversity_entropy_pct(punch_total: u32, breakdown: &BTreeMap<PunchType, u32>)
 
 /// Computes offense, defense, and total scores in `[0, 100]` using fixed weights,
 /// returning a transparent `score_breakdown` JSON payload with all sub-scores and weights.
+/// Returns `defense_score = 0.0` when `has_data` is false or `guard_eval_frames == 0`.
 pub fn compute_scores(input: &ScoreInputs<'_>) -> ScoreResult {
     let near_exchange_norm = clamp_pct(input.near_exchange_rate);
     let diversity_entropy = diversity_entropy_pct(input.punch_total, input.punch_breakdown);
@@ -94,13 +98,17 @@ pub fn compute_scores(input: &ScoreInputs<'_>) -> ScoreResult {
     let speed_recoil_norm = clamp_pct(0.5 * speed_norm + 0.5 * recoil_norm);
     let ring_control_norm = clamp_pct(input.center_control_pct);
 
-    let offense_score = clamp_pct(
-        W_OFF_NEAR_EXCHANGE * near_exchange_norm
-            + W_OFF_DIVERSITY * diversity_entropy
-            + W_OFF_ACTIVITY * activity_rate_norm
-            + W_OFF_SPEED_RECOIL * speed_recoil_norm
-            + W_OFF_RING_CONTROL * ring_control_norm,
-    );
+    let offense_score = if input.has_data {
+        clamp_pct(
+            W_OFF_NEAR_EXCHANGE * near_exchange_norm
+                + W_OFF_DIVERSITY * diversity_entropy
+                + W_OFF_ACTIVITY * activity_rate_norm
+                + W_OFF_SPEED_RECOIL * speed_recoil_norm
+                + W_OFF_RING_CONTROL * ring_control_norm,
+        )
+    } else {
+        0.0
+    };
 
     let guard_keep_pct = clamp_pct(input.guard_keep_pct);
     let evasion_norm = if input.opp_punch_total == 0 {
@@ -112,19 +120,30 @@ pub fn compute_scores(input: &ScoreInputs<'_>) -> ScoreResult {
     } else {
         clamp_pct(input.slip_weave_count as f32 / input.opp_punch_total as f32 * 100.0)
     };
-    let exposure_pct = clamp_pct(input.exposure_pct);
+    // When no opponent threats occurred (exposure_eval_frames == 0), exposure_pct stays 0.0.
+    let exposure_pct = if input.exposure_eval_frames > 0 {
+        clamp_pct(input.exposure_pct)
+    } else {
+        0.0
+    };
     let corner_trapped_pct = clamp_pct(input.corner_trapped_pct);
 
-    let defense_score = clamp_pct(
-        W_DEF_GUARD_KEEP * guard_keep_pct
-            + W_DEF_EVASION * evasion_norm
-            + W_DEF_NON_EXPOSURE * (100.0 - exposure_pct)
-            + W_DEF_NON_CORNER * (100.0 - corner_trapped_pct),
-    );
+    let defense_available = input.has_data && input.guard_eval_frames > 0;
+    let defense_score = if defense_available {
+        clamp_pct(
+            W_DEF_GUARD_KEEP * guard_keep_pct
+                + W_DEF_EVASION * evasion_norm
+                + W_DEF_NON_EXPOSURE * (100.0 - exposure_pct)
+                + W_DEF_NON_CORNER * (100.0 - corner_trapped_pct),
+        )
+    } else {
+        0.0
+    };
 
     let total_score = clamp_pct(W_TOTAL_OFFENSE * offense_score + W_TOTAL_DEFENSE * defense_score);
 
     let score_breakdown = json!({
+        "has_data": input.has_data,
         "offense": {
             "near_exchange_norm": near_exchange_norm,
             "diversity_entropy": diversity_entropy,
@@ -147,6 +166,8 @@ pub fn compute_scores(input: &ScoreInputs<'_>) -> ScoreResult {
             "evasion_norm": evasion_norm,
             "exposure_pct": exposure_pct,
             "corner_trapped_pct": corner_trapped_pct,
+            "guard_eval_frames": input.guard_eval_frames,
+            "exposure_eval_frames": input.exposure_eval_frames,
             "weights": {
                 "guard_keep_pct": W_DEF_GUARD_KEEP,
                 "evasion_norm": W_DEF_EVASION,

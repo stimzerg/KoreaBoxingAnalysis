@@ -34,6 +34,8 @@ const NEAR_EXCHANGE_EXPAND: f32 = 1.15;
 const NEAR_EXCHANGE_WINDOW_MS: u64 = 100;
 const EVASION_PRE_MS: u64 = 100;
 const EVASION_POST_MS: u64 = 300;
+const EXPOSURE_PRE_MS: u64 = 100;
+const EXPOSURE_POST_MS: u64 = 200;
 const EVASION_HEAD_SHIFT_RATIO: f32 = 0.08;
 const COMBO_MAX_GAP_MS: u64 = 900;
 const CORNER_MARGIN_FRAC: f32 = 0.15;
@@ -88,8 +90,8 @@ struct FighterSample {
     bbox: [f32; 4],
     avg_kpt_conf: f32,
     body_height_px: f32,
-    floor_raw: Point2D,
-    ring_pt: Point2D,
+    floor_raw: Option<Point2D>,
+    ring_pt: Option<Point2D>,
     head_center: Option<Point2D>,
     hip_mid: Option<Point2D>,
 }
@@ -151,7 +153,7 @@ impl FloorMapper {
         let mut min_y = f32::INFINITY;
         let mut max_y = f32::NEG_INFINITY;
         for f in frames {
-            for p in &f.persons {
+            for p in f.persons.iter().filter(|p| p.corner.is_some()) {
                 if let Some(pt) = floor_point(p, effective_kpts(p)) {
                     min_x = min_x.min(pt.x);
                     max_x = max_x.max(pt.x);
@@ -189,11 +191,9 @@ impl FloorMapper {
         }
     }
 
-    fn map_to_ring(&self, raw: Point2D) -> Point2D {
+    fn map_to_ring(&self, raw: Point2D) -> Option<Point2D> {
         if let Some(h) = &self.homography {
-            if let Some(p) = h.project(raw) {
-                return p;
-            }
+            return h.project(raw);
         }
         let nx = if self.span_x > 1e-3 {
             ((raw.x - self.min_x) / self.span_x).clamp(0.0, 1.0)
@@ -205,10 +205,10 @@ impl FloorMapper {
         } else {
             0.5
         };
-        Point2D {
+        Some(Point2D {
             x: nx * self.width_m,
             y: ny * self.height_m,
-        }
+        })
     }
 
     fn heatmap_cell(&self, ring_pt: Point2D) -> (usize, usize) {
@@ -295,16 +295,22 @@ pub fn compute_session_metrics(
         let blue_samples = extract_samples(&r_frames, Corner::Blue, &mapper);
 
         for s in &red_samples {
-            let (r, c) = mapper.heatmap_cell(s.ring_pt);
-            heatmap_grid_red[r][c] += 1;
+            if let Some(pt) = s.ring_pt {
+                let (r, c) = mapper.heatmap_cell(pt);
+                heatmap_grid_red[r][c] += 1;
+            }
         }
         for s in &blue_samples {
-            let (r, c) = mapper.heatmap_cell(s.ring_pt);
-            heatmap_grid_blue[r][c] += 1;
+            if let Some(pt) = s.ring_pt {
+                let (r, c) = mapper.heatmap_cell(pt);
+                heatmap_grid_blue[r][c] += 1;
+            }
         }
 
         let red_punches = detect_punches(&red_samples, stance_red, mapper.is_calibrated());
         let blue_punches = detect_punches(&blue_samples, stance_blue, mapper.is_calibrated());
+        let red_near_hits = detect_near_exchange_hits(&red_punches, &red_samples, &blue_samples);
+        let blue_near_hits = detect_near_exchange_hits(&blue_punches, &blue_samples, &red_samples);
 
         let red_analysis = analyze_corner(
             round,
@@ -313,7 +319,9 @@ pub fn compute_session_metrics(
             &red_samples,
             &blue_samples,
             &red_punches,
+            &red_near_hits,
             &blue_punches,
+            &blue_near_hits,
             &mapper,
         );
         let blue_analysis = analyze_corner(
@@ -323,7 +331,9 @@ pub fn compute_session_metrics(
             &blue_samples,
             &red_samples,
             &blue_punches,
+            &blue_near_hits,
             &red_punches,
+            &red_near_hits,
             &mapper,
         );
 
@@ -512,8 +522,8 @@ fn extract_samples(
             continue;
         };
         let kpts = *effective_kpts(person);
-        let floor_raw = floor_point(person, &kpts).unwrap_or(Point2D { x: 0.0, y: 0.0 });
-        let ring_pt = mapper.map_to_ring(floor_raw);
+        let floor_raw = floor_point(person, &kpts);
+        let ring_pt = floor_raw.and_then(|raw| mapper.map_to_ring(raw));
         let avg_kpt_conf = kpts
             .iter()
             .map(|k| if k.conf.is_finite() { k.conf } else { 0.0 })
@@ -863,6 +873,71 @@ fn nearest_sample_at(samples: &[FighterSample], pts_ms: u64) -> Option<&FighterS
     }
 }
 
+fn detect_near_exchange_hits(
+    punches: &[PunchEvent],
+    attacker_samples: &[FighterSample],
+    defender_samples: &[FighterSample],
+) -> Vec<Option<u64>> {
+    punches
+        .iter()
+        .map(|p| {
+            let win_start = p.peak_ms.saturating_sub(NEAR_EXCHANGE_WINDOW_MS);
+            let win_end = p.peak_ms.saturating_add(NEAR_EXCHANGE_WINDOW_MS);
+            let (_, _, atk_wr) = p.side.joints();
+            let mut hit_ms = None;
+            for s in attacker_samples
+                .iter()
+                .filter(|s| s.pts_ms >= win_start && s.pts_ms <= win_end)
+            {
+                if !is_valid_kpt(&s.kpts[atk_wr]) {
+                    continue;
+                }
+                let wrist = kpt_pt(&s.kpts[atk_wr]);
+                if let Some(opp) = nearest_sample_at(defender_samples, s.pts_ms) {
+                    if opp.pts_ms.abs_diff(s.pts_ms) <= NEAR_EXCHANGE_WINDOW_MS {
+                        if let Some(exp_box) = expanded_head_torso_bbox(opp) {
+                            if point_in_bbox(wrist, exp_box) {
+                                hit_ms = Some(s.pts_ms);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if hit_ms.is_none() {
+                if let Some(opp) = nearest_sample_at(defender_samples, p.peak_ms) {
+                    if opp.pts_ms.abs_diff(p.peak_ms) <= NEAR_EXCHANGE_WINDOW_MS {
+                        if let Some(exp_box) = expanded_head_torso_bbox(opp) {
+                            if point_in_bbox(p.peak_wrist, exp_box) {
+                                hit_ms = Some(p.peak_ms);
+                            }
+                        }
+                    }
+                }
+            }
+            hit_ms
+        })
+        .collect()
+}
+
+fn non_attacking_guard_open(sample: &FighterSample, active_side: Option<ArmSide>) -> Option<bool> {
+    let mut checked = false;
+    let mut any_drop = false;
+    for side in [ArmSide::Left, ArmSide::Right] {
+        if active_side == Some(side) {
+            continue;
+        }
+        let (sh, _, wr) = side.joints();
+        if is_valid_kpt(&sample.kpts[sh]) && is_valid_kpt(&sample.kpts[wr]) {
+            checked = true;
+            if sample.kpts[wr].y > sample.kpts[sh].y {
+                any_drop = true;
+            }
+        }
+    }
+    checked.then_some(any_drop)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn analyze_corner(
     round: &RoundSegment,
@@ -871,7 +946,9 @@ fn analyze_corner(
     samples: &[FighterSample],
     opp_samples: &[FighterSample],
     punches: &[PunchEvent],
+    near_exchange_hits: &[Option<u64>],
     opp_punches: &[PunchEvent],
+    opp_near_exchange_hits: &[Option<u64>],
     mapper: &FloorMapper,
 ) -> CornerAnalysis {
     let mut events = Vec::new();
@@ -889,7 +966,7 @@ fn analyze_corner(
         0.0
     };
 
-    // Wrist speeds and floor distance moved.
+    // Wrist speeds and floor distance moved (skip frames lacking valid floor points).
     let mut speed_sum = 0.0f32;
     let mut speed_count = 0u32;
     let mut speed_max = 0.0f32;
@@ -911,10 +988,12 @@ fn analyze_corner(
         }
 
         if calibrated {
-            distance_moved_m += dist(prev.ring_pt, curr.ring_pt);
-        } else {
+            if let (Some(p0), Some(p1)) = (prev.ring_pt, curr.ring_pt) {
+                distance_moved_m += dist(p0, p1);
+            }
+        } else if let (Some(p0), Some(p1)) = (prev.floor_raw, curr.floor_raw) {
             let avg_h = ((prev.body_height_px + curr.body_height_px) * 0.5).max(1e-3);
-            distance_moved_m += dist(prev.floor_raw, curr.floor_raw) / avg_h * STANDARD_BOXER_HEIGHT_M;
+            distance_moved_m += dist(p0, p1) / avg_h * STANDARD_BOXER_HEIGHT_M;
         }
     }
     let wrist_speed_avg_mps = if speed_count > 0 {
@@ -923,83 +1002,97 @@ fn analyze_corner(
         0.0
     };
 
-    // Center control and corner-trapped analysis.
+    // Center control and corner-trapped analysis (skip frames without floor coordinates).
+    // Suppress corner_trapped metrics and warnings when uncalibrated.
+    let mut floor_eval_frames = 0u32;
     let mut center_frames = 0u32;
     let mut trapped_frames = 0u32;
     let mut trap_start: Option<u64> = None;
     let mut trap_last: u64 = 0;
 
-    for s in samples {
-        if mapper.is_center(s.ring_pt) {
-            center_frames += 1;
-        }
-        if mapper.is_corner_trapped(s.ring_pt) {
-            trapped_frames += 1;
-            if trap_start.is_none() {
-                trap_start = Some(s.pts_ms);
-            }
-            trap_last = s.pts_ms;
-        } else if let Some(st) = trap_start.take() {
-            let dur = trap_last.saturating_sub(st);
-            if dur >= CORNER_TRAPPED_MIN_MS {
-                events.push(RawKeyEvent {
-                    round_id: round.id.clone(),
-                    corner,
-                    event_type: "corner_trapped",
-                    start_ms: st,
-                    end_ms: trap_last,
-                    peak_ms: st.saturating_add(dur / 2),
-                    metric_value: dur as f32,
-                    severity: if dur >= 1500 { "high" } else { "medium" },
-                    summary_hint: format!("코너/로프 부근 {:.2}초 압박 노출", dur as f32 / 1000.0),
-                });
-            }
-        }
-    }
-    if let Some(st) = trap_start.take() {
-        let dur = trap_last.saturating_sub(st);
+    let mut flush_trap = |st: u64, en: u64| {
+        let dur = en.saturating_sub(st);
         if dur >= CORNER_TRAPPED_MIN_MS {
             events.push(RawKeyEvent {
                 round_id: round.id.clone(),
                 corner,
                 event_type: "corner_trapped",
                 start_ms: st,
-                end_ms: trap_last,
+                end_ms: en,
                 peak_ms: st.saturating_add(dur / 2),
                 metric_value: dur as f32,
                 severity: if dur >= 1500 { "high" } else { "medium" },
                 summary_hint: format!("코너/로프 부근 {:.2}초 압박 노출", dur as f32 / 1000.0),
             });
         }
+    };
+
+    for s in samples {
+        let Some(ring_pt) = s.ring_pt else {
+            if let Some(st) = trap_start.take() {
+                flush_trap(st, trap_last);
+            }
+            continue;
+        };
+        floor_eval_frames += 1;
+        if mapper.is_center(ring_pt) {
+            center_frames += 1;
+        }
+        if calibrated {
+            if mapper.is_corner_trapped(ring_pt) {
+                trapped_frames += 1;
+                if trap_start.is_none() {
+                    trap_start = Some(s.pts_ms);
+                }
+                trap_last = s.pts_ms;
+            } else if let Some(st) = trap_start.take() {
+                flush_trap(st, trap_last);
+            }
+        }
+    }
+    if calibrated {
+        if let Some(st) = trap_start.take() {
+            flush_trap(st, trap_last);
+        }
     }
 
-    let sample_count = samples.len() as f32;
-    let center_control_pct = if !samples.is_empty() {
-        center_frames as f32 / sample_count * 100.0
+    let center_control_pct = if floor_eval_frames > 0 {
+        center_frames as f32 / floor_eval_frames as f32 * 100.0
     } else {
         0.0
     };
-    let corner_trapped_pct = if !samples.is_empty() {
-        trapped_frames as f32 / sample_count * 100.0
+    let corner_trapped_pct = if calibrated && floor_eval_frames > 0 {
+        trapped_frames as f32 / floor_eval_frames as f32 * 100.0
     } else {
         0.0
     };
 
-    // Range distribution [close, mid, long].
+    // Range distribution [close, mid, long] (skip samples lacking floor coordinates).
     let mut range_counts = [0u32; 3];
-    if !opp_samples.is_empty() {
+    let opp_with_floor: Vec<FighterSample> = opp_samples
+        .iter()
+        .filter(|s| if calibrated { s.ring_pt.is_some() } else { s.floor_raw.is_some() })
+        .cloned()
+        .collect();
+    if !opp_with_floor.is_empty() {
         for s in samples {
-            let Some(opp) = nearest_sample_at(opp_samples, s.pts_ms) else {
+            let Some(opp) = nearest_sample_at(&opp_with_floor, s.pts_ms) else {
                 continue;
             };
             if opp.pts_ms.abs_diff(s.pts_ms) > 100 {
                 continue;
             }
             let d_m = if calibrated {
-                dist(s.ring_pt, opp.ring_pt)
+                let (Some(p0), Some(p1)) = (s.ring_pt, opp.ring_pt) else {
+                    continue;
+                };
+                dist(p0, p1)
             } else {
+                let (Some(p0), Some(p1)) = (s.floor_raw, opp.floor_raw) else {
+                    continue;
+                };
                 let avg_h = ((s.body_height_px + opp.body_height_px) * 0.5).max(1e-3);
-                dist(s.floor_raw, opp.floor_raw) / avg_h * STANDARD_BOXER_HEIGHT_M
+                dist(p0, p1) / avg_h * STANDARD_BOXER_HEIGHT_M
             };
             if d_m < RANGE_CLOSE_M {
                 range_counts[0] += 1;
@@ -1021,35 +1114,17 @@ fn analyze_corner(
         [0.0, 0.0, 0.0]
     };
 
-    // Guard keep / exposure percentages across all valid frames.
+    // Guard keep percentage across all valid frames in the round.
     let mut guard_ok_frames = 0u32;
-    let mut exposed_frames = 0u32;
     let mut guard_eval_frames = 0u32;
     for s in samples {
         let active_side = punches
             .iter()
             .find(|p| s.pts_ms >= p.start_ms && s.pts_ms <= p.end_ms)
             .map(|p| p.side);
-        let mut checked = false;
-        let mut any_drop = false;
-
-        for side in [ArmSide::Left, ArmSide::Right] {
-            if active_side == Some(side) {
-                continue;
-            }
-            let (sh, _, wr) = side.joints();
-            if is_valid_kpt(&s.kpts[sh]) && is_valid_kpt(&s.kpts[wr]) {
-                checked = true;
-                if s.kpts[wr].y > s.kpts[sh].y {
-                    any_drop = true;
-                }
-            }
-        }
-        if checked {
+        if let Some(any_drop) = non_attacking_guard_open(s, active_side) {
             guard_eval_frames += 1;
-            if any_drop {
-                exposed_frames += 1;
-            } else {
+            if !any_drop {
                 guard_ok_frames += 1;
             }
         }
@@ -1059,8 +1134,85 @@ fn analyze_corner(
     } else {
         0.0
     };
-    let exposure_pct = if guard_eval_frames > 0 {
-        exposed_frames as f32 / guard_eval_frames as f32 * 100.0
+
+    // Exposure percentage: distinct danger signal measuring frames during opponent
+    // near-exchange windows ([-100ms, +200ms]; falls back to opponent punch windows
+    // if no near-exchanges occurred) where guard is open OR head stays static.
+    // Remains 0.0 (with exposure_eval_frames = 0) when no opponent threats occurred.
+    let threat_punches: Vec<&PunchEvent> = {
+        let near: Vec<&PunchEvent> = opp_punches
+            .iter()
+            .zip(opp_near_exchange_hits.iter())
+            .filter_map(|(p, hit)| hit.map(|_| p))
+            .collect();
+        if near.is_empty() {
+            opp_punches.iter().collect()
+        } else {
+            near
+        }
+    };
+    let threat_windows: Vec<(u64, u64, Option<Point2D>)> = threat_punches
+        .iter()
+        .map(|p| {
+            let ws = p.peak_ms.saturating_sub(EXPOSURE_PRE_MS);
+            let we = p.peak_ms.saturating_add(EXPOSURE_POST_MS);
+            let rel0 = samples
+                .iter()
+                .filter(|s| s.pts_ms >= ws && s.pts_ms <= we)
+                .find_map(|s| match (s.head_center, s.hip_mid) {
+                    (Some(h), Some(hip)) => Some(Point2D {
+                        x: h.x - hip.x,
+                        y: h.y - hip.y,
+                    }),
+                    _ => None,
+                });
+            (ws, we, rel0)
+        })
+        .collect();
+
+    let mut exposed_frames = 0u32;
+    let mut exposure_eval_frames = 0u32;
+    for s in samples {
+        let active_windows: Vec<&(u64, u64, Option<Point2D>)> = threat_windows
+            .iter()
+            .filter(|(ws, we, _)| s.pts_ms >= *ws && s.pts_ms <= *we)
+            .collect();
+        if active_windows.is_empty() {
+            continue;
+        }
+        let active_side = punches
+            .iter()
+            .find(|p| s.pts_ms >= p.start_ms && s.pts_ms <= p.end_ms)
+            .map(|p| p.side);
+        let guard_open = non_attacking_guard_open(s, active_side);
+
+        let head_static = match (s.head_center, s.hip_mid) {
+            (Some(h), Some(hip)) => {
+                let rel = Point2D {
+                    x: h.x - hip.x,
+                    y: h.y - hip.y,
+                };
+                let mut max_shift: Option<f32> = None;
+                for (_, _, rel0_opt) in &active_windows {
+                    if let Some(rel0) = rel0_opt {
+                        let shift = dist(rel, *rel0) / s.body_height_px.max(1e-3);
+                        max_shift = Some(max_shift.map_or(shift, |m| m.max(shift)));
+                    }
+                }
+                max_shift.map(|ms| ms < EVASION_HEAD_SHIFT_RATIO)
+            }
+            _ => None,
+        };
+
+        if guard_open.is_some() || head_static.is_some() {
+            exposure_eval_frames += 1;
+            if guard_open == Some(true) || head_static == Some(true) {
+                exposed_frames += 1;
+            }
+        }
+    }
+    let exposure_pct = if exposure_eval_frames > 0 {
+        exposed_frames as f32 / exposure_eval_frames as f32 * 100.0
     } else {
         0.0
     };
@@ -1070,7 +1222,7 @@ fn analyze_corner(
     let mut near_exchange_count = 0u32;
     let mut recoil_sum = 0.0f32;
 
-    for p in punches {
+    for (p_idx, p) in punches.iter().enumerate() {
         recoil_sum += p.recoil_ms;
         events.push(RawKeyEvent {
             round_id: round.id.clone(),
@@ -1152,44 +1304,8 @@ fn analyze_corner(
             flush_drop(rs, run_end, max_drop_ms);
         }
 
-        // Near-exchange check: attacking wrist intersects opponent's 1.15x expanded
-        // head/torso bbox within ±0.1s of punch peak.
-        let win_start = p.peak_ms.saturating_sub(NEAR_EXCHANGE_WINDOW_MS);
-        let win_end = p.peak_ms.saturating_add(NEAR_EXCHANGE_WINDOW_MS);
-        let (_, _, atk_wr) = p.side.joints();
-        let mut hit_ms = None;
-        for s in samples
-            .iter()
-            .filter(|s| s.pts_ms >= win_start && s.pts_ms <= win_end)
-        {
-            if !is_valid_kpt(&s.kpts[atk_wr]) {
-                continue;
-            }
-            let wrist = kpt_pt(&s.kpts[atk_wr]);
-            if let Some(opp) = nearest_sample_at(opp_samples, s.pts_ms) {
-                if opp.pts_ms.abs_diff(s.pts_ms) <= NEAR_EXCHANGE_WINDOW_MS {
-                    if let Some(exp_box) = expanded_head_torso_bbox(opp) {
-                        if point_in_bbox(wrist, exp_box) {
-                            hit_ms = Some(s.pts_ms);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        if hit_ms.is_none() {
-            // Fallback check using peak wrist position against nearest opponent frame.
-            if let Some(opp) = nearest_sample_at(opp_samples, p.peak_ms) {
-                if opp.pts_ms.abs_diff(p.peak_ms) <= NEAR_EXCHANGE_WINDOW_MS {
-                    if let Some(exp_box) = expanded_head_torso_bbox(opp) {
-                        if point_in_bbox(p.peak_wrist, exp_box) {
-                            hit_ms = Some(p.peak_ms);
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(ms) = hit_ms {
+        // Reuse precomputed near-exchange intersection check.
+        if let Some(ms) = near_exchange_hits.get(p_idx).copied().flatten() {
             near_exchange_count += 1;
             events.push(RawKeyEvent {
                 round_id: round.id.clone(),
@@ -1304,15 +1420,20 @@ fn analyze_corner(
     } else {
         0.0
     };
-    let confidence = if presence_ratio < 0.40 || avg_conf < 0.35 {
-        ConfidenceLevel::Low
-    } else if !calibrated || presence_ratio < 0.70 || avg_conf < 0.55 {
-        ConfidenceLevel::Medium
-    } else {
-        ConfidenceLevel::High
-    };
+    let confidence =
+        if samples.is_empty() || guard_eval_frames == 0 || presence_ratio < 0.40 || avg_conf < 0.35
+        {
+            ConfidenceLevel::Low
+        } else if !calibrated || presence_ratio < 0.70 || avg_conf < 0.55 {
+            ConfidenceLevel::Medium
+        } else {
+            ConfidenceLevel::High
+        };
 
     let scores = compute_scores(&ScoreInputs {
+        has_data: !samples.is_empty(),
+        guard_eval_frames,
+        exposure_eval_frames,
         near_exchange_rate,
         punch_total,
         punch_breakdown: &punch_breakdown,
