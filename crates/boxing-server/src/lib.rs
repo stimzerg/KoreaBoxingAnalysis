@@ -1,6 +1,10 @@
+pub mod jobs;
 pub mod routes;
 pub mod state;
 
+pub use jobs::{
+    evaluate_mission, grade_previous_missions_for_session, JobEvent, JobScheduler,
+};
 pub use state::AppState;
 
 use std::path::{Component, Path};

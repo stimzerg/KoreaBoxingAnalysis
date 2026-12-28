@@ -1,0 +1,1178 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use axum::body::Body;
+use axum::http::{header, Method, Request, StatusCode};
+use boxing_coach::{CoachProvider, CornerCoachRequest, RoleModelCatalog};
+use boxing_domain::{
+    AiProviderType, CoachingReportV1, ConfidenceLevel, Corner, CornerCoachingReport, DateSource,
+    DetectedPerson, DrillPrescription, JobStage, Keypoint, MissionOperator, MissionSpec, Point2D,
+    PoseFrame, PunchType, RingCalibration, RoundMetrics, RoundSegment,
+};
+use boxing_media::VideoProbeInfo;
+use boxing_metrics::compute_session_metrics;
+use boxing_server::jobs::{
+    evaluate_mission, grade_previous_missions_for_session, AnalyzeOptions, CoachProviderFactory,
+    DecodedVideoFrame, JobEvent, JobScheduler, MediaPipeline, PoseDetectorFactory,
+};
+use boxing_server::{build_router, AppState};
+use boxing_storage::{
+    write_bpose, AiProviderConfigRow, BposeFile, BposeHeader, MemorySecretStore,
+    NewBoxerProfile, NewCoachingReport, NewMission, NewSession, SecretStore, SessionRow,
+    StorageRepo, BPOSE_VERSION, DEFAULT_RED_PROFILE_ID,
+};
+use boxing_vision::PoseDetector;
+use futures_util::StreamExt;
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message;
+use tower::ServiceExt;
+
+fn kpt(x: f32, y: f32) -> Keypoint {
+    Keypoint { x, y, conf: 0.95 }
+}
+
+fn make_boxer(
+    corner: Option<Corner>,
+    track_id: u32,
+    base_x: f32,
+    foot_y: f32,
+    left_wrist: (f32, f32),
+    right_wrist: (f32, f32),
+) -> DetectedPerson {
+    let sh_y = foot_y - 310.0;
+    let hip_y = foot_y - 190.0;
+    let knee_y = foot_y - 95.0;
+    let left_sh = (base_x + 25.0, sh_y);
+    let right_sh = (base_x - 25.0, sh_y);
+    let left_el = (
+        (left_sh.0 + left_wrist.0) * 0.5,
+        (left_sh.1 + left_wrist.1) * 0.5 + 8.0,
+    );
+    let right_el = (
+        (right_sh.0 + right_wrist.0) * 0.5,
+        (right_sh.1 + right_wrist.1) * 0.5 + 8.0,
+    );
+    let nose = (base_x + 12.0, foot_y - 355.0);
+    let kpts = [
+        kpt(nose.0, nose.1),
+        kpt(nose.0 - 8.0, nose.1 - 10.0),
+        kpt(nose.0 + 8.0, nose.1 - 10.0),
+        kpt(nose.0 - 18.0, nose.1 - 6.0),
+        kpt(nose.0 + 18.0, nose.1 - 6.0),
+        kpt(left_sh.0, left_sh.1),
+        kpt(right_sh.0, right_sh.1),
+        kpt(left_el.0, left_el.1),
+        kpt(right_el.0, right_el.1),
+        kpt(left_wrist.0, left_wrist.1),
+        kpt(right_wrist.0, right_wrist.1),
+        kpt(base_x + 18.0, hip_y),
+        kpt(base_x - 18.0, hip_y),
+        kpt(base_x + 30.0, knee_y),
+        kpt(base_x - 30.0, knee_y),
+        kpt(base_x + 42.0, foot_y),
+        kpt(base_x - 42.0, foot_y),
+    ];
+    DetectedPerson {
+        corner,
+        track_id,
+        bbox: [base_x - 60.0, foot_y - 400.0, base_x + 60.0, foot_y],
+        conf: 0.95,
+        kpts,
+        smooth_kpts: kpts,
+    }
+}
+
+fn sample_calibration() -> RingCalibration {
+    RingCalibration {
+        corners: [
+            Point2D { x: 0.0, y: 0.0 },
+            Point2D { x: 1000.0, y: 0.0 },
+            Point2D { x: 1000.0, y: 800.0 },
+            Point2D { x: 0.0, y: 800.0 },
+        ],
+        width_m: 5.5,
+        height_m: 5.5,
+        red_post: Point2D { x: 150.0, y: 500.0 },
+        blue_post: Point2D { x: 850.0, y: 500.0 },
+    }
+}
+
+fn build_synthetic_detections(frame_count: usize) -> Vec<Vec<DetectedPerson>> {
+    let foot_y = 600.0;
+    let sh_y = foot_y - 310.0;
+    (0..frame_count)
+        .map(|i| {
+            let red_ext = if i % 6 == 2 { 155.0 } else { 12.0 };
+            let blue_ext = if i % 6 == 4 { 155.0 } else { 12.0 };
+            let red = make_boxer(
+                None,
+                1,
+                220.0,
+                foot_y,
+                (245.0 + red_ext, sh_y),
+                (205.0, sh_y - 25.0),
+            );
+            let blue = make_boxer(
+                None,
+                2,
+                780.0,
+                foot_y,
+                (755.0 - blue_ext, sh_y),
+                (795.0, sh_y - 25.0),
+            );
+            vec![red, blue]
+        })
+        .collect()
+}
+
+fn build_synthetic_video_frames(frame_count: usize) -> Vec<DecodedVideoFrame> {
+    let w = 160u32;
+    let h = 120u32;
+    (0..frame_count)
+        .map(|i| DecodedVideoFrame {
+            pts_ms: (i as u64) * 100,
+            width: w,
+            height: h,
+            rgb: vec![40u8; (w * h * 3) as usize],
+        })
+        .collect()
+}
+
+fn valid_corner_json(req: &CornerCoachRequest) -> String {
+    let label = match req.corner {
+        Corner::Red => "Red",
+        Corner::Blue => "Blue",
+    };
+    let ev_id = req
+        .events
+        .first()
+        .map(|e| e.id.as_str())
+        .expect("corner request should include at least one key event");
+    json!({
+        "corner": label,
+        "summary_ko": "라운드 전반에 걸쳐 리듬감 있는 잽과 거리 조절이 돋보였습니다.",
+        "offense_review_ko": "공격 시도 횟수가 안정적이며 원투 연결 후 중심 유지가 양호합니다.",
+        "defense_review_ko": "가드 복귀 속도를 조금 더 높여 근접 교환 시 턱 노출을 줄여야 합니다.",
+        "strengths": [
+            {
+                "title_ko": "일정한 잽 리듬",
+                "detail_ko": "거리 탐색과 공격 연결이 꾸준하게 이어졌습니다.",
+                "solution_ko": "잽 이후 측면 스텝을 더해 주도권을 유지하세요.",
+                "event_ids": [ev_id]
+            }
+        ],
+        "weaknesses": [
+            {
+                "title_ko": "교환 직후 가드 복귀 점검",
+                "detail_ko": "펀치 마무리 직후 손 위치가 잠시 흔들렸습니다.",
+                "solution_ko": "타격 직후 반대손을 턱 옆에 빠르게 고정하세요.",
+                "event_ids": [ev_id]
+            }
+        ],
+        "drills": [
+            {
+                "category": "방어",
+                "name_ko": "하이 가드 복귀 쉐도우",
+                "sets_rounds": "3라운드 × 2분",
+                "focus_ko": "펀치 회수 직후 반대손을 턱 옆에 붙입니다."
+            }
+        ],
+        "missions": [
+            {
+                "title_ko": "가드 드롭률 줄이기",
+                "metric_key": "guard_drop_rate",
+                "operator": "Lte",
+                "target_value": 18.0,
+                "baseline_value": 30.0
+            }
+        ],
+        "role_model_ids": []
+    })
+    .to_string()
+}
+
+fn sample_round_metrics(
+    round_id: &str,
+    corner: Corner,
+    punch_total: u32,
+    guard_drop_count: u32,
+) -> RoundMetrics {
+    let mut breakdown = BTreeMap::new();
+    breakdown.insert(PunchType::Jab, punch_total);
+    RoundMetrics {
+        round_id: round_id.to_string(),
+        corner,
+        punch_total,
+        punches_per_min: punch_total as f32 / 3.0,
+        punch_breakdown: breakdown,
+        wrist_speed_avg_mps: 5.5,
+        wrist_speed_max_mps: 8.2,
+        speed_unit: "m/s".to_string(),
+        distance_moved_m: 45.0,
+        center_control_pct: 52.0,
+        range_dist_pct: [20.0, 50.0, 30.0],
+        guard_keep_pct: 80.0,
+        guard_drop_count,
+        recoil_avg_ms: 210.0,
+        slip_weave_count: 4,
+        near_exchange_rate: 45.0,
+        fatigue_delta_pct: None,
+        offense_score: 75.0,
+        defense_score: 70.0,
+        total_score: 72.5,
+        score_breakdown: json!({}),
+        confidence: ConfidenceLevel::High,
+    }
+}
+
+struct CountingDropDetector {
+    frames: Vec<Vec<DetectedPerson>>,
+    idx: usize,
+    detect_calls: Arc<AtomicUsize>,
+    drop_count: Arc<AtomicUsize>,
+    active_in_gpu: Arc<AtomicUsize>,
+    max_concurrent: Arc<AtomicUsize>,
+}
+
+impl PoseDetector for CountingDropDetector {
+    fn model_id(&self) -> &str {
+        "mock-pose-v1"
+    }
+
+    fn detect(&mut self, _rgb: &[u8], _width: u32, _height: u32) -> boxing_vision::Result<Vec<DetectedPerson>> {
+        let now = self.active_in_gpu.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_concurrent.fetch_max(now, Ordering::SeqCst);
+        self.detect_calls.fetch_add(1, Ordering::SeqCst);
+        let out = self.frames.get(self.idx).cloned().unwrap_or_default();
+        self.idx += 1;
+        self.active_in_gpu.fetch_sub(1, Ordering::SeqCst);
+        Ok(out)
+    }
+}
+
+impl Drop for CountingDropDetector {
+    fn drop(&mut self) {
+        self.drop_count.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+struct MockDetectorFactory {
+    frames: Vec<Vec<DetectedPerson>>,
+    create_calls: Arc<AtomicUsize>,
+    detect_calls: Arc<AtomicUsize>,
+    drop_count: Arc<AtomicUsize>,
+    active_in_gpu: Arc<AtomicUsize>,
+    max_concurrent: Arc<AtomicUsize>,
+}
+
+impl PoseDetectorFactory for MockDetectorFactory {
+    fn create(
+        &self,
+        _session: &SessionRow,
+        _opts: &AnalyzeOptions,
+    ) -> Result<Box<dyn PoseDetector>, String> {
+        self.create_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(CountingDropDetector {
+            frames: self.frames.clone(),
+            idx: 0,
+            detect_calls: self.detect_calls.clone(),
+            drop_count: self.drop_count.clone(),
+            active_in_gpu: self.active_in_gpu.clone(),
+            max_concurrent: self.max_concurrent.clone(),
+        }))
+    }
+}
+
+struct DropAssertingCoachProvider {
+    id: String,
+    model: String,
+    drop_count: Arc<AtomicUsize>,
+    drops_seen_on_call: Arc<tokio::sync::Mutex<Vec<usize>>>,
+    active_in_gpu: Arc<AtomicUsize>,
+    max_concurrent: Arc<AtomicUsize>,
+    delay: Duration,
+    entered: Option<Arc<Notify>>,
+}
+
+#[async_trait]
+impl CoachProvider for DropAssertingCoachProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn provider_type(&self) -> AiProviderType {
+        AiProviderType::Ollama
+    }
+
+    fn supports_vision(&self) -> bool {
+        true
+    }
+
+    fn model_name(&self) -> &str {
+        &self.model
+    }
+
+    async fn generate_corner(
+        &self,
+        req: &CornerCoachRequest,
+        _temperature: f32,
+    ) -> boxing_coach::Result<String> {
+        let now = self.active_in_gpu.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_concurrent.fetch_max(now, Ordering::SeqCst);
+        let seen = self.drop_count.load(Ordering::SeqCst);
+        self.drops_seen_on_call.lock().await.push(seen);
+        if let Some(notify) = &self.entered {
+            notify.notify_waiters();
+        }
+        if !self.delay.is_zero() {
+            tokio::time::sleep(self.delay).await;
+        }
+        self.active_in_gpu.fetch_sub(1, Ordering::SeqCst);
+        Ok(valid_corner_json(req))
+    }
+}
+
+struct MockCoachFactory {
+    drop_count: Arc<AtomicUsize>,
+    drops_seen_on_call: Arc<tokio::sync::Mutex<Vec<usize>>>,
+    active_in_gpu: Arc<AtomicUsize>,
+    max_concurrent: Arc<AtomicUsize>,
+    delay: Duration,
+    entered: Option<Arc<Notify>>,
+}
+
+impl CoachProviderFactory for MockCoachFactory {
+    fn create(
+        &self,
+        provider_id: Option<&str>,
+        model_name: Option<&str>,
+        _inference_params: Option<&Value>,
+        _cloud_consent_granted: bool,
+        _configs: &[AiProviderConfigRow],
+        _secrets: &Arc<dyn SecretStore>,
+        _custom_dory_llama_bin: Option<&Path>,
+    ) -> Result<Option<Box<dyn CoachProvider>>, String> {
+        Ok(Some(Box::new(DropAssertingCoachProvider {
+            id: provider_id.unwrap_or("mock-coach").to_string(),
+            model: model_name.unwrap_or("mock-model-v1").to_string(),
+            drop_count: self.drop_count.clone(),
+            drops_seen_on_call: self.drops_seen_on_call.clone(),
+            active_in_gpu: self.active_in_gpu.clone(),
+            max_concurrent: self.max_concurrent.clone(),
+            delay: self.delay,
+            entered: self.entered.clone(),
+        })))
+    }
+}
+
+struct MockMediaPipeline {
+    frames: Vec<DecodedVideoFrame>,
+    duration_ms: u64,
+}
+
+#[async_trait]
+impl MediaPipeline for MockMediaPipeline {
+    async fn probe(
+        &self,
+        _ffprobe_bin: &Path,
+        _video_path: &Path,
+    ) -> Result<VideoProbeInfo, String> {
+        Ok(VideoProbeInfo {
+            duration_ms: self.duration_ms,
+            fps: 10.0,
+            is_vfr: false,
+            width: 1000,
+            height: 800,
+            video_codec: "h264".to_string(),
+            audio_codec: Some("aac".to_string()),
+            creation_time_iso: None,
+            needs_proxy: false,
+        })
+    }
+
+    async fn transcode_proxy(
+        &self,
+        _ffmpeg_bin: &Path,
+        _input: &Path,
+        _output: &Path,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn extract_audio_pcm(
+        &self,
+        _ffmpeg_bin: &Path,
+        _video_path: &Path,
+    ) -> Result<Vec<f32>, String> {
+        Ok(vec![0.0; 16_000])
+    }
+
+    async fn decode_frames(
+        &self,
+        _ffmpeg_bin: &Path,
+        _video_path: &Path,
+        _sample_fps: f32,
+    ) -> Result<Vec<DecodedVideoFrame>, String> {
+        Ok(self.frames.clone())
+    }
+
+    async fn decode_single_frame(
+        &self,
+        _ffmpeg_bin: &Path,
+        _video_path: &Path,
+        pts_ms: u64,
+    ) -> Result<Option<DecodedVideoFrame>, String> {
+        Ok(self
+            .frames
+            .iter()
+            .min_by_key(|f| f.pts_ms.abs_diff(pts_ms))
+            .cloned())
+    }
+}
+
+async fn setup_scheduler_app(
+    delay: Duration,
+    entered: Option<Arc<Notify>>,
+) -> (
+    axum::Router,
+    AppState,
+    TempDir,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+    Arc<tokio::sync::Mutex<Vec<usize>>>,
+    Arc<AtomicUsize>,
+) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = StorageRepo::open_sqlite(Path::new(":memory:"))
+        .await
+        .expect("open sqlite");
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+    let catalog = Arc::new(
+        RoleModelCatalog::from_json_str(include_str!("../../../catalog/role_models.seed.json"))
+            .expect("catalog"),
+    );
+
+    let create_calls = Arc::new(AtomicUsize::new(0));
+    let detect_calls = Arc::new(AtomicUsize::new(0));
+    let drop_count = Arc::new(AtomicUsize::new(0));
+    let active_in_gpu = Arc::new(AtomicUsize::new(0));
+    let max_concurrent = Arc::new(AtomicUsize::new(0));
+    let drops_seen = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+
+    let scheduler = JobScheduler::new(
+        repo.clone(),
+        secrets.clone(),
+        tmp.path().to_path_buf(),
+        catalog.clone(),
+    )
+    .with_detector_factory(Arc::new(MockDetectorFactory {
+        frames: build_synthetic_detections(24),
+        create_calls: create_calls.clone(),
+        detect_calls: detect_calls.clone(),
+        drop_count: drop_count.clone(),
+        active_in_gpu: active_in_gpu.clone(),
+        max_concurrent: max_concurrent.clone(),
+    }))
+    .with_coach_factory(Arc::new(MockCoachFactory {
+        drop_count: drop_count.clone(),
+        drops_seen_on_call: drops_seen.clone(),
+        active_in_gpu: active_in_gpu.clone(),
+        max_concurrent: max_concurrent.clone(),
+        delay,
+        entered,
+    }))
+    .with_media_pipeline(Arc::new(MockMediaPipeline {
+        frames: build_synthetic_video_frames(24),
+        duration_ms: 2_400,
+    }));
+
+    let state = AppState::new(repo, secrets, tmp.path().to_path_buf(), catalog)
+        .with_scheduler(scheduler);
+    let router = build_router(state.clone());
+    (
+        router,
+        state,
+        tmp,
+        create_calls,
+        detect_calls,
+        drop_count,
+        drops_seen,
+        max_concurrent,
+    )
+}
+
+async fn json_body(resp: axum::response::Response) -> Value {
+    let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+    serde_json::from_slice(&bytes).expect("valid json")
+}
+
+async fn create_dummy_session(state: &AppState, tmp: &TempDir, id: &str) -> SessionRow {
+    let video_path = tmp.path().join("videos").join(format!("{id}.mp4"));
+    tokio::fs::create_dir_all(video_path.parent().unwrap())
+        .await
+        .expect("mkdir videos");
+    tokio::fs::write(&video_path, b"fake-mp4").await.expect("write video");
+
+    state
+        .repo
+        .create_session(&NewSession {
+            id: id.to_string(),
+            video_path: video_path.to_string_lossy().to_string(),
+            proxy_path: None,
+            video_hash: None,
+            recorded_date: "2026-12-28".to_string(),
+            date_source: DateSource::Manual,
+            duration_ms: 2_400,
+            fps: 10.0,
+            width: 1000,
+            height: 800,
+            red_profile_id: None,
+            blue_profile_id: None,
+            red_display_name: Some("홍프로".to_string()),
+            blue_display_name: Some("청프로".to_string()),
+            primary_corner: Some(Corner::Red),
+            ring_preset_id: None,
+            calibration_json: Some(serde_json::to_string(&sample_calibration()).unwrap()),
+            pose_cache_path: None,
+            pose_model_id: None,
+            status: "registered".to_string(),
+        })
+        .await
+        .expect("create session")
+}
+
+#[tokio::test]
+async fn scheduler_enforces_drop_before_llm_and_streams_ws_stages() {
+    let (router, state, tmp, create_calls, detect_calls, drop_count, drops_seen, max_concurrent) =
+        setup_scheduler_app(Duration::ZERO, None).await;
+    let session = create_dummy_session(&state, &tmp, "sess-ws-1").await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let server_router = router.clone();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, server_router).await.expect("serve");
+    });
+
+    let ws_url = format!("ws://{addr}/api/ws/jobs?session_id={}", session.id);
+    let (mut ws, _) = connect_async(&ws_url).await.expect("ws connect");
+
+    // Send real HTTP POST /api/sessions/{id}/analyze over TCP to exercise full router + extractor + WS path.
+    let req_body = json!({ "provider_id": "mock-coach" }).to_string();
+    let http_req = format!(
+        "POST /api/sessions/{}/analyze HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{req_body}",
+        session.id,
+        req_body.len()
+    );
+    let mut stream = TcpStream::connect(addr).await.expect("tcp connect");
+    stream.write_all(http_req.as_bytes()).await.expect("write http");
+    let mut raw_resp = String::new();
+    stream.read_to_string(&mut raw_resp).await.expect("read http");
+    assert!(
+        raw_resp.starts_with("HTTP/1.1 202 Accepted"),
+        "expected 202 Accepted, got: {raw_resp}"
+    );
+    let (_, resp_body) = raw_resp.split_once("\r\n\r\n").expect("http body");
+    let enqueued: Value = serde_json::from_str(resp_body).expect("parse 202 JSON");
+    let job_id = enqueued["job_id"].as_str().expect("job_id").to_string();
+    assert_eq!(enqueued["stage"], "Queued");
+
+    // Verify 404 error envelope for missing session and missing .bpose recoach.
+    let missing_analyze = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/sessions/no-such-session/analyze")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_analyze.status(), StatusCode::NOT_FOUND);
+    let missing_err = json_body(missing_analyze).await;
+    assert_eq!(missing_err["code"], "SESSION_NOT_FOUND");
+
+    let missing_bpose = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/sessions/{}/recoach", session.id))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_bpose.status(), StatusCode::NOT_FOUND);
+    assert_eq!(json_body(missing_bpose).await["code"], "POSE_CACHE_MISSING");
+
+    let mut events = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let msg = tokio::time::timeout_at(deadline, ws.next())
+            .await
+            .expect("ws timeout")
+            .expect("ws stream open")
+            .expect("ws frame ok");
+        if let Message::Text(text) = msg {
+            let ev: JobEvent = serde_json::from_str(&text).expect("parse JobEvent");
+            if ev.job_id == job_id {
+                let done = matches!(
+                    ev.stage,
+                    JobStage::Completed | JobStage::Failed | JobStage::Cancelled
+                );
+                events.push(ev);
+                if done {
+                    break;
+                }
+            }
+        }
+    }
+
+    let stages: Vec<JobStage> = events.iter().map(|e| e.stage).collect();
+    assert_eq!(
+        stages,
+        vec![
+            JobStage::Queued,
+            JobStage::ExtractingAudio,
+            JobStage::DetectingRounds,
+            JobStage::TrackingPose,
+            JobStage::ComputingMetrics,
+            JobStage::ExtractingKeyframes,
+            JobStage::GeneratingCoach,
+            JobStage::Completed,
+        ],
+        "unexpected stage order: {events:?}"
+    );
+
+    // Crucial VRAM invariant: PoseDetector MUST be dropped before CoachProvider::generate_corner runs.
+    assert_eq!(create_calls.load(Ordering::SeqCst), 1);
+    assert!(detect_calls.load(Ordering::SeqCst) > 0);
+    assert_eq!(drop_count.load(Ordering::SeqCst), 1);
+    let seen = drops_seen.lock().await;
+    assert_eq!(seen.len(), 2, "expected 2-pass [Red, Blue] coach calls");
+    assert!(
+        seen.iter().all(|&count| count >= 1),
+        "detector was not dropped before LLM call: {seen:?}"
+    );
+    assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
+
+    let updated = state.repo.get_session("sess-ws-1").await.unwrap().unwrap();
+    assert_eq!(updated.status, "completed");
+    assert!(updated.pose_cache_path.is_some());
+    assert!(Path::new(updated.pose_cache_path.as_deref().unwrap()).is_file());
+    assert!(!state.repo.list_round_metrics("sess-ws-1").await.unwrap().is_empty());
+    let report = state
+        .repo
+        .get_active_coaching_report("sess-ws-1")
+        .await
+        .unwrap()
+        .expect("active report saved");
+    assert_eq!(report.provider_id, "mock-coach");
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn mission_auto_grading_follows_named_boxer_across_corner_swap() {
+    assert_eq!(
+        evaluate_mission(MissionOperator::Lte, 18.0, 30.0, 16.0),
+        "achieved"
+    );
+    assert_eq!(
+        evaluate_mission(MissionOperator::Lte, 18.0, 30.0, 22.0),
+        "partial"
+    );
+    assert_eq!(
+        evaluate_mission(MissionOperator::Lte, 18.0, 30.0, 31.0),
+        "missed"
+    );
+    assert_eq!(
+        evaluate_mission(MissionOperator::Gte, 60.0, 45.0, 62.0),
+        "achieved"
+    );
+    assert_eq!(
+        evaluate_mission(MissionOperator::Gte, 60.0, 45.0, 52.0),
+        "partial"
+    );
+    assert_eq!(
+        evaluate_mission(MissionOperator::Gte, 60.0, 45.0, 44.0),
+        "missed"
+    );
+    assert_eq!(
+        evaluate_mission(MissionOperator::Lte, 18.0, 30.0, f32::NAN),
+        "missed"
+    );
+
+    let repo = StorageRepo::open_sqlite(Path::new(":memory:"))
+        .await
+        .expect("open sqlite");
+
+    repo.upsert_boxer_profile(&NewBoxerProfile {
+        id: "kim".to_string(),
+        name: "김복서".to_string(),
+        stance: "orthodox".to_string(),
+        weight_class: Some("웰터급".to_string()),
+        notes: None,
+        is_anonymous: false,
+    })
+    .await
+    .expect("upsert kim");
+
+    let make_session = |id: &str, date: &str, red: Option<&str>, blue: Option<&str>| NewSession {
+        id: id.to_string(),
+        video_path: format!("/tmp/{id}.mp4"),
+        proxy_path: None,
+        video_hash: None,
+        recorded_date: date.to_string(),
+        date_source: DateSource::Manual,
+        duration_ms: 180_000,
+        fps: 30.0,
+        width: 1920,
+        height: 1080,
+        red_profile_id: red.map(str::to_string),
+        blue_profile_id: blue.map(str::to_string),
+        red_display_name: None,
+        blue_display_name: None,
+        primary_corner: Some(Corner::Red),
+        ring_preset_id: None,
+        calibration_json: None,
+        pose_cache_path: None,
+        pose_model_id: None,
+        status: "completed".to_string(),
+    };
+
+    // Session 1: 김복서 in RED corner receives guard_drop_rate <= 18.0 (baseline 30.0).
+    repo.create_session(&make_session("s1", "2026-12-01", Some("kim"), None))
+        .await
+        .unwrap();
+
+    for (mission_id, eval_session_id, eval_date, blue_drops, expected_status, expected_val) in [
+        ("m-achieved", "s2-achieved", "2026-12-02", 16, "achieved", 16.0_f32),
+        ("m-partial", "s2-partial", "2026-12-03", 22, "partial", 22.0_f32),
+        ("m-missed", "s2-missed", "2026-12-04", 31, "missed", 31.0_f32),
+    ] {
+        repo.insert_missions(&[NewMission {
+            id: mission_id.to_string(),
+            session_id: "s1".to_string(),
+            profile_id: "kim".to_string(),
+            corner: Corner::Red,
+            title: "가드 드롭률 줄이기".to_string(),
+            metric_key: "guard_drop_rate".to_string(),
+            operator: MissionOperator::Lte,
+            target_value: 18.0,
+            baseline_value: 30.0,
+        }])
+        .await
+        .unwrap();
+
+        // Session 2: 김복서 switches to BLUE corner!
+        repo.create_session(&make_session(eval_session_id, eval_date, None, Some("kim")))
+            .await
+            .unwrap();
+        let round_id = format!("{eval_session_id}-r1");
+        let round = RoundSegment {
+            id: round_id.clone(),
+            round_number: 1,
+            label: "1라운드".to_string(),
+            start_ms: 0,
+            end_ms: 180_000,
+            is_partial: false,
+            detect_source: "manual".to_string(),
+            confidence: 1.0,
+            corner_swapped: false,
+        };
+        let red_m = sample_round_metrics(&round_id, Corner::Red, 100, 50);
+        let blue_m = sample_round_metrics(&round_id, Corner::Blue, 100, blue_drops);
+        repo.replace_rounds_and_metrics_and_events(eval_session_id, &[round], &[red_m, blue_m], &[])
+            .await
+            .unwrap();
+
+        let graded = grade_previous_missions_for_session(&repo, eval_session_id)
+            .await
+            .expect("grade missions");
+        assert_eq!(graded, 1);
+
+        let status: (String, Option<String>, Option<f64>) = sqlx::query_as(
+            "SELECT status, eval_session_id, eval_value FROM training_missions WHERE id = ?",
+        )
+        .bind(mission_id)
+        .fetch_one(repo.pool())
+        .await
+        .unwrap();
+        assert_eq!(status.0, expected_status);
+        assert_eq!(status.1.as_deref(), Some(eval_session_id));
+        assert!((status.2.unwrap() as f32 - expected_val).abs() < 1e-3);
+    }
+
+    // Anonymous profile (홍프로, is_anonymous = 1) MUST NOT be graded across sessions.
+    repo.create_session(&make_session(
+        "anon-s1",
+        "2026-12-05",
+        Some(DEFAULT_RED_PROFILE_ID),
+        None,
+    ))
+    .await
+    .unwrap();
+    repo.insert_missions(&[NewMission {
+        id: "m-anon".to_string(),
+        session_id: "anon-s1".to_string(),
+        profile_id: DEFAULT_RED_PROFILE_ID.to_string(),
+        corner: Corner::Red,
+        title: "익명 테스트 미션".to_string(),
+        metric_key: "guard_drop_rate".to_string(),
+        operator: MissionOperator::Lte,
+        target_value: 18.0,
+        baseline_value: 30.0,
+    }])
+    .await
+    .unwrap();
+
+    repo.create_session(&make_session(
+        "anon-s2",
+        "2026-12-06",
+        Some(DEFAULT_RED_PROFILE_ID),
+        None,
+    ))
+    .await
+    .unwrap();
+    let anon_round = RoundSegment {
+        id: "anon-s2-r1".to_string(),
+        round_number: 1,
+        label: "1라운드".to_string(),
+        start_ms: 0,
+        end_ms: 180_000,
+        is_partial: false,
+        detect_source: "manual".to_string(),
+        confidence: 1.0,
+        corner_swapped: false,
+    };
+    repo.replace_rounds_and_metrics_and_events(
+        "anon-s2",
+        &[anon_round],
+        &[sample_round_metrics("anon-s2-r1", Corner::Red, 100, 10)],
+        &[],
+    )
+    .await
+    .unwrap();
+
+    let anon_graded = grade_previous_missions_for_session(&repo, "anon-s2")
+        .await
+        .expect("anon grade");
+    assert_eq!(anon_graded, 0);
+
+    let anon_status: String =
+        sqlx::query_scalar("SELECT status FROM training_missions WHERE id = 'm-anon'")
+            .fetch_one(repo.pool())
+            .await
+            .unwrap();
+    assert_eq!(anon_status, "pending");
+}
+
+#[tokio::test]
+async fn recoach_reuses_bpose_without_running_pose_detector() {
+    let (router, state, tmp, create_calls, detect_calls, _drop_count, _drops_seen, _max_conc) =
+        setup_scheduler_app(Duration::ZERO, None).await;
+    let session = create_dummy_session(&state, &tmp, "sess-recoach-1").await;
+
+    let calib = sample_calibration();
+    let rounds = vec![RoundSegment {
+        id: "round-1".to_string(),
+        round_number: 1,
+        label: "1라운드".to_string(),
+        start_ms: 0,
+        end_ms: 2_400,
+        is_partial: false,
+        detect_source: "manual".to_string(),
+        confidence: 1.0,
+        corner_swapped: false,
+    }];
+    let foot_y = 600.0;
+    let sh_y = foot_y - 310.0;
+    let pose_frames: Vec<PoseFrame> = (0..24u32)
+        .map(|i| {
+            let red_ext = if i % 6 == 2 { 155.0 } else { 12.0 };
+            let blue_ext = if i % 6 == 4 { 155.0 } else { 12.0 };
+            PoseFrame {
+                pts_ms: u64::from(i) * 100,
+                frame_idx: i,
+                persons: vec![
+                    make_boxer(
+                        Some(Corner::Red),
+                        1,
+                        250.0,
+                        foot_y,
+                        (275.0 + red_ext, sh_y),
+                        (235.0, sh_y - 25.0),
+                    ),
+                    make_boxer(
+                        Some(Corner::Blue),
+                        2,
+                        750.0,
+                        foot_y,
+                        (725.0 - blue_ext, sh_y),
+                        (765.0, sh_y - 25.0),
+                    ),
+                ],
+            }
+        })
+        .collect();
+
+    let poses_dir = tmp.path().join("poses");
+    tokio::fs::create_dir_all(&poses_dir).await.unwrap();
+    let bpose_path = poses_dir.join("sess-recoach-1.bpose");
+    write_bpose(
+        &bpose_path,
+        &BposeFile {
+            header: BposeHeader {
+                version: BPOSE_VERSION,
+                fps: 10.0,
+                width: 1000,
+                height: 800,
+                model_id: "cached-pose".to_string(),
+                frame_count: pose_frames.len() as u32,
+                ring_json: serde_json::to_string(&calib).unwrap(),
+            },
+            frames: pose_frames.clone(),
+        },
+    )
+    .expect("write bpose");
+
+    sqlx::query("UPDATE sparring_sessions SET pose_cache_path = ? WHERE id = ?")
+        .bind(bpose_path.to_string_lossy().to_string())
+        .bind(&session.id)
+        .execute(state.repo.pool())
+        .await
+        .unwrap();
+
+    let metrics = compute_session_metrics(&pose_frames, &rounds, Some(&calib));
+    state
+        .repo
+        .replace_rounds_and_metrics_and_events(
+            &session.id,
+            &rounds,
+            &metrics.round_metrics,
+            &metrics.key_events,
+        )
+        .await
+        .unwrap();
+
+    let dummy_corner = |corner: Corner| CornerCoachingReport {
+        corner,
+        summary_ko: "초기 요약".to_string(),
+        offense_review_ko: "초기 공격".to_string(),
+        defense_review_ko: "초기 방어".to_string(),
+        strengths: Vec::new(),
+        weaknesses: Vec::new(),
+        drills: vec![DrillPrescription {
+            category: "방어".to_string(),
+            name_ko: "기본 드릴".to_string(),
+            sets_rounds: "3라운드".to_string(),
+            focus_ko: "가드".to_string(),
+        }],
+        missions: vec![MissionSpec {
+            title_ko: "미션".to_string(),
+            metric_key: "guard_drop_rate".to_string(),
+            operator: MissionOperator::Lte,
+            target_value: 15.0,
+            baseline_value: 25.0,
+        }],
+        role_model_ids: Vec::new(),
+    };
+    state
+        .repo
+        .insert_coaching_report(&NewCoachingReport {
+            id: "old-report".to_string(),
+            session_id: session.id.clone(),
+            provider_id: "old-provider".to_string(),
+            model_name: "old-model".to_string(),
+            inference_params_json: "{}".to_string(),
+            raw_think_excerpt: None,
+            report: CoachingReportV1 {
+                schema_version: 1,
+                red: dummy_corner(Corner::Red),
+                blue: dummy_corner(Corner::Blue),
+            },
+            language_check_passed: true,
+            is_active: true,
+        })
+        .await
+        .unwrap();
+
+    let mut rx = state.scheduler.subscribe();
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/sessions/{}/recoach", session.id))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "provider_id": "new-coach",
+                        "model_name": "gemma4:12b",
+                        "inference_params": { "temperature": 0.2 }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let body = json_body(resp).await;
+    let job_id = body["job_id"].as_str().unwrap().to_string();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let ev = tokio::time::timeout_at(deadline, rx.recv())
+            .await
+            .expect("recoach timeout")
+            .expect("recv ok");
+        if ev.job_id == job_id && ev.stage == JobStage::Completed {
+            break;
+        }
+        assert_ne!(ev.stage, JobStage::TrackingPose, "recoach must not track pose");
+    }
+
+    assert_eq!(create_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(detect_calls.load(Ordering::SeqCst), 0);
+
+    let reports = state.repo.list_coaching_reports(&session.id).await.unwrap();
+    assert_eq!(reports.len(), 2);
+    let active = state
+        .repo
+        .get_active_coaching_report(&session.id)
+        .await
+        .unwrap()
+        .expect("new active report");
+    assert_eq!(active.provider_id, "new-coach");
+    assert_eq!(active.model_name, "gemma4:12b");
+    let old = reports.iter().find(|r| r.id == "old-report").unwrap();
+    assert!(!old.is_active);
+}
+
+#[tokio::test]
+async fn cancel_job_and_sequential_gpu_lock() {
+    let entered = Arc::new(Notify::new());
+    let (router, state, tmp, _create, _detect, _drop, _drops_seen, max_concurrent) =
+        setup_scheduler_app(Duration::from_millis(300), Some(entered.clone())).await;
+    create_dummy_session(&state, &tmp, "s-cancel-1").await;
+    create_dummy_session(&state, &tmp, "s-cancel-2").await;
+
+    let mut rx = state.scheduler.subscribe();
+
+    let resp1 = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/sessions/s-cancel-1/analyze")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp1.status(), StatusCode::ACCEPTED);
+    let job1 = json_body(resp1).await["job_id"].as_str().unwrap().to_string();
+
+    let resp2 = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/sessions/s-cancel-2/analyze")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::ACCEPTED);
+    let job2 = json_body(resp2).await["job_id"].as_str().unwrap().to_string();
+
+    // Wait until job 1 enters GeneratingCoach so job 2 is queued on the Semaphore(1).
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("job1 entered coach");
+
+    let cancel_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/jobs/{job2}/cancel"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancel_resp.status(), StatusCode::OK);
+    assert_eq!(json_body(cancel_resp).await["cancelled"], true);
+
+    let cancel_dup = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/jobs/{job2}/cancel"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancel_dup.status(), StatusCode::OK);
+    assert_eq!(json_body(cancel_dup).await["cancelled"], false);
+
+    let cancel_missing = router
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/jobs/nonexistent/cancel")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancel_missing.status(), StatusCode::NOT_FOUND);
+
+    let mut saw_job1_done = false;
+    let mut saw_job2_cancelled = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !(saw_job1_done && saw_job2_cancelled) {
+        let ev = tokio::time::timeout_at(deadline, rx.recv())
+            .await
+            .expect("cancel events timeout")
+            .expect("recv ok");
+        if ev.job_id == job1 && ev.stage == JobStage::Completed {
+            saw_job1_done = true;
+        }
+        if ev.job_id == job2 && ev.stage == JobStage::Cancelled {
+            saw_job2_cancelled = true;
+        }
+    }
+
+    assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        state.repo.get_session("s-cancel-1").await.unwrap().unwrap().status,
+        "completed"
+    );
+    assert_eq!(
+        state.repo.get_session("s-cancel-2").await.unwrap().unwrap().status,
+        "cancelled"
+    );
+}

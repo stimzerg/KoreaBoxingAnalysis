@@ -10,6 +10,7 @@ pub mod ai;
 pub mod calendar;
 pub mod presets;
 pub mod sessions;
+pub mod ws;
 
 async fn api_fallback() -> ApiError {
     ApiError::not_found("ROUTE_NOT_FOUND", "Requested route does not exist")
@@ -72,6 +73,10 @@ pub fn build_router(state: AppState) -> Router {
             post(sessions::swap_session_corners),
         )
         .route("/api/sessions/{id}/clips", post(sessions::export_session_clip))
+        .route("/api/sessions/{id}/analyze", post(sessions::analyze_session))
+        .route("/api/sessions/{id}/recoach", post(sessions::recoach_session))
+        .route("/api/jobs/{job_id}/cancel", post(ws::cancel_job))
+        .route("/api/ws/jobs", get(ws::ws_jobs))
         .route(
             "/api/ring-presets",
             get(presets::list_ring_presets)

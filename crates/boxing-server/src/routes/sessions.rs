@@ -1170,3 +1170,80 @@ pub async fn export_session_clip(
         }),
     ))
 }
+
+#[derive(Debug, Serialize)]
+pub struct EnqueueJobResponse {
+    pub job_id: String,
+    pub session_id: String,
+    pub stage: boxing_domain::JobStage,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct RecoachRequest {
+    pub provider_id: Option<String>,
+    pub model_name: Option<String>,
+    pub inference_params: Option<serde_json::Value>,
+    #[serde(default)]
+    pub cloud_consent_granted: bool,
+    #[serde(default)]
+    pub use_english_glossary: bool,
+}
+
+pub async fn analyze_session(
+    State(state): State<AppState>,
+    AppPath(id): AppPath<String>,
+    AppJson(opts): AppJson<crate::jobs::AnalyzeOptions>,
+) -> ApiResult<(StatusCode, Json<EnqueueJobResponse>)> {
+    let session = state
+        .repo
+        .get_session(&id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("SESSION_NOT_FOUND", format!("Session '{id}' not found")))?;
+    validate_no_parent_traversal(&session.video_path, "INVALID_VIDEO_PATH")?;
+
+    let job_id = state.scheduler.enqueue_analyze_with_runtime(
+        id.clone(),
+        opts,
+        Some(state.job_runtime_overrides()),
+    );
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(EnqueueJobResponse {
+            job_id,
+            session_id: id,
+            stage: boxing_domain::JobStage::Queued,
+        }),
+    ))
+}
+
+pub async fn recoach_session(
+    State(state): State<AppState>,
+    AppPath(id): AppPath<String>,
+    AppJson(req): AppJson<RecoachRequest>,
+) -> ApiResult<(StatusCode, Json<EnqueueJobResponse>)> {
+    let session = state
+        .repo
+        .get_session(&id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("SESSION_NOT_FOUND", format!("Session '{id}' not found")))?;
+    // Fail fast if .bpose cache is missing or unsafe instead of returning 202 and failing async.
+    let _pose_path = resolve_pose_cache_path(&state, &session).await?;
+
+    let job_id = state.scheduler.enqueue_recoach_with_runtime(
+        id.clone(),
+        req.provider_id,
+        req.model_name,
+        req.inference_params,
+        req.cloud_consent_granted,
+        req.use_english_glossary,
+        Some(state.job_runtime_overrides()),
+    );
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(EnqueueJobResponse {
+            job_id,
+            session_id: id,
+            stage: boxing_domain::JobStage::Queued,
+        }),
+    ))
+}
