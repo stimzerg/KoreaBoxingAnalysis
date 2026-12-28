@@ -211,6 +211,67 @@ fn validate_params_json_no_secret(raw: &str) -> ApiResult<()> {
     validate_params_value_no_secret(&parsed)
 }
 
+async fn probe_llama_server_url(raw_url: &str) -> (bool, String, String) {
+    let parsed = match reqwest::Url::parse(raw_url) {
+        Ok(u) if matches!(u.scheme(), "http" | "https") => u,
+        _ => {
+            return (
+                false,
+                "invalid_url".to_string(),
+                "base_url must be a valid http or https URL".to_string(),
+            );
+        }
+    };
+
+    let client = match reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_millis(800))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                false,
+                "unavailable".to_string(),
+                format!("Failed to build HTTP client: {e}"),
+            );
+        }
+    };
+
+    let base = parsed.as_str().trim_end_matches('/');
+    let health_url = format!("{base}/health");
+    if let Ok(resp) = client.get(&health_url).send().await {
+        if resp.status().is_success() {
+            return (
+                true,
+                "running".to_string(),
+                "Connected to llama-server (/health)".to_string(),
+            );
+        }
+    }
+
+    let models_url = if base.ends_with("/v1") {
+        format!("{base}/models")
+    } else {
+        format!("{base}/v1/models")
+    };
+    if let Ok(resp) = client.get(&models_url).send().await {
+        if resp.status().is_success() {
+            return (
+                true,
+                "running".to_string(),
+                "Connected to llama-server (/v1/models)".to_string(),
+            );
+        }
+    }
+
+    (
+        false,
+        "unreachable".to_string(),
+        "Local llama-server endpoint unreachable".to_string(),
+    )
+}
+
 pub async fn list_ai_providers(
     State(state): State<AppState>,
 ) -> ApiResult<Json<AiProvidersListResponse>> {
@@ -456,36 +517,52 @@ pub async fn test_ai_provider(
             }
         }
         AiProviderType::LocalGguf | AiProviderType::ManagedLlama => {
-            let saved_bin = saved
-                .as_ref()
-                .and_then(|c| serde_json::from_str::<Value>(&c.default_params_json).ok())
-                .and_then(|v| {
-                    v.get("custom_llama_bin")
-                        .or_else(|| v.get("custom_dory_llama_bin"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(std::path::PathBuf::from)
-                });
-            let candidate = saved_bin
+            let req_url = req
+                .base_url
                 .as_deref()
-                .or(state.custom_dory_llama_bin.as_deref());
-            match candidate {
-                Some(path) if path.is_file() => (
-                    true,
-                    "configured".to_string(),
-                    "llama-server binary found".to_string(),
-                ),
-                Some(_) => (
-                    false,
-                    "binary_missing".to_string(),
-                    "Configured llama-server binary does not exist".to_string(),
-                ),
-                None => (
-                    false,
-                    "not_configured".to_string(),
-                    "llama-server binary is not configured".to_string(),
-                ),
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let saved_url = saved
+                .as_ref()
+                .and_then(|c| c.base_url.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let configured_url = req_url.or(saved_url);
+
+            if let Some(raw_url) = configured_url {
+                probe_llama_server_url(raw_url).await
+            } else {
+                let saved_bin = saved
+                    .as_ref()
+                    .and_then(|c| serde_json::from_str::<Value>(&c.default_params_json).ok())
+                    .and_then(|v| {
+                        v.get("custom_llama_bin")
+                            .or_else(|| v.get("custom_dory_llama_bin"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(std::path::PathBuf::from)
+                    });
+                let candidate = saved_bin
+                    .as_deref()
+                    .or(state.custom_dory_llama_bin.as_deref());
+                match candidate {
+                    Some(path) if path.is_file() => (
+                        true,
+                        "configured".to_string(),
+                        "llama-server binary found".to_string(),
+                    ),
+                    Some(_) => (
+                        false,
+                        "binary_missing".to_string(),
+                        "Configured llama-server binary does not exist".to_string(),
+                    ),
+                    None => (
+                        false,
+                        "not_configured".to_string(),
+                        "llama-server binary is not configured".to_string(),
+                    ),
+                }
             }
         }
         AiProviderType::Cli => {

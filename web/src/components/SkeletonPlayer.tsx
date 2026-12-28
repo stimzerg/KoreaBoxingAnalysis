@@ -387,6 +387,8 @@ export function SkeletonPlayer({
   const effectiveFps = Number.isFinite(fps) && fps > 0 ? fps : 30;
   const frameStepMs = 1000 / effectiveFps;
   const hasValidHeaderDims = headerWidth > 0 && headerHeight > 0;
+  const hasValidMediaDims =
+    (intrinsicDims.width > 0 && intrinsicDims.height > 0) || hasValidHeaderDims;
   const mediaWidth =
     intrinsicDims.width > 0
       ? intrinsicDims.width
@@ -399,6 +401,9 @@ export function SkeletonPlayer({
       : hasValidHeaderDims
         ? headerHeight
         : 720;
+  // Scale .bpose keypoints using .bpose header dimensions when present so proxy video resizes remain aligned.
+  const poseSourceWidth = hasValidHeaderDims ? headerWidth : mediaWidth;
+  const poseSourceHeight = hasValidHeaderDims ? headerHeight : mediaHeight;
 
   useEffect(() => {
     setIntrinsicDims((prev) => {
@@ -507,8 +512,8 @@ export function SkeletonPlayer({
       canvas,
       activeFrame,
       sortedPoses,
-      mediaWidth,
-      mediaHeight,
+      poseSourceWidth,
+      poseSourceHeight,
       redDisplayName,
       blueDisplayName,
       guardDropCorners,
@@ -519,6 +524,8 @@ export function SkeletonPlayer({
     guardDropCorners,
     mediaHeight,
     mediaWidth,
+    poseSourceHeight,
+    poseSourceWidth,
     redDisplayName,
     showSkeleton,
     sortedPoses,
@@ -851,7 +858,7 @@ export function SkeletonPlayer({
         ref={stageRef}
         className="player-stage"
         style={
-          hasValidHeaderDims
+          hasValidMediaDims
             ? { aspectRatio: `${mediaWidth} / ${mediaHeight}` }
             : undefined
         }

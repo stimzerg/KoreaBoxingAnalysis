@@ -2024,3 +2024,153 @@ async fn extractors_and_fallbacks_return_unified_json_errors() {
     assert_eq!(body["code"], "METHOD_NOT_ALLOWED");
     assert!(body["error"].is_string());
 }
+
+#[tokio::test]
+async fn test_ai_provider_dory_probes_base_url_without_binary() {
+    use axum::routing::get;
+    use tokio::net::TcpListener;
+
+    let (app, _state, _secrets, _tmp) = setup_test_app().await;
+
+    // 1. Mock llama-server exposing /health
+    let mock_health = axum::Router::new().route("/health", get(|| async { axum::http::StatusCode::OK }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+    let addr = listener.local_addr().expect("local_addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_health).await;
+    });
+
+    let base_url = format!("http://{addr}");
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/ai/providers/test")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "provider_id": "dory",
+                        "provider_type": "LocalGguf",
+                        "base_url": base_url
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["status"], "running");
+
+    // 2. Stop server and test saved.base_url + /v1/models fallback on a second mock server
+    server.abort();
+    let mock_models = axum::Router::new().route(
+        "/v1/models",
+        get(|| async { axum::Json(json!({ "data": [{ "id": "dory2.0-4b" }] })) }),
+    );
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.expect("bind mock 2");
+    let addr2 = listener2.local_addr().expect("local_addr 2");
+    let server2 = tokio::spawn(async move {
+        let _ = axum::serve(listener2, mock_models).await;
+    });
+
+    let put_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/ai/providers/dory")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "provider_type": "LocalGguf",
+                        "base_url": format!("http://{addr2}")
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_resp.status(), StatusCode::OK);
+
+    let resp_models = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/ai/providers/test")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "provider_id": "dory",
+                        "provider_type": "LocalGguf"
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_models.status(), StatusCode::OK);
+    let body_models = json_body(resp_models).await;
+    assert_eq!(body_models["ok"], true);
+    assert_eq!(body_models["status"], "running");
+    server2.abort();
+
+    // 3. Unreachable endpoint returns ok=false, status=unreachable cleanly
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind closed");
+    let closed_addr = closed_listener.local_addr().expect("closed local_addr");
+    drop(closed_listener);
+    let resp_down = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/ai/providers/test")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "provider_id": "dory",
+                        "provider_type": "LocalGguf",
+                        "base_url": format!("http://{closed_addr}")
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_down.status(), StatusCode::OK);
+    let body_down = json_body(resp_down).await;
+    assert_eq!(body_down["ok"], false);
+    assert_eq!(body_down["status"], "unreachable");
+
+    // 4. Invalid scheme rejected cleanly
+    let resp_bad = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/ai/providers/test")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "provider_id": "dory",
+                        "provider_type": "LocalGguf",
+                        "base_url": "file:///etc/passwd"
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_bad.status(), StatusCode::OK);
+    let body_bad = json_body(resp_bad).await;
+    assert_eq!(body_bad["ok"], false);
+    assert_eq!(body_bad["status"], "invalid_url");
+}
+

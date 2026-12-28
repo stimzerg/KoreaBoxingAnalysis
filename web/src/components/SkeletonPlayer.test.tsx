@@ -369,4 +369,103 @@ describe("SkeletonPlayer", () => {
     rerender(<SkeletonPlayer sessionId="sess-2" poses={[]} headerWidth={0} headerHeight={0} />);
     expect(capturedSignal?.aborted).toBe(true);
   });
+
+  it("sets aspectRatio from intrinsic video metadata when header dimensions are zero without clipping", () => {
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
+      x: 0,
+      y: 0,
+      left: 0,
+      top: 0,
+      right: 1200,
+      bottom: 540,
+      width: 1200,
+      height: 540,
+      toJSON: () => ({}),
+    });
+
+    const { container } = render(
+      <SkeletonPlayer
+        sessionId="sess-portrait"
+        poses={[makePoseFrame(0, 0)]}
+        headerWidth={0}
+        headerHeight={0}
+      />,
+    );
+
+    const stage = container.querySelector(".player-stage") as HTMLDivElement;
+    expect(stage.style.aspectRatio).toBe("");
+
+    const video = screen.getByTestId("skeleton-video") as HTMLVideoElement;
+    Object.defineProperty(video, "videoWidth", { value: 1080, configurable: true });
+    Object.defineProperty(video, "videoHeight", { value: 1920, configurable: true });
+    fireEvent.loadedMetadata(video);
+
+    expect(stage.style.aspectRatio).toBe("1080 / 1920");
+    const canvas = screen.getByTestId("skeleton-canvas") as HTMLCanvasElement;
+    expect(canvas.style.width).toBe("303.75px");
+    expect(canvas.style.height).toBe("540px");
+    expect(canvas.style.top).toBe("0px");
+    expect(canvas.style.left).toBe("448.125px");
+  });
+
+  it("scales .bpose header coordinates accurately onto canvas when videoWidth differs from headerWidth", () => {
+    const arcCalls: Array<[number, number, number]> = [];
+    const moveToCalls: Array<[number, number]> = [];
+    const mockCtx = {
+      clearRect: vi.fn(),
+      save: vi.fn(),
+      restore: vi.fn(),
+      beginPath: vi.fn(),
+      moveTo: vi.fn((x: number, y: number) => {
+        moveToCalls.push([x, y]);
+      }),
+      lineTo: vi.fn(),
+      stroke: vi.fn(),
+      setLineDash: vi.fn(),
+      arc: vi.fn((x: number, y: number, r: number) => {
+        arcCalls.push([x, y, r]);
+      }),
+      fill: vi.fn(),
+      measureText: vi.fn(() => ({ width: 40 })),
+      fillRect: vi.fn(),
+      fillText: vi.fn(),
+      strokeStyle: "",
+      fillStyle: "",
+      lineWidth: 1,
+      lineCap: "butt",
+      globalAlpha: 1,
+      font: "",
+    } as unknown as CanvasRenderingContext2D;
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(mockCtx);
+
+    render(
+      <SkeletonPlayer
+        sessionId="sess-scaled"
+        poses={[makePoseFrame(0, 0)]}
+        headerWidth={640}
+        headerHeight={360}
+      />,
+    );
+
+    const video = screen.getByTestId("skeleton-video") as HTMLVideoElement;
+    Object.defineProperty(video, "videoWidth", { value: 1280, configurable: true });
+    Object.defineProperty(video, "videoHeight", { value: 720, configurable: true });
+
+    arcCalls.length = 0;
+    moveToCalls.length = 0;
+    fireEvent.loadedMetadata(video);
+
+    const canvas = screen.getByTestId("skeleton-canvas") as HTMLCanvasElement;
+    expect(canvas.width).toBe(1280);
+    expect(canvas.height).toBe(720);
+
+    // makePoseFrame Red nose is (100, 120) in 640x360 -> (200, 240) on 1280x720 canvas (2x scale).
+    expect(arcCalls.some(([x, y]) => Math.abs(x - 200) < 0.01 && Math.abs(y - 240) < 0.01)).toBe(
+      true,
+    );
+    // First bone edge [0, 1] starts at nose (200, 240).
+    expect(moveToCalls.some(([x, y]) => Math.abs(x - 200) < 0.01 && Math.abs(y - 240) < 0.01)).toBe(
+      true,
+    );
+  });
 });
