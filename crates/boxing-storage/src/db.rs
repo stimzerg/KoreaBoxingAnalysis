@@ -522,36 +522,21 @@ impl StorageRepo {
 
     pub async fn replace_rounds(&self, session_id: &str, rounds: &[RoundSegment]) -> Result<()> {
         let mut tx = self.pool.begin().await?;
+        replace_rounds_in_tx(&mut tx, session_id, rounds).await?;
+        tx.commit().await?;
+        Ok(())
+    }
 
-        sqlx::query("DELETE FROM rounds WHERE session_id = ?")
-            .bind(session_id)
-            .execute(&mut *tx)
-            .await?;
-
-        for round in rounds {
-            sqlx::query(
-                r#"
-                INSERT INTO rounds (
-                    id, tenant_id, session_id, round_number, label,
-                    start_ms, end_ms, is_partial, detect_source, confidence, corner_swapped
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                "#,
-            )
-            .bind(&round.id)
-            .bind(DEFAULT_TENANT_ID)
-            .bind(session_id)
-            .bind(i64::from(round.round_number))
-            .bind(&round.label)
-            .bind(u64_to_i64(round.start_ms, "round.start_ms")?)
-            .bind(u64_to_i64(round.end_ms, "round.end_ms")?)
-            .bind(i64::from(round.is_partial))
-            .bind(&round.detect_source)
-            .bind(f64::from(round.confidence))
-            .bind(i64::from(round.corner_swapped))
-            .execute(&mut *tx)
-            .await?;
-        }
-
+    pub async fn replace_rounds_and_metrics_and_events(
+        &self,
+        session_id: &str,
+        rounds: &[RoundSegment],
+        metrics: &[RoundMetrics],
+        events: &[KeyEvent],
+    ) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        replace_rounds_in_tx(&mut tx, session_id, rounds).await?;
+        replace_round_metrics_and_events_in_tx(&mut tx, session_id, metrics, events).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -595,123 +580,7 @@ impl StorageRepo {
         events: &[KeyEvent],
     ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
-
-        let valid_round_ids: Vec<String> =
-            sqlx::query_scalar("SELECT id FROM rounds WHERE session_id = ?")
-                .bind(session_id)
-                .fetch_all(&mut *tx)
-                .await?;
-        for m in metrics {
-            if !valid_round_ids.iter().any(|id| id == &m.round_id) {
-                return Err(StorageError::InvalidData(format!(
-                    "round_metrics references round_id '{}' not belonging to session '{session_id}'",
-                    m.round_id
-                )));
-            }
-        }
-        for e in events {
-            if !valid_round_ids.iter().any(|id| id == &e.round_id) {
-                return Err(StorageError::InvalidData(format!(
-                    "key_events references round_id '{}' not belonging to session '{session_id}'",
-                    e.round_id
-                )));
-            }
-        }
-
-        sqlx::query(
-            r#"
-            DELETE FROM round_metrics
-            WHERE round_id IN (SELECT id FROM rounds WHERE session_id = ?)
-            "#,
-        )
-        .bind(session_id)
-        .execute(&mut *tx)
-        .await?;
-
-        sqlx::query("DELETE FROM key_events WHERE session_id = ?")
-            .bind(session_id)
-            .execute(&mut *tx)
-            .await?;
-
-        for m in metrics {
-            let corner_str = corner_to_db(m.corner);
-            let metric_id = format!("{}:{corner_str}", m.round_id);
-            let punch_breakdown_json = serde_json::to_string(&m.punch_breakdown)
-                .map_err(|e| StorageError::Serialize(format!("encode punch_breakdown: {e}")))?;
-            let range_dist_json = serde_json::to_string(&m.range_dist_pct)
-                .map_err(|e| StorageError::Serialize(format!("encode range_dist_pct: {e}")))?;
-            let score_breakdown_json = serde_json::to_string(&m.score_breakdown)
-                .map_err(|e| StorageError::Serialize(format!("encode score_breakdown: {e}")))?;
-
-            sqlx::query(
-                r#"
-                INSERT INTO round_metrics (
-                    id, tenant_id, round_id, corner,
-                    punch_total, punches_per_min, punch_breakdown_json,
-                    wrist_speed_avg_mps, wrist_speed_max_mps, speed_unit,
-                    distance_moved_m, center_control_pct, range_dist_json,
-                    guard_keep_pct, guard_drop_count, recoil_avg_ms,
-                    slip_weave_count, near_exchange_rate, fatigue_delta_pct,
-                    offense_score, defense_score, total_score,
-                    score_breakdown_json, confidence
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                "#,
-            )
-            .bind(metric_id)
-            .bind(DEFAULT_TENANT_ID)
-            .bind(&m.round_id)
-            .bind(corner_str)
-            .bind(i64::from(m.punch_total))
-            .bind(f64::from(m.punches_per_min))
-            .bind(punch_breakdown_json)
-            .bind(f64::from(m.wrist_speed_avg_mps))
-            .bind(f64::from(m.wrist_speed_max_mps))
-            .bind(&m.speed_unit)
-            .bind(f64::from(m.distance_moved_m))
-            .bind(f64::from(m.center_control_pct))
-            .bind(range_dist_json)
-            .bind(f64::from(m.guard_keep_pct))
-            .bind(i64::from(m.guard_drop_count))
-            .bind(f64::from(m.recoil_avg_ms))
-            .bind(i64::from(m.slip_weave_count))
-            .bind(f64::from(m.near_exchange_rate))
-            .bind(m.fatigue_delta_pct.map(f64::from))
-            .bind(f64::from(m.offense_score))
-            .bind(f64::from(m.defense_score))
-            .bind(f64::from(m.total_score))
-            .bind(score_breakdown_json)
-            .bind(confidence_to_db(m.confidence))
-            .execute(&mut *tx)
-            .await?;
-        }
-
-        for ev in events {
-            sqlx::query(
-                r#"
-                INSERT INTO key_events (
-                    id, tenant_id, session_id, round_id, corner, event_type,
-                    start_ms, end_ms, peak_ms, metric_value, severity,
-                    summary_hint, keyframe_path
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                "#,
-            )
-            .bind(&ev.id)
-            .bind(DEFAULT_TENANT_ID)
-            .bind(session_id)
-            .bind(&ev.round_id)
-            .bind(corner_to_db(ev.corner))
-            .bind(&ev.event_type)
-            .bind(u64_to_i64(ev.start_ms, "event.start_ms")?)
-            .bind(u64_to_i64(ev.end_ms, "event.end_ms")?)
-            .bind(u64_to_i64(ev.peak_ms, "event.peak_ms")?)
-            .bind(f64::from(ev.metric_value))
-            .bind(&ev.severity)
-            .bind(&ev.summary_hint)
-            .bind(&ev.keyframe_path)
-            .execute(&mut *tx)
-            .await?;
-        }
-
+        replace_round_metrics_and_events_in_tx(&mut tx, session_id, metrics, events).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -1462,4 +1331,166 @@ fn decode_ai_provider_config_row(row: &SqliteRow) -> Result<AiProviderConfigRow>
         priority: i64_to_i32(row.get("priority"), "priority")?,
         updated_at: row.get("updated_at"),
     })
+}
+
+async fn replace_rounds_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    session_id: &str,
+    rounds: &[RoundSegment],
+) -> Result<()> {
+    sqlx::query("DELETE FROM rounds WHERE session_id = ?")
+        .bind(session_id)
+        .execute(&mut **tx)
+        .await?;
+
+    for round in rounds {
+        sqlx::query(
+            r#"
+            INSERT INTO rounds (
+                id, tenant_id, session_id, round_number, label,
+                start_ms, end_ms, is_partial, detect_source, confidence, corner_swapped
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(&round.id)
+        .bind(DEFAULT_TENANT_ID)
+        .bind(session_id)
+        .bind(i64::from(round.round_number))
+        .bind(&round.label)
+        .bind(u64_to_i64(round.start_ms, "round.start_ms")?)
+        .bind(u64_to_i64(round.end_ms, "round.end_ms")?)
+        .bind(i64::from(round.is_partial))
+        .bind(&round.detect_source)
+        .bind(f64::from(round.confidence))
+        .bind(i64::from(round.corner_swapped))
+        .execute(&mut **tx)
+        .await?;
+    }
+
+    Ok(())
+}
+
+async fn replace_round_metrics_and_events_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    session_id: &str,
+    metrics: &[RoundMetrics],
+    events: &[KeyEvent],
+) -> Result<()> {
+    let valid_round_ids: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM rounds WHERE session_id = ?")
+            .bind(session_id)
+            .fetch_all(&mut **tx)
+            .await?;
+    for m in metrics {
+        if !valid_round_ids.iter().any(|id| id == &m.round_id) {
+            return Err(StorageError::InvalidData(format!(
+                "round_metrics references round_id '{}' not belonging to session '{session_id}'",
+                m.round_id
+            )));
+        }
+    }
+    for e in events {
+        if !valid_round_ids.iter().any(|id| id == &e.round_id) {
+            return Err(StorageError::InvalidData(format!(
+                "key_events references round_id '{}' not belonging to session '{session_id}'",
+                e.round_id
+            )));
+        }
+    }
+
+    sqlx::query(
+        r#"
+        DELETE FROM round_metrics
+        WHERE round_id IN (SELECT id FROM rounds WHERE session_id = ?)
+        "#,
+    )
+    .bind(session_id)
+    .execute(&mut **tx)
+    .await?;
+
+    sqlx::query("DELETE FROM key_events WHERE session_id = ?")
+        .bind(session_id)
+        .execute(&mut **tx)
+        .await?;
+
+    for m in metrics {
+        let corner_str = corner_to_db(m.corner);
+        let metric_id = format!("{}:{corner_str}", m.round_id);
+        let punch_breakdown_json = serde_json::to_string(&m.punch_breakdown)
+            .map_err(|e| StorageError::Serialize(format!("encode punch_breakdown: {e}")))?;
+        let range_dist_json = serde_json::to_string(&m.range_dist_pct)
+            .map_err(|e| StorageError::Serialize(format!("encode range_dist_pct: {e}")))?;
+        let score_breakdown_json = serde_json::to_string(&m.score_breakdown)
+            .map_err(|e| StorageError::Serialize(format!("encode score_breakdown: {e}")))?;
+
+        sqlx::query(
+            r#"
+            INSERT INTO round_metrics (
+                id, tenant_id, round_id, corner,
+                punch_total, punches_per_min, punch_breakdown_json,
+                wrist_speed_avg_mps, wrist_speed_max_mps, speed_unit,
+                distance_moved_m, center_control_pct, range_dist_json,
+                guard_keep_pct, guard_drop_count, recoil_avg_ms,
+                slip_weave_count, near_exchange_rate, fatigue_delta_pct,
+                offense_score, defense_score, total_score,
+                score_breakdown_json, confidence
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(metric_id)
+        .bind(DEFAULT_TENANT_ID)
+        .bind(&m.round_id)
+        .bind(corner_str)
+        .bind(i64::from(m.punch_total))
+        .bind(f64::from(m.punches_per_min))
+        .bind(punch_breakdown_json)
+        .bind(f64::from(m.wrist_speed_avg_mps))
+        .bind(f64::from(m.wrist_speed_max_mps))
+        .bind(&m.speed_unit)
+        .bind(f64::from(m.distance_moved_m))
+        .bind(f64::from(m.center_control_pct))
+        .bind(range_dist_json)
+        .bind(f64::from(m.guard_keep_pct))
+        .bind(i64::from(m.guard_drop_count))
+        .bind(f64::from(m.recoil_avg_ms))
+        .bind(i64::from(m.slip_weave_count))
+        .bind(f64::from(m.near_exchange_rate))
+        .bind(m.fatigue_delta_pct.map(f64::from))
+        .bind(f64::from(m.offense_score))
+        .bind(f64::from(m.defense_score))
+        .bind(f64::from(m.total_score))
+        .bind(score_breakdown_json)
+        .bind(confidence_to_db(m.confidence))
+        .execute(&mut **tx)
+        .await?;
+    }
+
+    for ev in events {
+        sqlx::query(
+            r#"
+            INSERT INTO key_events (
+                id, tenant_id, session_id, round_id, corner, event_type,
+                start_ms, end_ms, peak_ms, metric_value, severity,
+                summary_hint, keyframe_path
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(&ev.id)
+        .bind(DEFAULT_TENANT_ID)
+        .bind(session_id)
+        .bind(&ev.round_id)
+        .bind(corner_to_db(ev.corner))
+        .bind(&ev.event_type)
+        .bind(u64_to_i64(ev.start_ms, "event.start_ms")?)
+        .bind(u64_to_i64(ev.end_ms, "event.end_ms")?)
+        .bind(u64_to_i64(ev.peak_ms, "event.peak_ms")?)
+        .bind(f64::from(ev.metric_value))
+        .bind(&ev.severity)
+        .bind(&ev.summary_hint)
+        .bind(&ev.keyframe_path)
+        .execute(&mut **tx)
+        .await?;
+    }
+
+    Ok(())
 }

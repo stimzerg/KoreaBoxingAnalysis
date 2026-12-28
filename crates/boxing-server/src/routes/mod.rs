@@ -4,12 +4,20 @@ use axum::routing::{get, patch, post, put};
 use axum::Router;
 use tower_http::cors::CorsLayer;
 
-use crate::AppState;
+use crate::{ApiError, AppState};
 
 pub mod ai;
 pub mod calendar;
 pub mod presets;
 pub mod sessions;
+
+async fn api_fallback() -> ApiError {
+    ApiError::not_found("ROUTE_NOT_FOUND", "Requested route does not exist")
+}
+
+async fn api_method_not_allowed() -> ApiError {
+    ApiError::method_not_allowed("HTTP method is not allowed for this route")
+}
 
 fn build_cors_layer() -> CorsLayer {
     let origins = [
@@ -80,6 +88,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/ai/providers", get(ai::list_ai_providers))
         .route("/api/ai/providers/test", post(ai::test_ai_provider))
         .route("/api/ai/providers/{id}", put(ai::upsert_ai_provider))
+        .fallback(api_fallback)
+        .method_not_allowed_fallback(api_method_not_allowed)
         .layer(build_cors_layer())
         .with_state(state)
 }

@@ -1508,3 +1508,519 @@ async fn trends_validates_date_params_and_ring_preset_patch_by_id() {
     assert_eq!(list.as_array().unwrap().len(), 1);
     assert_eq!(list[0]["name"], "B링 변경");
 }
+
+#[tokio::test]
+async fn custom_cloud_provider_id_does_not_collide_with_canonical_secret_ref() {
+    let (app, _state, secrets, _tmp) = setup_test_app().await;
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/ai/providers/anthropic")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "provider_type": "Anthropic",
+                        "api_key": "sk-canonical"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let canon = json_body(resp).await;
+    assert_eq!(canon["secret_ref"], "anthropic");
+
+    // Custom ID with same provider_type must use provider:<id>, never overwrite canonical key.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/ai/providers/anthropic-work")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "provider_type": "Anthropic",
+                        "api_key": "sk-work"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let work = json_body(resp).await;
+    assert_eq!(work["secret_ref"], "provider:anthropic-work");
+    assert_eq!(
+        secrets.get_secret("anthropic").unwrap().as_deref(),
+        Some("sk-canonical")
+    );
+    assert_eq!(
+        secrets
+            .get_secret("provider:anthropic-work")
+            .unwrap()
+            .as_deref(),
+        Some("sk-work")
+    );
+
+    // Clearing custom key must not delete canonical key.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/ai/providers/anthropic-work")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "api_key": "" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        secrets.get_secret("anthropic").unwrap().as_deref(),
+        Some("sk-canonical")
+    );
+    assert_eq!(secrets.get_secret("provider:anthropic-work").unwrap(), None);
+
+    // Testing canonical provider by provider_type still resolves SECRET_REF_ANTHROPIC.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/ai/providers/test")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "provider_type": "Anthropic" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(json_body(resp).await["ok"], true);
+
+    // Testing cleared custom provider reports key_missing.
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/ai/providers/test")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "provider_id": "anthropic-work" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let test_work = json_body(resp).await;
+    assert_eq!(test_work["ok"], false);
+    assert_eq!(test_work["status"], "key_missing");
+}
+
+struct FailingSecretStore;
+
+impl SecretStore for FailingSecretStore {
+    fn get_secret(&self, _key: &str) -> boxing_storage::Result<Option<String>> {
+        Ok(None)
+    }
+
+    fn set_secret(&self, _key: &str, _value: &str) -> boxing_storage::Result<()> {
+        Err(boxing_storage::StorageError::InvalidData(
+            "simulated keyring write failure".to_string(),
+        ))
+    }
+
+    fn delete_secret(&self, _key: &str) -> boxing_storage::Result<()> {
+        Err(boxing_storage::StorageError::InvalidData(
+            "simulated keyring delete failure".to_string(),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn upsert_ai_provider_rolls_back_db_when_secret_store_fails() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = StorageRepo::open_sqlite(Path::new(":memory:")).await.unwrap();
+    let catalog = Arc::new(
+        RoleModelCatalog::from_json_str(include_str!("../../../catalog/role_models.seed.json"))
+            .unwrap(),
+    );
+    let state = AppState::new(
+        repo.clone(),
+        Arc::new(FailingSecretStore),
+        tmp.path().to_path_buf(),
+        catalog,
+    );
+    let app = build_router(state);
+
+    // Insert path rollback: DB row must not remain after set_secret fails.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/ai/providers/anthropic")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "provider_type": "Anthropic",
+                        "api_key": "sk-never-persisted"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let err = json_body(resp).await;
+    assert_eq!(err["code"], "INTERNAL_ERROR");
+    assert!(repo.list_ai_provider_configs().await.unwrap().is_empty());
+
+    // Update/clear path rollback: existing DB row must be restored if delete_secret fails.
+    repo.upsert_ai_provider_config(&boxing_storage::NewAiProviderConfig {
+        id: "openai".to_string(),
+        provider_type: boxing_domain::AiProviderType::OpenAi,
+        display_name: "OpenAI Original".to_string(),
+        base_url: None,
+        default_model: Some("gpt-4o".to_string()),
+        supports_vision: true,
+        default_params_json: "{}".to_string(),
+        secret_ref: Some("openai".to_string()),
+        enabled: true,
+        priority: 20,
+    })
+    .await
+    .unwrap();
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/ai/providers/openai")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "display_name": "Should Roll Back",
+                        "api_key": ""
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let restored = repo.list_ai_provider_configs().await.unwrap();
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].display_name, "OpenAI Original");
+    assert_eq!(restored[0].secret_ref.as_deref(), Some("openai"));
+}
+
+#[tokio::test]
+async fn upload_rejects_oversized_non_file_field_and_cleans_up_uploaded_file() {
+    let (app, _state, _secrets, tmp) = setup_test_app().await;
+    let boundary = "----OversizedFieldBoundary";
+    let huge_text = "x".repeat(64 * 1024 + 1);
+    let payload = format!(
+        "--{boundary}\r\n\
+         Content-Disposition: form-data; name=\"file\"; filename=\"spar.mp4\"\r\n\
+         Content-Type: video/mp4\r\n\r\nFAKEBYTES\r\n\
+         --{boundary}\r\n\
+         Content-Disposition: form-data; name=\"red_display_name\"\r\n\r\n{huge_text}\r\n\
+         --{boundary}--\r\n"
+    );
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/sessions/upload")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let err = json_body(resp).await;
+    assert_eq!(err["code"], "MULTIPART_FIELD_TOO_LARGE");
+    assert!(err["error"].is_string());
+    assert_eq!(std::fs::read_dir(tmp.path().join("videos")).unwrap().count(), 0);
+
+    // Invalid multipart Content-Type must return unified JSON error.
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/sessions/upload")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let err = json_body(resp).await;
+    assert_eq!(err["code"], "INVALID_MULTIPART");
+    assert!(err["error"].is_string());
+}
+
+#[tokio::test]
+async fn atomic_round_metrics_replace_and_bpose_rollback_and_concurrent_swap() {
+    let (app, state, _secrets, tmp) = setup_test_app().await;
+    let frames = build_asymmetric_frames();
+    let calib = RingCalibration::default();
+    let round = RoundSegment {
+        id: "at-r1".to_string(),
+        round_number: 1,
+        label: "1R".to_string(),
+        start_ms: 0,
+        end_ms: 4000,
+        is_partial: false,
+        detect_source: "manual".to_string(),
+        confidence: 1.0,
+        corner_swapped: false,
+    };
+    let bpose_path = tmp.path().join("poses").join("sess-atomic-swap.bpose");
+    write_bpose(
+        &bpose_path,
+        &BposeFile {
+            header: BposeHeader {
+                version: BPOSE_VERSION,
+                fps: 10.0,
+                width: 1280,
+                height: 720,
+                model_id: "test-mock".to_string(),
+                frame_count: frames.len() as u32,
+                ring_json: serde_json::to_string(&calib).unwrap(),
+            },
+            frames: frames.clone(),
+        },
+    )
+    .unwrap();
+    let orig_bpose_bytes = std::fs::read(&bpose_path).unwrap();
+
+    state
+        .repo
+        .create_session(&NewSession {
+            id: "sess-atomic-swap".to_string(),
+            video_path: tmp.path().join("a.mp4").to_string_lossy().to_string(),
+            proxy_path: None,
+            video_hash: None,
+            recorded_date: "2026-12-28".to_string(),
+            date_source: DateSource::Manual,
+            duration_ms: 4000,
+            fps: 10.0,
+            width: 1280,
+            height: 720,
+            red_profile_id: None,
+            blue_profile_id: None,
+            red_display_name: None,
+            blue_display_name: None,
+            primary_corner: None,
+            ring_preset_id: None,
+            calibration_json: Some(serde_json::to_string(&calib).unwrap()),
+            pose_cache_path: Some(bpose_path.to_string_lossy().to_string()),
+            pose_model_id: Some("test-mock".to_string()),
+            status: "completed".to_string(),
+        })
+        .await
+        .unwrap();
+
+    let initial = compute_session_metrics(&frames, std::slice::from_ref(&round), Some(&calib));
+    state
+        .repo
+        .replace_rounds_and_metrics_and_events(
+            "sess-atomic-swap",
+            std::slice::from_ref(&round),
+            &initial.round_metrics,
+            &initial.key_events,
+        )
+        .await
+        .unwrap();
+
+    // 1. Single-tx rollback: bad round_id in metrics leaves original round + metrics untouched.
+    let bad_round = RoundSegment {
+        id: "at-r2".to_string(),
+        ..round.clone()
+    };
+    let mut bad_metrics = initial.round_metrics.clone();
+    bad_metrics[0].round_id = "does-not-exist".to_string();
+    let res = state
+        .repo
+        .replace_rounds_and_metrics_and_events(
+            "sess-atomic-swap",
+            &[bad_round],
+            &bad_metrics,
+            &[],
+        )
+        .await;
+    assert!(res.is_err());
+    assert_eq!(state.repo.list_rounds("sess-atomic-swap").await.unwrap()[0].id, "at-r1");
+    assert_eq!(
+        state
+            .repo
+            .list_round_metrics("sess-atomic-swap")
+            .await
+            .unwrap()
+            .len(),
+        initial.round_metrics.len()
+    );
+
+    // 2. .bpose rollback when DB update fails during swap-corners.
+    sqlx::query(
+        "CREATE TRIGGER fail_swap_rounds BEFORE INSERT ON rounds WHEN NEW.corner_swapped = 1 \
+         BEGIN SELECT RAISE(ABORT, 'simulated db write failure'); END;",
+    )
+    .execute(state.repo.pool())
+    .await
+    .unwrap();
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/sessions/sess-atomic-swap/swap-corners")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "from_ms": 0 }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(json_body(resp).await["code"], "INTERNAL_ERROR");
+    assert_eq!(std::fs::read(&bpose_path).unwrap(), orig_bpose_bytes);
+    assert!(!state.repo.list_rounds("sess-atomic-swap").await.unwrap()[0].corner_swapped);
+
+    sqlx::query("DROP TRIGGER fail_swap_rounds")
+        .execute(state.repo.pool())
+        .await
+        .unwrap();
+
+    // 3. Two concurrent swap-corners calls serialize cleanly (two swaps restore original state).
+    let req1 = Request::builder()
+        .method(Method::POST)
+        .uri("/api/sessions/sess-atomic-swap/swap-corners")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "from_ms": 0 }).to_string()))
+        .unwrap();
+    let req2 = Request::builder()
+        .method(Method::POST)
+        .uri("/api/sessions/sess-atomic-swap/swap-corners")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "from_ms": 0 }).to_string()))
+        .unwrap();
+    let (r1, r2) = tokio::join!(app.clone().oneshot(req1), app.oneshot(req2));
+    assert_eq!(r1.unwrap().status(), StatusCode::OK);
+    assert_eq!(r2.unwrap().status(), StatusCode::OK);
+
+    let reloaded = read_bpose(&bpose_path).unwrap();
+    assert_eq!(reloaded.frames[0].persons[0].corner, Some(Corner::Red));
+    assert_eq!(reloaded.frames[0].persons[1].corner, Some(Corner::Blue));
+    assert!(!state.repo.list_rounds("sess-atomic-swap").await.unwrap()[0].corner_swapped);
+}
+
+#[tokio::test]
+async fn extractors_and_fallbacks_return_unified_json_errors() {
+    let (app, _state, _secrets, _tmp) = setup_test_app().await;
+
+    // Malformed JSON
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{bad"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = json_body(resp).await;
+    assert_eq!(body["code"], "INVALID_JSON");
+    assert!(body["error"].is_string());
+
+    // Missing required ?month= query param
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/calendar")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = json_body(resp).await;
+    assert_eq!(body["code"], "INVALID_QUERY");
+    assert!(body["error"].is_string());
+
+    // Invalid enum casing (must be PascalCase "Red"/"Blue")
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "video_path": "/tmp/a.mp4", "primary_corner": "red" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body = json_body(resp).await;
+    assert_eq!(body["code"], "INVALID_JSON");
+    assert!(body["error"].is_string());
+
+    // Unknown route -> 404 JSON
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/does-not-exist")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let body = json_body(resp).await;
+    assert_eq!(body["code"], "ROUTE_NOT_FOUND");
+    assert!(body["error"].is_string());
+
+    // Wrong HTTP method -> 405 JSON
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri("/api/sessions")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+    let body = json_body(resp).await;
+    assert_eq!(body["code"], "METHOD_NOT_ALLOWED");
+    assert!(body["error"].is_string());
+}

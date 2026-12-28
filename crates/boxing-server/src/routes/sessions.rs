@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use axum::body::Body;
-use axum::extract::{Multipart, Path as AxumPath, Query, State};
+use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
 use axum::Json;
@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use crate::{
     validate_iso_date, validate_no_parent_traversal, validate_regular_file_not_symlink, ApiError,
-    ApiResult, AppState,
+    ApiResult, AppJson, AppMultipart, AppPath, AppQuery, AppState,
 };
 
 #[derive(Debug, Deserialize)]
@@ -306,7 +306,7 @@ async fn register_session_internal(
 
 pub async fn create_session(
     State(state): State<AppState>,
-    Json(req): Json<CreateSessionRequest>,
+    AppJson(req): AppJson<CreateSessionRequest>,
 ) -> ApiResult<(StatusCode, Json<SessionRow>)> {
     let session = register_session_internal(&state, req).await?;
     Ok((StatusCode::CREATED, Json(session)))
@@ -342,16 +342,74 @@ pub async fn pick_video_dialog() -> ApiResult<Json<serde_json::Value>> {
     ))
 }
 
+const MAX_MULTIPART_TEXT_FIELD_BYTES: usize = 64 * 1024;
+
+struct UploadCleanupGuard {
+    path: Option<PathBuf>,
+}
+
+impl UploadCleanupGuard {
+    fn new() -> Self {
+        Self { path: None }
+    }
+
+    fn track(&mut self, path: PathBuf) {
+        self.path = Some(path);
+    }
+
+    fn has_file(&self) -> bool {
+        self.path.is_some()
+    }
+
+    fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for UploadCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+async fn read_limited_text_field(
+    field: &mut axum::extract::multipart::Field<'_>,
+    max_bytes: usize,
+) -> ApiResult<String> {
+    let mut buf = Vec::new();
+    while let Some(chunk) = field
+        .chunk()
+        .await
+        .map_err(|e| ApiError::bad_request("INVALID_MULTIPART", e.to_string()))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(ApiError::payload_too_large(
+                "MULTIPART_FIELD_TOO_LARGE",
+                format!("Multipart text field exceeds {max_bytes} bytes limit"),
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf)
+        .map_err(|e| ApiError::bad_request("INVALID_MULTIPART", format!("Field must be UTF-8: {e}")))
+}
+
 pub async fn upload_session_video(
     State(state): State<AppState>,
-    mut multipart: Multipart,
+    AppMultipart(mut multipart): AppMultipart,
 ) -> ApiResult<(StatusCode, Json<SessionRow>)> {
     let videos_dir = state.data_dir.join("videos");
     tokio::fs::create_dir_all(&videos_dir)
         .await
         .map_err(|e| ApiError::internal(format!("create videos dir: {e}")))?;
 
-    let mut saved_path: Option<PathBuf> = None;
+    let mut upload_guard = UploadCleanupGuard::new();
     let mut red_display_name: Option<String> = None;
     let mut blue_display_name: Option<String> = None;
     let mut red_profile_id: Option<String> = None;
@@ -370,10 +428,7 @@ pub async fn upload_session_video(
 
         let is_file_field = field_name == "file" || field_name == "video" || has_file;
         if is_file_field {
-            if saved_path.is_some() {
-                if let Some(prev) = saved_path.take() {
-                    let _ = tokio::fs::remove_file(&prev).await;
-                }
+            if upload_guard.has_file() {
                 return Err(ApiError::bad_request(
                     "MULTIPLE_FILES_NOT_ALLOWED",
                     "Multipart upload accepts only a single video file",
@@ -393,34 +448,23 @@ pub async fn upload_session_video(
             let mut file = tokio::fs::File::create(&dest_path)
                 .await
                 .map_err(|e| ApiError::internal(format!("create upload file: {e}")))?;
+            // Track immediately after creation so disconnects or subsequent errors delete partial files.
+            upload_guard.track(dest_path);
 
-            let stream_res: ApiResult<()> = async {
-                while let Some(chunk) = field
-                    .chunk()
-                    .await
-                    .map_err(|e| ApiError::bad_request("INVALID_MULTIPART", e.to_string()))?
-                {
-                    file.write_all(&chunk)
-                        .await
-                        .map_err(|e| ApiError::internal(format!("write upload chunk: {e}")))?;
-                }
-                file.flush()
-                    .await
-                    .map_err(|e| ApiError::internal(format!("flush upload file: {e}")))?;
-                Ok(())
-            }
-            .await;
-
-            if let Err(err) = stream_res {
-                let _ = tokio::fs::remove_file(&dest_path).await;
-                return Err(err);
-            }
-            saved_path = Some(dest_path);
-        } else {
-            let text = field
-                .text()
+            while let Some(chunk) = field
+                .chunk()
                 .await
-                .map_err(|e| ApiError::bad_request("INVALID_MULTIPART", e.to_string()))?;
+                .map_err(|e| ApiError::bad_request("INVALID_MULTIPART", e.to_string()))?
+            {
+                file.write_all(&chunk)
+                    .await
+                    .map_err(|e| ApiError::internal(format!("write upload chunk: {e}")))?;
+            }
+            file.flush()
+                .await
+                .map_err(|e| ApiError::internal(format!("flush upload file: {e}")))?;
+        } else {
+            let text = read_limited_text_field(&mut field, MAX_MULTIPART_TEXT_FIELD_BYTES).await?;
             let trimmed = text.trim();
             if trimmed.is_empty() {
                 continue;
@@ -437,9 +481,6 @@ pub async fn upload_session_video(
                         "red" => Some(Corner::Red),
                         "blue" => Some(Corner::Blue),
                         _ => {
-                            if let Some(prev) = saved_path.take() {
-                                let _ = tokio::fs::remove_file(&prev).await;
-                            }
                             return Err(ApiError::bad_request(
                                 "INVALID_PRIMARY_CORNER",
                                 format!("Invalid primary_corner '{trimmed}'; expected Red or Blue"),
@@ -452,14 +493,21 @@ pub async fn upload_session_video(
         }
     }
 
-    let video_path = saved_path.ok_or_else(|| {
-        ApiError::bad_request("MISSING_VIDEO_FILE", "Multipart form must include a video file field")
-    })?;
+    let video_path = upload_guard
+        .path()
+        .ok_or_else(|| {
+            ApiError::bad_request(
+                "MISSING_VIDEO_FILE",
+                "Multipart form must include a video file field",
+            )
+        })?
+        .to_string_lossy()
+        .to_string();
 
-    let session = match register_session_internal(
+    let session = register_session_internal(
         &state,
         CreateSessionRequest {
-            video_path: video_path.to_string_lossy().to_string(),
+            video_path,
             proxy_path: None,
             red_profile_id,
             blue_profile_id,
@@ -478,21 +526,15 @@ pub async fn upload_session_video(
             pose_model_id: None,
         },
     )
-    .await
-    {
-        Ok(session) => session,
-        Err(err) => {
-            let _ = tokio::fs::remove_file(&video_path).await;
-            return Err(err);
-        }
-    };
+    .await?;
 
+    upload_guard.disarm();
     Ok((StatusCode::CREATED, Json(session)))
 }
 
 pub async fn list_sessions(
     State(state): State<AppState>,
-    Query(query): Query<ListSessionsQuery>,
+    AppQuery(query): AppQuery<ListSessionsQuery>,
 ) -> ApiResult<Json<Vec<SessionRow>>> {
     let from = match query.from.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(date) => {
@@ -591,7 +633,7 @@ async fn load_session_missions(state: &AppState, session_id: &str) -> ApiResult<
 
 pub async fn get_session_detail(
     State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
+    AppPath(id): AppPath<String>,
 ) -> ApiResult<Json<SessionDetailResponse>> {
     let session = state
         .repo
@@ -696,8 +738,8 @@ fn parse_byte_range(header_val: &str, file_len: u64) -> ApiResult<(u64, u64)> {
 
 pub async fn stream_session_video(
     State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-    Query(query): Query<HashMap<String, String>>,
+    AppPath(id): AppPath<String>,
+    AppQuery(query): AppQuery<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     // Strictly forbid any query-string path override or traversal attempt.
@@ -830,10 +872,33 @@ fn parse_session_calibration(session: &SessionRow) -> ApiResult<Option<RingCalib
     }
 }
 
+fn restore_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("pose.bpose");
+    let tmp_path = path.with_file_name(format!(".{file_name}.{}.rollback.tmp", Uuid::new_v4()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp_path)?;
+        std::io::Write::write_all(&mut f, bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
 pub async fn get_session_poses(
     State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-    Query(query): Query<PosesQuery>,
+    AppPath(id): AppPath<String>,
+    AppQuery(query): AppQuery<PosesQuery>,
 ) -> ApiResult<Json<PosesResponse>> {
     let session = state
         .repo
@@ -872,9 +937,10 @@ pub async fn get_session_poses(
 
 pub async fn patch_session_rounds(
     State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-    Json(req): Json<PatchRoundsRequest>,
+    AppPath(id): AppPath<String>,
+    AppJson(req): AppJson<PatchRoundsRequest>,
 ) -> ApiResult<Json<RecomputeResponse>> {
+    let _session_guard = state.lock_session(&id).await;
     let session = state
         .repo
         .get_session(&id)
@@ -907,7 +973,10 @@ pub async fn patch_session_rounds(
     }
 
     if session.pose_cache_path.is_none() {
-        state.repo.replace_rounds(&id, &req.rounds).await?;
+        state
+            .repo
+            .replace_rounds_and_metrics_and_events(&id, &req.rounds, &[], &[])
+            .await?;
         return Ok(Json(RecomputeResponse {
             session_id: id,
             rounds: req.rounds,
@@ -933,10 +1002,14 @@ pub async fn patch_session_rounds(
     .await
     .map_err(|e| ApiError::internal(format!("recompute task failed: {e}")))??;
 
-    state.repo.replace_rounds(&id, &req.rounds).await?;
     state
         .repo
-        .replace_round_metrics_and_events(&id, &metrics.round_metrics, &metrics.key_events)
+        .replace_rounds_and_metrics_and_events(
+            &id,
+            &req.rounds,
+            &metrics.round_metrics,
+            &metrics.key_events,
+        )
         .await?;
 
     Ok(Json(RecomputeResponse {
@@ -951,9 +1024,10 @@ pub async fn patch_session_rounds(
 
 pub async fn swap_session_corners(
     State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-    Json(req): Json<SwapCornersRequest>,
+    AppPath(id): AppPath<String>,
+    AppJson(req): AppJson<SwapCornersRequest>,
 ) -> ApiResult<Json<SwapCornersResponse>> {
+    let _session_guard = state.lock_session(&id).await;
     let session = state
         .repo
         .get_session(&id)
@@ -971,24 +1045,45 @@ pub async fn swap_session_corners(
 
     let from_ms = req.from_ms;
     let rounds_for_compute = rounds.clone();
-    let metrics = tokio::task::spawn_blocking(move || {
-        let mut bpose = read_bpose(&pose_path)?;
+    let pose_path_rw = pose_path.clone();
+    let (original_bpose_bytes, metrics) = tokio::task::spawn_blocking(move || {
+        let original_bytes = std::fs::read(&pose_path_rw)?;
+        let mut bpose = read_bpose(&pose_path_rw)?;
         swap_corners_in_frames(&mut bpose.frames, from_ms);
-        write_bpose(&pose_path, &bpose)?;
-        Ok::<_, boxing_storage::StorageError>(compute_session_metrics(
-            &bpose.frames,
-            &rounds_for_compute,
-            calib.as_ref(),
-        ))
+        let metrics = compute_session_metrics(&bpose.frames, &rounds_for_compute, calib.as_ref());
+        write_bpose(&pose_path_rw, &bpose)?;
+        Ok::<_, boxing_storage::StorageError>((original_bytes, metrics))
     })
     .await
     .map_err(|e| ApiError::internal(format!("swap-corners task failed: {e}")))??;
 
-    state.repo.replace_rounds(&id, &rounds).await?;
-    state
+    if let Err(db_err) = state
         .repo
-        .replace_round_metrics_and_events(&id, &metrics.round_metrics, &metrics.key_events)
-        .await?;
+        .replace_rounds_and_metrics_and_events(
+            &id,
+            &rounds,
+            &metrics.round_metrics,
+            &metrics.key_events,
+        )
+        .await
+    {
+        let restore_res =
+            tokio::task::spawn_blocking(move || restore_file_atomic(&pose_path, &original_bpose_bytes))
+                .await;
+        match restore_res {
+            Ok(Ok(())) => return Err(db_err.into()),
+            Ok(Err(io_err)) => {
+                return Err(ApiError::internal(format!(
+                    "DB update failed ({db_err}); .bpose rollback failed ({io_err})"
+                )));
+            }
+            Err(join_err) => {
+                return Err(ApiError::internal(format!(
+                    "DB update failed ({db_err}); .bpose rollback task failed ({join_err})"
+                )));
+            }
+        }
+    }
 
     Ok(Json(SwapCornersResponse {
         session_id: id,
@@ -1003,8 +1098,8 @@ pub async fn swap_session_corners(
 
 pub async fn export_session_clip(
     State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-    Json(req): Json<ExportClipRequest>,
+    AppPath(id): AppPath<String>,
+    AppJson(req): AppJson<ExportClipRequest>,
 ) -> ApiResult<(StatusCode, Json<ExportClipResponse>)> {
     if req.end_ms <= req.start_ms {
         return Err(ApiError::bad_request(

@@ -1,4 +1,4 @@
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::State;
 use axum::Json;
 use boxing_coach::{
     discover_providers, discover_providers_with_endpoints, DiscoveredProvider,
@@ -10,7 +10,7 @@ use boxing_storage::{AiProviderConfigRow, NewAiProviderConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{ApiError, ApiResult, AppState};
+use crate::{ApiError, ApiResult, AppJson, AppPath, AppState};
 
 #[derive(Debug, Serialize)]
 pub struct AiProviderConfigView {
@@ -95,11 +95,52 @@ fn infer_provider_type(id: &str) -> AiProviderType {
 }
 
 fn default_secret_ref(id: &str, provider_type: AiProviderType) -> String {
-    match provider_type {
-        AiProviderType::Anthropic => SECRET_REF_ANTHROPIC.to_string(),
-        AiProviderType::OpenAi => SECRET_REF_OPENAI.to_string(),
-        AiProviderType::Gemini => SECRET_REF_GEMINI.to_string(),
+    match (id, provider_type) {
+        ("anthropic", AiProviderType::Anthropic) => SECRET_REF_ANTHROPIC.to_string(),
+        ("openai", AiProviderType::OpenAi) => SECRET_REF_OPENAI.to_string(),
+        ("gemini", AiProviderType::Gemini) => SECRET_REF_GEMINI.to_string(),
         _ => format!("provider:{id}"),
+    }
+}
+
+fn canonical_provider_id(provider_type: AiProviderType) -> Option<&'static str> {
+    match provider_type {
+        AiProviderType::Anthropic => Some("anthropic"),
+        AiProviderType::OpenAi => Some("openai"),
+        AiProviderType::Gemini => Some("gemini"),
+        _ => None,
+    }
+}
+
+async fn restore_ai_provider_config(
+    state: &AppState,
+    id: &str,
+    previous: Option<&AiProviderConfigRow>,
+) -> Result<(), String> {
+    match previous {
+        Some(prev) => state
+            .repo
+            .upsert_ai_provider_config(&NewAiProviderConfig {
+                id: prev.id.clone(),
+                provider_type: prev.provider_type,
+                display_name: prev.display_name.clone(),
+                base_url: prev.base_url.clone(),
+                default_model: prev.default_model.clone(),
+                supports_vision: prev.supports_vision,
+                default_params_json: prev.default_params_json.clone(),
+                secret_ref: prev.secret_ref.clone(),
+                enabled: prev.enabled,
+                priority: prev.priority,
+            })
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
+        None => sqlx::query("DELETE FROM ai_provider_configs WHERE id = ?")
+            .bind(id)
+            .execute(state.repo.pool())
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
     }
 }
 
@@ -194,8 +235,8 @@ pub async fn list_ai_providers(
 
 pub async fn upsert_ai_provider(
     State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-    Json(req): Json<UpsertAiProviderRequest>,
+    AppPath(id): AppPath<String>,
+    AppJson(req): AppJson<UpsertAiProviderRequest>,
 ) -> ApiResult<Json<AiProviderConfigView>> {
     validate_provider_id(&id)?;
 
@@ -227,31 +268,46 @@ pub async fn upsert_ai_provider(
             .unwrap_or_else(|| "{}".to_string()),
     };
 
-    let mut secret_ref = existing.as_ref().and_then(|e| e.secret_ref.clone());
-    if let Some(raw_key) = req.api_key {
-        let trimmed = raw_key.trim();
-        if trimmed.is_empty() {
-            if let Some(existing_ref) = secret_ref.take() {
-                state
-                    .secrets
-                    .delete_secret(&existing_ref)
-                    .map_err(|e| ApiError::internal(format!("delete secret failed: {e}")))?;
-            }
-        } else {
-            let target_ref =
-                secret_ref.unwrap_or_else(|| default_secret_ref(&id, provider_type));
-            state
-                .secrets
-                .set_secret(&target_ref, trimmed)
-                .map_err(|e| ApiError::internal(format!("store secret failed: {e}")))?;
-            secret_ref = Some(target_ref);
-        }
+    let existing_secret_ref = existing
+        .as_ref()
+        .and_then(|e| e.secret_ref.clone())
+        .filter(|s| !s.trim().is_empty());
+
+    enum SecretOp {
+        None,
+        Set { target_ref: String, value: String },
+        Delete { target_ref: String },
     }
 
+    let (next_secret_ref, secret_op) = match req.api_key {
+        None => (existing_secret_ref, SecretOp::None),
+        Some(raw_key) => {
+            let trimmed = raw_key.trim();
+            if trimmed.is_empty() {
+                let op = match existing_secret_ref {
+                    Some(target_ref) => SecretOp::Delete { target_ref },
+                    None => SecretOp::None,
+                };
+                (None, op)
+            } else {
+                let target_ref = existing_secret_ref
+                    .unwrap_or_else(|| default_secret_ref(&id, provider_type));
+                (
+                    Some(target_ref.clone()),
+                    SecretOp::Set {
+                        target_ref,
+                        value: trimmed.to_string(),
+                    },
+                )
+            }
+        }
+    };
+
+    // Persist metadata in SQLite first so failed DB writes never mutate SecretStore.
     let saved = state
         .repo
         .upsert_ai_provider_config(&NewAiProviderConfig {
-            id,
+            id: id.clone(),
             provider_type,
             display_name,
             base_url: req
@@ -265,7 +321,7 @@ pub async fn upsert_ai_provider(
                 .or_else(|| existing.as_ref().map(|e| e.supports_vision))
                 .unwrap_or(false),
             default_params_json,
-            secret_ref,
+            secret_ref: next_secret_ref,
             enabled: req
                 .enabled
                 .or_else(|| existing.as_ref().map(|e| e.enabled))
@@ -277,12 +333,32 @@ pub async fn upsert_ai_provider(
         })
         .await?;
 
+    let secret_res = match secret_op {
+        SecretOp::None => Ok(()),
+        SecretOp::Set { target_ref, value } => state
+            .secrets
+            .set_secret(&target_ref, &value)
+            .map_err(|e| format!("store secret failed: {e}")),
+        SecretOp::Delete { target_ref } => state
+            .secrets
+            .delete_secret(&target_ref)
+            .map_err(|e| format!("delete secret failed: {e}")),
+    };
+    if let Err(err_msg) = secret_res {
+        if let Err(rb_err) = restore_ai_provider_config(&state, &id, existing.as_ref()).await {
+            return Err(ApiError::internal(format!(
+                "{err_msg}; rollback failed: {rb_err}"
+            )));
+        }
+        return Err(ApiError::internal(err_msg));
+    }
+
     Ok(Json(mask_config(&state, saved)))
 }
 
 pub async fn test_ai_provider(
     State(state): State<AppState>,
-    Json(req): Json<TestAiProviderRequest>,
+    AppJson(req): AppJson<TestAiProviderRequest>,
 ) -> ApiResult<Json<TestAiProviderResponse>> {
     let saved = if let Some(pid) = req.provider_id.as_deref() {
         validate_provider_id(pid)?;
@@ -313,10 +389,12 @@ pub async fn test_ai_provider(
                 .as_ref()
                 .and_then(|c| c.secret_ref.clone())
                 .unwrap_or_else(|| {
-                    default_secret_ref(
-                        req.provider_id.as_deref().unwrap_or("cloud"),
-                        provider_type,
-                    )
+                    let fallback_id = req
+                        .provider_id
+                        .as_deref()
+                        .or_else(|| canonical_provider_id(provider_type))
+                        .unwrap_or("cloud");
+                    default_secret_ref(fallback_id, provider_type)
                 });
             match state.secrets.get_secret(&secret_ref) {
                 Ok(Some(v)) if !v.trim().is_empty() => (

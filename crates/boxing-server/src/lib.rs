@@ -5,12 +5,16 @@ pub use state::AppState;
 
 use std::path::{Component, Path};
 
+use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
+use axum::extract::{FromRequest, FromRequestParts, Multipart, Path as AxumPath, Query, Request};
+use axum::http::request::Parts;
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use axum::Router;
 use boxing_media::MediaError;
 use boxing_storage::StorageError;
+use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
@@ -49,6 +53,24 @@ impl ApiError {
     pub fn not_found(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::NOT_FOUND,
+            code,
+            message: message.into(),
+            content_range: None,
+        }
+    }
+
+    pub fn method_not_allowed(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::METHOD_NOT_ALLOWED,
+            code: "METHOD_NOT_ALLOWED",
+            message: message.into(),
+            content_range: None,
+        }
+    }
+
+    pub fn payload_too_large(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::PAYLOAD_TOO_LARGE,
             code,
             message: message.into(),
             content_range: None,
@@ -124,6 +146,111 @@ impl From<MediaError> for ApiError {
 }
 
 pub type ApiResult<T> = std::result::Result<T, ApiError>;
+
+pub struct AppJson<T>(pub T);
+
+impl<S, T> FromRequest<S> for AppJson<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Json::<T>::from_request(req, state).await {
+            Ok(Json(val)) => Ok(Self(val)),
+            Err(rej) => Err(json_rejection_to_api_error(rej)),
+        }
+    }
+}
+
+fn json_rejection_to_api_error(rej: JsonRejection) -> ApiError {
+    let status = rej.status();
+    let code = match status {
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => "UNSUPPORTED_MEDIA_TYPE",
+        StatusCode::PAYLOAD_TOO_LARGE => "PAYLOAD_TOO_LARGE",
+        _ => "INVALID_JSON",
+    };
+    ApiError {
+        status,
+        code,
+        message: rej.body_text(),
+        content_range: None,
+    }
+}
+
+pub struct AppQuery<T>(pub T);
+
+impl<S, T> FromRequestParts<S> for AppQuery<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        match Query::<T>::from_request_parts(parts, state).await {
+            Ok(Query(val)) => Ok(Self(val)),
+            Err(rej) => Err(query_rejection_to_api_error(rej)),
+        }
+    }
+}
+
+fn query_rejection_to_api_error(rej: QueryRejection) -> ApiError {
+    ApiError {
+        status: rej.status(),
+        code: "INVALID_QUERY",
+        message: rej.body_text(),
+        content_range: None,
+    }
+}
+
+pub struct AppPath<T>(pub T);
+
+impl<S, T> FromRequestParts<S> for AppPath<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned + Send,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        match AxumPath::<T>::from_request_parts(parts, state).await {
+            Ok(AxumPath(val)) => Ok(Self(val)),
+            Err(rej) => Err(path_rejection_to_api_error(rej)),
+        }
+    }
+}
+
+fn path_rejection_to_api_error(rej: PathRejection) -> ApiError {
+    ApiError {
+        status: rej.status(),
+        code: "INVALID_PATH",
+        message: rej.body_text(),
+        content_range: None,
+    }
+}
+
+pub struct AppMultipart(pub Multipart);
+
+impl<S> FromRequest<S> for AppMultipart
+where
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Multipart::from_request(req, state).await {
+            Ok(mp) => Ok(Self(mp)),
+            Err(rej) => Err(ApiError {
+                status: rej.status(),
+                code: "INVALID_MULTIPART",
+                message: rej.body_text(),
+                content_range: None,
+            }),
+        }
+    }
+}
 
 /// Rejects empty paths, NUL bytes, and any `..` traversal component (POSIX or Windows separators).
 pub(crate) fn validate_no_parent_traversal(raw_path: &str, code: &'static str) -> ApiResult<()> {

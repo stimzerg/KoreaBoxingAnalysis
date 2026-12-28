@@ -1,4 +1,4 @@
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::Json;
 use boxing_domain::RingCalibration;
@@ -6,7 +6,7 @@ use boxing_storage::{NewRingPreset, RingPresetRow};
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::{ApiError, ApiResult, AppState};
+use crate::{ApiError, ApiResult, AppJson, AppPath, AppState};
 
 #[derive(Debug, Deserialize)]
 pub struct CreateRingPresetRequest {
@@ -35,7 +35,7 @@ pub async fn list_ring_presets(
 
 pub async fn create_ring_preset(
     State(state): State<AppState>,
-    Json(req): Json<CreateRingPresetRequest>,
+    AppJson(req): AppJson<CreateRingPresetRequest>,
 ) -> ApiResult<(StatusCode, Json<RingPresetRow>)> {
     let name = req.name.trim();
     if name.is_empty() {
@@ -114,7 +114,7 @@ async fn apply_preset_patch(
 
 pub async fn patch_ring_preset(
     State(state): State<AppState>,
-    Json(req): Json<PatchRingPresetRequest>,
+    AppJson(req): AppJson<PatchRingPresetRequest>,
 ) -> ApiResult<Json<RingPresetRow>> {
     let id = req
         .id
@@ -126,8 +126,8 @@ pub async fn patch_ring_preset(
 
 pub async fn patch_ring_preset_by_id(
     State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
-    Json(req): Json<PatchRingPresetRequest>,
+    AppPath(id): AppPath<String>,
+    AppJson(req): AppJson<PatchRingPresetRequest>,
 ) -> ApiResult<Json<RingPresetRow>> {
     apply_preset_patch(&state, id.trim(), req).await
 }

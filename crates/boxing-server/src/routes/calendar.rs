@@ -1,11 +1,11 @@
-use axum::extract::{Query, State};
+use axum::extract::State;
 use axum::Json;
 use boxing_coach::RoleModelEntry;
 use boxing_domain::{Corner, RoundMetrics};
 use boxing_storage::CalendarDaySummary;
 use serde::{Deserialize, Serialize};
 
-use crate::{validate_iso_date, ApiResult, AppState};
+use crate::{validate_iso_date, AppQuery, ApiResult, AppState};
 
 #[derive(Debug, Deserialize)]
 pub struct CalendarQuery {
@@ -49,7 +49,7 @@ pub struct RoleModelsQuery {
 
 pub async fn get_calendar(
     State(state): State<AppState>,
-    Query(query): Query<CalendarQuery>,
+    AppQuery(query): AppQuery<CalendarQuery>,
 ) -> ApiResult<Json<Vec<CalendarDaySummary>>> {
     let days = state.repo.get_calendar_month(&query.month).await?;
     Ok(Json(days))
@@ -88,7 +88,7 @@ fn aggregate_corner_trend(
 
 pub async fn get_trends(
     State(state): State<AppState>,
-    Query(query): Query<TrendsQuery>,
+    AppQuery(query): AppQuery<TrendsQuery>,
 ) -> ApiResult<Json<TrendsResponse>> {
     let from = match query.from.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(date) => {
@@ -157,7 +157,7 @@ pub async fn get_trends(
 
 pub async fn get_role_models(
     State(state): State<AppState>,
-    Query(query): Query<RoleModelsQuery>,
+    AppQuery(query): AppQuery<RoleModelsQuery>,
 ) -> ApiResult<Json<Vec<RoleModelEntry>>> {
     if let Some(tag) = query.tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let tags: Vec<String> = tag
