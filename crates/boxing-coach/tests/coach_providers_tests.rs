@@ -897,3 +897,101 @@ async fn discover_providers_includes_rule_coach_and_detects_local_and_secrets() 
         .iter()
         .any(|p| p.provider_type == AiProviderType::Rule && p.status == "available"));
 }
+
+#[tokio::test]
+async fn orchestrator_short_circuits_fatal_provider_error() {
+    let red = sample_request(Corner::Red, "ev-red-1", false);
+    let blue = sample_request(Corner::Blue, "ev-blue-1", false);
+    let valid_events: HashSet<String> = ["ev-red-1", "ev-blue-1"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let valid_catalog: HashSet<String> = ["high_guard"].into_iter().map(String::from).collect();
+
+    for err_label in ["provider", "consent"] {
+        let err = if err_label == "provider" {
+            CoachError::Provider("HTTP 401 unauthorized".to_string())
+        } else {
+            CoachError::ConsentRequired("cloud-test".to_string())
+        };
+        let mock = MockProvider::new(
+            "mock-fatal",
+            vec![
+                Err(err),
+                Err(CoachError::Provider("must not be called again".to_string())),
+            ],
+        );
+
+        let result = CoachOrchestrator::default()
+            .generate_dual_corner(&mock, &red, &blue, &DeterministicRuleCoach)
+            .await;
+
+        assert_eq!(
+            mock.recorded_calls().len(),
+            1,
+            "{err_label} fatal error must short-circuit immediately on first attempt"
+        );
+        assert!(result.fell_back_to_rule);
+        assert!(result.language_check_passed);
+        assert_eq!(result.used_provider_id, "rule_coach");
+        assert_eq!(result.report.red.corner, Corner::Red);
+        assert_eq!(result.report.blue.corner, Corner::Blue);
+        validate_report_refs(&result.report, &valid_events, &valid_catalog)
+            .expect("fatal fallback report must pass validate_report_refs");
+    }
+}
+
+#[tokio::test]
+async fn cli_args_have_no_newlines_and_pipe_prompt_via_stdin() {
+    for tool in [CliTool::Claude, CliTool::Codex, CliTool::Gemini] {
+        for model in [None, Some("test-model".to_string())] {
+            let cli = CliCoachProvider::new("cli-test", tool, None, model, true);
+            let args = cli.build_cli_args();
+            for arg in &args {
+                assert!(
+                    !arg.contains('\n') && !arg.contains('\r'),
+                    "arg {arg:?} for {tool:?} must not contain newlines"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let script_path = dir.path().join("fake-cli.sh");
+        {
+            let mut file = std::fs::File::create(&script_path).unwrap();
+            writeln!(
+                file,
+                "#!/bin/sh\nprintf 'ARGS=[%s]\\n' \"$*\"\ncat\n"
+            )
+            .unwrap();
+            file.sync_all().unwrap();
+        }
+        let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script_path, perms).unwrap();
+
+        let cli = CliCoachProvider::new(
+            "cli-fake",
+            CliTool::Claude,
+            Some(script_path),
+            None,
+            true,
+        );
+        let req = sample_request(Corner::Red, "ev-red-1", true);
+        let out = cli.generate_corner(&req, 0.4).await.unwrap();
+
+        assert!(out.contains("ARGS=[-p --output-format text]"), "unexpected stdout: {out}");
+        assert!(out.contains("ev-red-1"), "stdin prompt must contain event ID");
+        assert!(
+            out.contains("첨부된 키프레임 이미지는 없으므로"),
+            "CLI prompt must reflect text-only mode"
+        );
+    }
+}
+

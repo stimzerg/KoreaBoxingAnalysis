@@ -36,6 +36,18 @@ impl Default for CoachOrchestrator {
     }
 }
 
+fn is_retryable_output_error(err: &CoachError) -> bool {
+    matches!(
+        err,
+        CoachError::NoJsonFound
+            | CoachError::JsonParse(_)
+            | CoachError::CornerMismatch { .. }
+            | CoachError::IncompleteReport(_)
+            | CoachError::InvalidReference(_)
+            | CoachError::LowHangulRatio { .. }
+    )
+}
+
 impl CoachOrchestrator {
     pub fn new() -> Self {
         Self::default()
@@ -79,15 +91,24 @@ impl CoachOrchestrator {
                             think_excerpt,
                         };
                     }
-                    Err(CoachError::LowHangulRatio { .. }) => {
+                    Err(err) if is_retryable_output_error(&err) => {
+                        if matches!(err, CoachError::LowHangulRatio { .. }) {
+                            saw_language_error = true;
+                        }
+                    }
+                    Err(_) => {
+                        return CornerPassOutcome::Fatal;
+                    }
+                },
+                Err(err) if is_retryable_output_error(&err) => {
+                    if matches!(err, CoachError::LowHangulRatio { .. }) {
                         saw_language_error = true;
                     }
-                    Err(_) => {}
-                },
-                Err(CoachError::ConsentRequired(_)) => {
-                    return CornerPassOutcome::ConsentDenied;
                 }
-                Err(_) => {}
+                Err(_) => {
+                    // Non-retryable provider/consent/config error: fail fast to rule fallback.
+                    return CornerPassOutcome::Fatal;
+                }
             }
         }
 
@@ -103,7 +124,7 @@ impl CoachOrchestrator {
     ) -> OrchestratedReport {
         let red_outcome = self.run_corner_pass(provider, Corner::Red, red).await;
 
-        if matches!(red_outcome, CornerPassOutcome::ConsentDenied) {
+        if matches!(red_outcome, CornerPassOutcome::Fatal) {
             return OrchestratedReport {
                 report: rule_fallback.generate_report(red, blue),
                 used_provider_id: RULE_COACH_PROVIDER_ID.to_string(),
@@ -145,7 +166,7 @@ impl CoachOrchestrator {
                     .red
                     .clone()
             }
-            CornerPassOutcome::ConsentDenied => unreachable!("handled above"),
+            CornerPassOutcome::Fatal => unreachable!("handled above"),
         };
 
         let blue_report = match blue_outcome {
@@ -169,7 +190,7 @@ impl CoachOrchestrator {
                     .blue
                     .clone()
             }
-            CornerPassOutcome::ConsentDenied => {
+            CornerPassOutcome::Fatal => {
                 fell_back_count += 1;
                 fallback_report
                     .as_ref()
@@ -215,5 +236,5 @@ enum CornerPassOutcome {
     Failed {
         saw_language_error: bool,
     },
-    ConsentDenied,
+    Fatal,
 }

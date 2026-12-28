@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use boxing_domain::AiProviderType;
 use serde_json::{json, Value};
 
+use crate::llama_server::DEFAULT_LLAMA_CTX_SIZE;
 use crate::provider::{
     build_local_http_client, corner_report_json_schema, encode_jpeg_base64, prepare_prompts,
     strip_trailing_slash, truncate_error_body, wrap_thinking_if_present, CoachProvider,
@@ -33,7 +34,7 @@ impl OllamaProvider {
             base_url: strip_trailing_slash(&base_url.into()).to_string(),
             model: model.into(),
             supports_vision,
-            num_ctx: None,
+            num_ctx: Some(DEFAULT_LLAMA_CTX_SIZE),
             client,
         })
     }

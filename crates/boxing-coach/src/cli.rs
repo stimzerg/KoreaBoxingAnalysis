@@ -58,20 +58,17 @@ impl CliCoachProvider {
         self
     }
 
-    pub fn build_cli_args(&self, system_prompt: &str, user_prompt: &str) -> Vec<String> {
+    pub fn build_cli_args(&self) -> Vec<String> {
         let mut args = Vec::new();
         match self.tool {
             CliTool::Claude => {
                 args.push("-p".to_string());
                 args.push("--output-format".to_string());
                 args.push("text".to_string());
-                args.push("--system-prompt".to_string());
-                args.push(system_prompt.to_string());
                 if let Some(model) = &self.model {
                     args.push("--model".to_string());
                     args.push(model.clone());
                 }
-                args.push(user_prompt.to_string());
             }
             CliTool::Codex => {
                 args.push("exec".to_string());
@@ -80,7 +77,7 @@ impl CliCoachProvider {
                     args.push("-m".to_string());
                     args.push(model.clone());
                 }
-                args.push(format!("{system_prompt}\n\n{user_prompt}"));
+                args.push("-".to_string());
             }
             CliTool::Gemini => {
                 if let Some(model) = &self.model {
@@ -88,7 +85,7 @@ impl CliCoachProvider {
                     args.push(model.clone());
                 }
                 args.push("-p".to_string());
-                args.push(format!("{system_prompt}\n\n{user_prompt}"));
+                args.push(String::new());
                 args.push("--output-format".to_string());
                 args.push("text".to_string());
             }
@@ -123,16 +120,43 @@ impl CoachProvider for CliCoachProvider {
         }
 
         // Phase 1 official CLI path is strictly text-only JSON telemetry.
+        // Pipe the multiline prompt via stdin so Windows `.cmd` shims (CVE-2024-24576)
+        // and 32KB argv limits never reject the invocation.
         let (system, user) = prepare_prompts(req, false, false);
-        let args = self.build_cli_args(&system, &user);
+        let combined_prompt = format!("{system}\n\n{user}");
+        let args = self.build_cli_args();
 
-        let output_fut = Command::new(&self.binary_path)
+        let mut child = Command::new(&self.binary_path)
             .args(&args)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
-            .output();
+            .spawn()
+            .map_err(|e| {
+                CoachError::Provider(format!(
+                    "failed to invoke CLI '{}': {e}",
+                    self.binary_path.display()
+                ))
+            })?;
+
+        let output_fut = async {
+            if let Some(mut stdin) = child.stdin.take() {
+                use tokio::io::AsyncWriteExt;
+                match stdin.write_all(combined_prompt.as_bytes()).await {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+                    Err(e) => return Err(e),
+                }
+                match stdin.shutdown().await {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+                    Err(e) => return Err(e),
+                }
+                drop(stdin);
+            }
+            child.wait_with_output().await
+        };
 
         let output = tokio::time::timeout(self.timeout, output_fut)
             .await
@@ -145,7 +169,7 @@ impl CoachProvider for CliCoachProvider {
             })?
             .map_err(|e| {
                 CoachError::Provider(format!(
-                    "failed to invoke CLI '{}': {e}",
+                    "failed while running CLI '{}': {e}",
                     self.binary_path.display()
                 ))
             })?;
