@@ -156,6 +156,22 @@ pub(crate) fn build_http_client(timeout: Duration) -> Result<reqwest::Client> {
         .map_err(|e| CoachError::Provider(format!("failed to build HTTP client: {e}")))
 }
 
+/// Returns true only for plain HTTP URLs targeting loopback (`127.0.0.1`, `localhost`, or `[::1]`).
+pub fn is_loopback_http_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "http" {
+        return false;
+    }
+    matches!(
+        parsed.host_str(),
+        Some("127.0.0.1") | Some("[::1]")
+    ) || parsed
+        .host_str()
+        .is_some_and(|h| h.eq_ignore_ascii_case("localhost"))
+}
+
 pub(crate) fn strip_trailing_slash(url: &str) -> &str {
     url.trim_end_matches('/')
 }
@@ -303,6 +319,20 @@ pub(crate) async fn send_openai_chat_request(
     Ok((status, text))
 }
 
+fn is_schema_format_error_body(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    [
+        "response_format",
+        "json_schema",
+        "schema",
+        "structured",
+        "grammar",
+        "unsupported",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 pub(crate) async fn post_openai_chat_with_schema_fallback(
     client: &reqwest::Client,
     url: &str,
@@ -313,15 +343,32 @@ pub(crate) async fn post_openai_chat_with_schema_fallback(
 ) -> Result<String> {
     let (status, text) = send_openai_chat_request(client, url, bearer_token, &body, label).await?;
 
-    let (status, text) = if allow_json_object_fallback
+    let should_retry_json_object = allow_json_object_fallback
         && matches!(status.as_u16(), 400 | 422)
         && body
             .pointer("/response_format/type")
             .and_then(Value::as_str)
             == Some("json_schema")
-    {
+        && is_schema_format_error_body(&text);
+
+    let (status, text) = if should_retry_json_object {
+        let initial_err = format!("HTTP {status}: {}", truncate_error_body(&text));
         body["response_format"] = json!({ "type": "json_object" });
-        send_openai_chat_request(client, url, bearer_token, &body, label).await?
+        let (retry_status, retry_text) =
+            send_openai_chat_request(client, url, bearer_token, &body, label)
+                .await
+                .map_err(|e| {
+                    CoachError::Provider(format!(
+                        "{e} during json_object fallback (initial error: {initial_err})"
+                    ))
+                })?;
+        if !retry_status.is_success() {
+            return Err(CoachError::Provider(format!(
+                "{label} returned HTTP {retry_status} after json_object fallback: {} (initial error: {initial_err})",
+                truncate_error_body(&retry_text)
+            )));
+        }
+        (retry_status, retry_text)
     } else {
         (status, text)
     };

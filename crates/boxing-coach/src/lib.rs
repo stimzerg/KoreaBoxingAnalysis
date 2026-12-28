@@ -33,8 +33,8 @@ pub use parser::{
 };
 pub use prompt::{build_corner_prompt, BOXING_GLOSSARY_KO};
 pub use provider::{
-    corner_report_json_schema, CoachProvider, CornerCoachRequest, DEFAULT_INITIAL_TEMPERATURE,
-    DEFAULT_PROVIDER_TIMEOUT,
+    corner_report_json_schema, is_loopback_http_url, CoachProvider, CornerCoachRequest,
+    DEFAULT_INITIAL_TEMPERATURE, DEFAULT_PROVIDER_TIMEOUT,
 };
 pub use rule_coach::DeterministicRuleCoach;
 

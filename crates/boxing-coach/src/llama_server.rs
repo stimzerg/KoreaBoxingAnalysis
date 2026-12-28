@@ -93,8 +93,23 @@ impl ManagedChild {
         if let Ok(mut guard) = self.child.lock() {
             if let Some(mut child) = guard.take() {
                 let _ = child.start_kill();
-                let _ = child.try_wait();
+                let deadline = Instant::now() + Duration::from_millis(500);
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) | Err(_) => break,
+                        Ok(None) if Instant::now() >= deadline => break,
+                        Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                    }
+                }
             }
+        }
+    }
+
+    async fn kill_async(&self) {
+        let taken = self.child.lock().ok().and_then(|mut guard| guard.take());
+        if let Some(mut child) = taken {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
         }
     }
 
@@ -106,6 +121,16 @@ impl ManagedChild {
             _ => None,
         }
     }
+}
+
+fn is_valid_llama_health_body(body: &str) -> bool {
+    let trimmed = body.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("ok") {
+        return true;
+    }
+    serde_json::from_str::<serde_json::Value>(trimmed)
+        .ok()
+        .is_some_and(|v| v.get("status").is_some())
 }
 
 impl Drop for ManagedChild {
@@ -194,7 +219,22 @@ impl ManagedLlamaServerProvider {
             }
             if let Ok(resp) = health_client.get(&health_url).send().await {
                 if resp.status().is_success() {
-                    break;
+                    let body = resp.text().await.unwrap_or_default();
+                    if let Some(status) = managed.try_exit_status() {
+                        return Err(CoachError::Provider(format!(
+                            "llama-server exited after /health responded (possible port conflict, status: {status})"
+                        )));
+                    }
+                    if is_valid_llama_health_body(&body) {
+                        // Brief re-check catches a bind-failure exit racing with the /health probe.
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        if let Some(status) = managed.try_exit_status() {
+                            return Err(CoachError::Provider(format!(
+                                "llama-server exited after /health responded (possible port conflict, status: {status})"
+                            )));
+                        }
+                        break;
+                    }
                 }
             }
             if Instant::now() >= deadline {
@@ -225,6 +265,12 @@ impl ManagedLlamaServerProvider {
     pub fn shutdown(&self) {
         if let Some(managed) = &self.managed_child {
             managed.kill();
+        }
+    }
+
+    pub async fn shutdown_async(&self) {
+        if let Some(managed) = &self.managed_child {
+            managed.kill_async().await;
         }
     }
 

@@ -21,17 +21,17 @@ const ANTHROPIC_API_VERSION: &str = "2023-06-01";
 const CLOUD_MAX_TOKENS: u32 = 4096;
 
 fn validate_gemini_model_id(model_id: &str) -> Result<()> {
-    if model_id.is_empty() {
-        return Err(CoachError::Provider(
-            "gemini model_id must not be empty".to_string(),
-        ));
+    if model_id.is_empty() || model_id == "." || model_id == ".." {
+        return Err(CoachError::Provider(format!(
+            "invalid gemini model_id {model_id:?}"
+        )));
     }
-    if model_id
+    if !model_id
         .chars()
-        .any(|c| matches!(c, '/' | '?' | '#') || c.is_whitespace() || c.is_ascii_control())
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     {
         return Err(CoachError::Provider(format!(
-            "gemini model_id {model_id:?} contains disallowed URL or control characters"
+            "gemini model_id {model_id:?} contains disallowed characters"
         )));
     }
     Ok(())

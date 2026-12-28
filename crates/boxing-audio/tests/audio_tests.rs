@@ -481,3 +481,25 @@ fn segment_rounds_2026_12_09_pattern_keeps_five_rounds_and_partial_r5() {
     assert_eq!((rounds[4].start_ms, rounds[4].end_ms, rounds[4].is_partial), (888_960, 1_067_100, true));
 }
 
+#[test]
+fn segment_rounds_short_two_buzzer_clip_emits_exact_full_round() {
+    let candidates = vec![
+        BuzzerCandidate {
+            start_ms: 2_000,
+            end_ms: 3_000,
+            peak_freq_hz: 2250.0,
+            snr: 40.0,
+        },
+        BuzzerCandidate {
+            start_ms: 32_000,
+            end_ms: 33_000,
+            peak_freq_hz: 2250.0,
+            snr: 40.0,
+        },
+    ];
+    let rounds = segment_rounds(&candidates, &[], 35_000);
+    assert_eq!(rounds.len(), 1, "expected 1 exact round, got: {rounds:?}");
+    assert_eq!(rounds[0].start_ms, 2_000);
+    assert_eq!(rounds[0].end_ms, 32_000);
+    assert!(!rounds[0].is_partial);
+}

@@ -1853,7 +1853,22 @@ async fn cloud_api_reasoning_thinking_gemini_v1beta_and_compat_fallback() {
         assert!(!r.target.contains("/v1beta/v1beta"));
     }
 
-    for bad_id in ["", "models/", "a/b", "a?x=1", "a#frag", "a b", "a\nb", "a\x07b"] {
+    for bad_id in [
+        "",
+        ".",
+        "..",
+        "models/",
+        "a/b",
+        "a\\b",
+        "a%2fb",
+        "a:b",
+        "gemini:batchGenerateContent",
+        "a?x=1",
+        "a#frag",
+        "a b",
+        "a\nb",
+        "a\x07b",
+    ] {
         let bad_gem = CloudApiProvider::new(
             "gem-bad",
             AiProviderType::Gemini,
@@ -1974,3 +1989,143 @@ async fn discovery_rejects_non_json_html_and_detects_qwen35_vision() {
     assert_eq!(l.status, "running");
     assert!(l.supports_vision);
 }
+
+#[tokio::test]
+async fn schema_fallback_skips_non_schema_400_and_preserves_initial_error() {
+    let red = sample_request(Corner::Red, "ev-red-1", false);
+
+    // Non-schema HTTP 400 must NOT retry and must return original body intact.
+    let (url1, rec1, stop1) =
+        start_mock_http_server(vec![(400, r#"{"error":"context length exceeded"}"#.to_string())])
+            .await;
+    let p1 = boxing_coach::LmStudioProvider::new("lm", url1, "qwen3.5-9b", false).unwrap();
+    let err1 = p1.generate_corner(&red, 0.3).await.unwrap_err().to_string();
+    let _ = stop1.send(());
+    assert!(
+        err1.contains("context length exceeded"),
+        "expected original error intact, got: {err1}"
+    );
+    assert_eq!(
+        rec1.lock().unwrap().len(),
+        1,
+        "non-schema 400 must not trigger json_object retry"
+    );
+
+    // Schema HTTP 400 followed by retry HTTP 500 must preserve initial error alongside retry error.
+    let (url2, rec2, stop2) = start_mock_http_server(vec![
+        (400, r#"{"error":"response_format json_schema unsupported"}"#.to_string()),
+        (500, r#"{"error":"backend exploded"}"#.to_string()),
+    ])
+    .await;
+    let p2 = boxing_coach::LmStudioProvider::new("lm", url2, "qwen3.5-9b", false).unwrap();
+    let err2 = p2.generate_corner(&red, 0.3).await.unwrap_err().to_string();
+    let _ = stop2.send(());
+    assert_eq!(rec2.lock().unwrap().len(), 2, "schema 400 must retry once");
+    assert!(err2.contains("backend exploded"), "missing retry error: {err2}");
+    assert!(
+        err2.contains("json_schema unsupported"),
+        "missing initial error summary: {err2}"
+    );
+}
+
+#[test]
+fn is_loopback_http_url_allows_only_plain_http_loopback_hosts() {
+    for allowed in [
+        "http://127.0.0.1",
+        "http://127.0.0.1:1234",
+        "http://127.0.0.1:11434/v1",
+        "http://localhost",
+        "http://localhost:1234",
+        "http://LOCALHOST:11434",
+        "http://[::1]",
+        "http://[::1]:1234",
+    ] {
+        assert!(
+            boxing_coach::is_loopback_http_url(allowed),
+            "expected loopback: {allowed}"
+        );
+    }
+
+    for rejected in [
+        "",
+        "not-a-url",
+        "https://127.0.0.1:1234",
+        "https://localhost:1234",
+        "http://192.168.1.50:1234",
+        "http://example.com:1234",
+        "http://127.0.0.1.evil.com:1234",
+        "http://localhost.evil.com:1234",
+        "http://127.0.0.1@evil.com:1234",
+        "http://0.0.0.0:1234",
+    ] {
+        assert!(
+            !boxing_coach::is_loopback_http_url(rejected),
+            "expected non-loopback: {rejected}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn managed_llama_spawn_rejects_port_conflict_when_child_exits() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("model.gguf");
+    std::fs::write(&model, b"gguf").unwrap();
+
+    // Occupy a port with a competing HTTP server returning valid JSON /health.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                accepted = listener.accept() => {
+                    if let Ok((mut stream, _)) = accepted {
+                        let _ = read_http_request(&mut stream).await;
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}";
+                        let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, resp.as_bytes()).await;
+                    }
+                }
+            }
+        }
+    });
+
+    // Simulate llama-server exiting after brief delay (e.g., bind failure).
+    let bin = dir.path().join("llama-server");
+    {
+        let mut f = std::fs::File::create(&bin).unwrap();
+        writeln!(f, "#!/bin/sh\nsleep 0.05\nexit 1").unwrap();
+        f.sync_all().unwrap();
+    }
+    let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&bin, perms).unwrap();
+
+    let res = ManagedLlamaServerProvider::spawn(
+        "dory-test",
+        "dory2.0-4b",
+        LlamaServerSpawnConfig {
+            llama_bin: bin,
+            model_path: model,
+            mmproj_path: None,
+            host: "127.0.0.1".to_string(),
+            port,
+            ctx_size: 4096,
+            dory_loop_count: Some(1),
+        },
+    )
+    .await;
+    let _ = stop_tx.send(());
+    let _ = srv.await;
+
+    let err = res.err().expect("port conflict exit must fail spawn").to_string();
+    assert!(
+        err.contains("exited"),
+        "expected exit/port-conflict error, got: {err}"
+    );
+}
+

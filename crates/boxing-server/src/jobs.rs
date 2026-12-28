@@ -289,6 +289,16 @@ impl CoachProviderFactory for DefaultCoachProviderFactory {
         secrets: &Arc<dyn SecretStore>,
         custom_dory_llama_bin: Option<&Path>,
     ) -> std::result::Result<Option<Box<dyn CoachProvider>>, String> {
+        if let Some(obj) = inference_params.and_then(Value::as_object) {
+            for forbidden in ["custom_llama_bin", "custom_dory_llama_bin"] {
+                if obj.contains_key(forbidden) {
+                    return Err(format!(
+                        "Per-request override '{forbidden}' in inference_params is forbidden"
+                    ));
+                }
+            }
+        }
+
         let normalized_id = provider_id.map(str::trim).filter(|s| !s.is_empty());
         if matches!(normalized_id, Some("rule") | Some(RULE_COACH_PROVIDER_ID)) {
             return Ok(None);
@@ -355,6 +365,11 @@ impl CoachProviderFactory for DefaultCoachProviderFactory {
                 let url = base_url
                     .filter(|u| !u.trim().is_empty())
                     .unwrap_or_else(|| DEFAULT_OLLAMA_BASE_URL.to_string());
+                if !boxing_coach::is_loopback_http_url(&url) && !cloud_consent_granted {
+                    return Err(format!(
+                        "Consent required for non-loopback endpoint '{url}' on provider '{id}'"
+                    ));
+                }
                 let model = resolved_model.unwrap_or_else(|| "gemma4:e4b".to_string());
                 let mut provider = OllamaProvider::new(id, url, model, supports_vision)
                     .map_err(|e| e.to_string())?;
@@ -367,6 +382,11 @@ impl CoachProviderFactory for DefaultCoachProviderFactory {
                 let url = base_url
                     .filter(|u| !u.trim().is_empty())
                     .unwrap_or_else(|| DEFAULT_LM_STUDIO_BASE_URL.to_string());
+                if !boxing_coach::is_loopback_http_url(&url) && !cloud_consent_granted {
+                    return Err(format!(
+                        "Consent required for non-loopback endpoint '{url}' on provider '{id}'"
+                    ));
+                }
                 let model = resolved_model.unwrap_or_else(|| "default".to_string());
                 let provider = LmStudioProvider::new(id, url, model, supports_vision)
                     .map_err(|e| e.to_string())?;
@@ -419,14 +439,11 @@ impl CoachProviderFactory for DefaultCoachProviderFactory {
                 };
                 let effective_vision = supports_vision && effective_loop_count.is_none();
 
-                let cfg_bin = extract_str_param(inference_params, "custom_llama_bin")
-                    .or_else(|| extract_str_param(inference_params, "custom_dory_llama_bin"))
-                    .or_else(|| extract_str_param(parsed_cfg_params.as_ref(), "custom_llama_bin"))
+                let cfg_bin = extract_str_param(parsed_cfg_params.as_ref(), "custom_llama_bin")
                     .or_else(|| {
                         extract_str_param(parsed_cfg_params.as_ref(), "custom_dory_llama_bin")
                     })
                     .map(PathBuf::from);
-                let resolved_bin = cfg_bin.as_deref().or(custom_dory_llama_bin);
 
                 let default_model = if provider_type == AiProviderType::LocalGguf {
                     "dory2.0-4b"
@@ -447,15 +464,10 @@ impl CoachProviderFactory for DefaultCoachProviderFactory {
                     return Ok(Some(Box::new(provider)));
                 }
 
-                let bin = match resolved_bin {
-                    Some(bin) if !bin.is_file() => {
-                        return Err(format!(
-                            "Configured llama-server binary does not exist: {}",
-                            bin.display()
-                        ));
-                    }
-                    Some(bin) => bin,
-                    None => {
+                let bin = match (cfg_bin.as_deref(), custom_dory_llama_bin) {
+                    (Some(path), _) => validate_config_llama_bin(&self.data_dir, path)?,
+                    (None, Some(path)) => validate_operator_llama_bin(path)?,
+                    (None, None) => {
                         return Err(
                             "Dory2.0/local GGUF provider requires either a running base_url or a valid custom_llama_bin path"
                                 .to_string(),
@@ -469,7 +481,7 @@ impl CoachProviderFactory for DefaultCoachProviderFactory {
                     &self.data_dir,
                     &model,
                     explicit_model_path.as_deref(),
-                    bin,
+                    &bin,
                     effective_loop_count,
                 )?;
 
@@ -479,7 +491,9 @@ impl CoachProviderFactory for DefaultCoachProviderFactory {
                     let explicit_mmproj = extract_str_param(inference_params, "mmproj_path")
                         .or_else(|| extract_str_param(parsed_cfg_params.as_ref(), "mmproj_path"));
                     match explicit_mmproj.as_deref() {
-                        Some(raw) => Some(validate_safe_gguf_file(raw, "mmproj_path")?),
+                        Some(raw) => {
+                            Some(validate_safe_gguf_file(raw, "mmproj_path", &self.data_dir)?)
+                        }
                         None => None,
                     }
                 } else {
@@ -504,7 +518,7 @@ impl CoachProviderFactory for DefaultCoachProviderFactory {
                     id,
                     model,
                     LlamaServerSpawnConfig {
-                        llama_bin: bin.to_path_buf(),
+                        llama_bin: bin,
                         model_path,
                         mmproj_path,
                         host: "127.0.0.1".to_string(),
@@ -519,6 +533,100 @@ impl CoachProviderFactory for DefaultCoachProviderFactory {
             }
         }
     }
+}
+
+const ALLOWED_LLAMA_SERVER_FILENAMES: &[&str] = &[
+    "llama-server",
+    "llama-server.exe",
+    "llama-server-vulkan.exe",
+    "llama-server-cuda.exe",
+];
+
+fn ensure_no_symlinks_in_ancestors(path: &Path, label: &str) -> std::result::Result<(), String> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("Failed to resolve current directory for {label}: {e}"))?
+            .join(path)
+    };
+    let mut cur = PathBuf::new();
+    for comp in abs.components() {
+        cur.push(comp);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "Symlink component forbidden in {label}: {}",
+                    cur.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(format!(
+                    "Configured {label} does not exist: {}",
+                    path.display()
+                ));
+            }
+            Err(err) => {
+                return Err(format!(
+                    "Failed to inspect {label} component '{}': {err}",
+                    cur.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_operator_llama_bin(path: &Path) -> std::result::Result<PathBuf, String> {
+    let raw = path.to_string_lossy();
+    validate_no_parent_traversal(&raw, "INVALID_LLAMA_BIN")
+        .map_err(|e| format!("Invalid llama-server binary '{raw}': {}", e.message))?;
+    ensure_no_symlinks_in_ancestors(path, "llama-server binary")?;
+    let meta = std::fs::symlink_metadata(path).map_err(|_| {
+        format!(
+            "Configured llama-server binary does not exist: {}",
+            path.display()
+        )
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "Symlink llama-server binary is forbidden: {}",
+            path.display()
+        ));
+    }
+    if !meta.is_file() {
+        return Err(format!(
+            "Configured llama-server binary is not a regular file: {}",
+            path.display()
+        ));
+    }
+    Ok(path.to_path_buf())
+}
+
+pub(crate) fn validate_config_llama_bin(
+    data_dir: &Path,
+    path: &Path,
+) -> std::result::Result<PathBuf, String> {
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if !ALLOWED_LLAMA_SERVER_FILENAMES
+        .iter()
+        .any(|allowed| file_name.eq_ignore_ascii_case(allowed))
+    {
+        return Err(format!(
+            "Disallowed llama-server binary filename '{file_name}' in default_params_json; expected one of {ALLOWED_LLAMA_SERVER_FILENAMES:?}"
+        ));
+    }
+    let verified = validate_operator_llama_bin(path)?;
+    let llama_dir = data_dir.join("runtime").join("llama");
+    if !is_safe_regular_file_within(&llama_dir, &verified) {
+        return Err(format!(
+            "Configured llama-server binary in default_params_json must reside within '{}': {}",
+            llama_dir.display(),
+            verified.display()
+        ));
+    }
+    Ok(verified)
 }
 
 fn resolve_cli_tool(id: &str) -> CliTool {
@@ -555,10 +663,21 @@ fn extract_loop_count(
     Ok(Some(lc))
 }
 
-fn validate_safe_gguf_file(raw_path: &str, label: &str) -> std::result::Result<PathBuf, String> {
+fn validate_safe_gguf_file(
+    raw_path: &str,
+    label: &str,
+    data_dir: &Path,
+) -> std::result::Result<PathBuf, String> {
     validate_no_parent_traversal(raw_path, "INVALID_MODEL_PATH")
         .map_err(|e| format!("Invalid {label} '{raw_path}': {}", e.message))?;
-    let path = PathBuf::from(raw_path);
+    let raw = Path::new(raw_path);
+    let llm_dir = data_dir.join("models").join("llm");
+    let path = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        llm_dir.join(raw)
+    };
+    ensure_no_symlinks_in_ancestors(&path, label)?;
     let meta = std::fs::symlink_metadata(&path)
         .map_err(|_| format!("Configured {label} does not exist: {}", path.display()))?;
     if meta.file_type().is_symlink() {
@@ -579,6 +698,13 @@ fn validate_safe_gguf_file(raw_path: &str, label: &str) -> std::result::Result<P
             path.display()
         ));
     }
+    if !raw.is_absolute() && !is_safe_regular_file_within(&llm_dir, &path) {
+        return Err(format!(
+            "Relative {label} must reside within '{}': {}",
+            llm_dir.display(),
+            path.display()
+        ));
+    }
     Ok(path)
 }
 
@@ -590,7 +716,7 @@ fn resolve_gguf_model_path(
     effective_loop_count: Option<u8>,
 ) -> std::result::Result<PathBuf, String> {
     if let Some(raw_path) = explicit_model_path {
-        return validate_safe_gguf_file(raw_path, "model_path");
+        return validate_safe_gguf_file(raw_path, "model_path", data_dir);
     }
 
     let llm_dir = data_dir.join("models").join("llm");
@@ -2602,9 +2728,10 @@ async fn generate_and_persist_coaching(
         Err(e) => return CoachStageOutcome::Failed(format!("AI 제공자 설정 로드 실패: {e}")),
     };
 
-    let provider_opt = match ctx
-        .coach_factory
-        .create(
+    let provider_opt = tokio::select! {
+        biased;
+        _ = token.cancelled() => return CoachStageOutcome::Cancelled,
+        res = ctx.coach_factory.create(
             provider_id,
             model_name,
             inference_params,
@@ -2612,11 +2739,10 @@ async fn generate_and_persist_coaching(
             &configs,
             &ctx.secrets,
             custom_dory_llama_bin,
-        )
-        .await
-    {
-        Ok(p) => p,
-        Err(msg) => return CoachStageOutcome::Failed(format!("AI 제공자 초기화 실패: {msg}")),
+        ) => match res {
+            Ok(p) => p,
+            Err(msg) => return CoachStageOutcome::Failed(format!("AI 제공자 초기화 실패: {msg}")),
+        },
     };
 
     let rule_coach = DeterministicRuleCoach;
@@ -3009,38 +3135,116 @@ mod tests {
         assert_eq!(prov.provider_type(), AiProviderType::LocalGguf);
         assert!(!prov.supports_vision());
 
-        // Missing binary path without base_url gives distinct error
-        let missing_bin = sample_cfg(
+        // Per-request override in inference_params is strictly forbidden
+        let valid_url_for_override = sample_cfg(
             "dory",
             AiProviderType::LocalGguf,
-            None,
-            r#"{"custom_llama_bin":"/nonexistent/llama-server-dory","loop_count":4}"#,
-            false,
+            Some("http://127.0.0.1:8080"),
+            r#"{"loop_count":2}"#,
+            true,
         );
+        for key in ["custom_llama_bin", "custom_dory_llama_bin"] {
+            let bad_override = serde_json::json!({ key: "/bin/sh" });
+            let err = factory
+                .create(
+                    Some("dory"),
+                    None,
+                    Some(&bad_override),
+                    false,
+                    std::slice::from_ref(&valid_url_for_override),
+                    &secrets,
+                    None,
+                )
+                .await
+                .err()
+                .expect("per-request binary override must fail");
+            assert!(err.contains("forbidden"), "got: {err}");
+        }
+
+        // Non-loopback Ollama / LmStudio endpoints require cloud consent
+        for (id, ptype, url) in [
+            ("lm-remote", AiProviderType::LmStudio, "http://192.168.1.50:1234"),
+            ("ollama-remote", AiProviderType::Ollama, "http://example.com:11434"),
+        ] {
+            let cfg = sample_cfg(id, ptype, Some(url), "{}", false);
+            let err = factory
+                .create(Some(id), None, None, false, std::slice::from_ref(&cfg), &secrets, None)
+                .await
+                .err()
+                .expect("non-loopback endpoint without consent must fail");
+            assert!(
+                err.contains("Consent required"),
+                "expected consent error for {url}, got: {err}"
+            );
+            assert!(factory
+                .create(Some(id), None, None, true, &[cfg], &secrets, None)
+                .await
+                .is_ok());
+        }
+
+        // Missing operator binary path without base_url gives distinct error
+        let no_bin_cfg = sample_cfg("dory", AiProviderType::LocalGguf, None, r#"{"loop_count":4}"#, false);
         let err2 = factory
             .create(
                 Some("dory"),
                 None,
                 None,
                 false,
-                &[missing_bin],
+                std::slice::from_ref(&no_bin_cfg),
                 &secrets,
-                None,
+                Some(Path::new("/nonexistent/llama-server")),
             )
             .await
             .err()
             .expect("nonexistent binary must fail");
-        assert!(err2.contains("does not exist"));
+        assert!(err2.contains("does not exist"), "got: {err2}");
 
-        // Existing file binary path without base_url or model_path reports found + loop_count + base_url/model_path hint
-        let tmp = tempfile::NamedTempFile::new().expect("temp file");
+        // Non-allowlisted binary path and out-of-runtime-dir path in default_params_json rejected
+        let non_allowlisted_cfg = sample_cfg(
+            "dory",
+            AiProviderType::LocalGguf,
+            None,
+            r#"{"custom_llama_bin":"/bin/sh","loop_count":4}"#,
+            false,
+        );
+        let err_sh = factory
+            .create(Some("dory"), None, None, false, &[non_allowlisted_cfg], &secrets, None)
+            .await
+            .err()
+            .expect("/bin/sh in default_params_json must fail");
+        assert!(err_sh.contains("Disallowed"), "got: {err_sh}");
+
+        let outside_bin = dir.path().join("llama-server");
+        std::fs::write(&outside_bin, b"bin").expect("write outside bin");
+        let outside_cfg = sample_cfg(
+            "dory",
+            AiProviderType::LocalGguf,
+            None,
+            &format!(
+                r#"{{"custom_llama_bin":"{}","loop_count":4}}"#,
+                outside_bin.display()
+            ),
+            false,
+        );
+        let err_outside = factory
+            .create(Some("dory"), None, None, false, &[outside_cfg], &secrets, None)
+            .await
+            .err()
+            .expect("binary outside runtime/llama must fail");
+        assert!(err_outside.contains("runtime/llama"), "got: {err_outside}");
+
+        // Valid data_dir/runtime/llama/llama-server without base_url or model_path reports hint
+        let llama_rt_dir = dir.path().join("runtime").join("llama");
+        std::fs::create_dir_all(&llama_rt_dir).expect("create runtime/llama");
+        let valid_cfg_bin = llama_rt_dir.join("llama-server");
+        std::fs::write(&valid_cfg_bin, b"bin").expect("write llama-server");
         let existing_cfg = sample_cfg(
             "dory",
             AiProviderType::LocalGguf,
             None,
             &format!(
                 r#"{{"custom_llama_bin":"{}","loop_count":4}}"#,
-                tmp.path().display()
+                valid_cfg_bin.display()
             ),
             false,
         );
@@ -3068,7 +3272,7 @@ mod tests {
             None,
             &format!(
                 r#"{{"custom_llama_bin":"{}","model_path":"../escape.gguf","loop_count":1}}"#,
-                tmp.path().display()
+                valid_cfg_bin.display()
             ),
             false,
         );
@@ -3089,7 +3293,7 @@ mod tests {
                 None,
                 &format!(
                     r#"{{"custom_llama_bin":"{}","model_path":"{}","loop_count":1}}"#,
-                    tmp.path().display(),
+                    valid_cfg_bin.display(),
                     sym.display()
                 ),
                 false,
@@ -3100,6 +3304,54 @@ mod tests {
                 .err()
                 .expect("symlink model_path must fail");
             assert!(sym_err.contains("Symlink"), "got: {sym_err}");
+
+            // Symlinked parent directory containing a regular .gguf file must be rejected
+            let real_dir = dir.path().join("real_models_dir");
+            std::fs::create_dir_all(&real_dir).expect("create real_models_dir");
+            std::fs::write(real_dir.join("inside.gguf"), b"gguf").expect("write inside.gguf");
+            let sym_parent = dir.path().join("sym_models_dir");
+            std::os::unix::fs::symlink(&real_dir, &sym_parent).expect("symlink parent dir");
+            let sym_parent_cfg = sample_cfg(
+                "dory",
+                AiProviderType::LocalGguf,
+                None,
+                &format!(
+                    r#"{{"custom_llama_bin":"{}","model_path":"{}","loop_count":1}}"#,
+                    valid_cfg_bin.display(),
+                    sym_parent.join("inside.gguf").display()
+                ),
+                false,
+            );
+            let sym_parent_err = factory
+                .create(Some("dory"), None, None, false, &[sym_parent_cfg], &secrets, None)
+                .await
+                .err()
+                .expect("symlinked parent dir for model_path must fail");
+            assert!(sym_parent_err.contains("Symlink"), "got: {sym_parent_err}");
+
+            // Symlinked parent directory containing llama-server in default_params_json must fail
+            let sym_rt = llama_rt_dir.join("sym_sub");
+            std::fs::create_dir_all(dir.path().join("outside_rt")).expect("create outside_rt");
+            std::fs::write(dir.path().join("outside_rt").join("llama-server"), b"bin")
+                .expect("write outside llama-server");
+            std::os::unix::fs::symlink(dir.path().join("outside_rt"), &sym_rt)
+                .expect("symlink runtime subdir");
+            let sym_bin_cfg = sample_cfg(
+                "dory",
+                AiProviderType::LocalGguf,
+                None,
+                &format!(
+                    r#"{{"custom_llama_bin":"{}","loop_count":1}}"#,
+                    sym_rt.join("llama-server").display()
+                ),
+                false,
+            );
+            let sym_bin_err = factory
+                .create(Some("dory"), None, None, false, &[sym_bin_cfg], &secrets, None)
+                .await
+                .err()
+                .expect("symlinked parent dir for llama-server must fail");
+            assert!(sym_bin_err.contains("Symlink"), "got: {sym_bin_err}");
         }
     }
 
@@ -3175,7 +3427,9 @@ http.server.HTTPServer((host, port), H).serve_forever()
         ] {
             let pid_out = dir.path().join(format!("{case}.pid"));
             let args_out = dir.path().join(format!("{case}.args.json"));
-            let wrapper = dir.path().join(format!("{case}.sh"));
+            let wrapper_dir = dir.path().join(case);
+            std::fs::create_dir_all(&wrapper_dir).unwrap();
+            let wrapper = wrapper_dir.join("llama-server");
             {
                 let mut f = std::fs::File::create(&wrapper).unwrap();
                 writeln!(

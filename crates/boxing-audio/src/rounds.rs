@@ -330,7 +330,31 @@ fn motion_score(hint: MotionHint, weight: f32, action: Action) -> f32 {
     }
 }
 
-fn round_duration_score(dt_ms: u64) -> Option<f32> {
+fn should_penalize_short_rounds(candidates: &[&BuzzerCandidate]) -> bool {
+    if candidates.len() < 3 {
+        return false;
+    }
+    if candidates.len() >= 4 {
+        let mut gaps: Vec<f32> = candidates
+            .windows(2)
+            .map(|w| w[1].start_ms.saturating_sub(w[0].start_ms) as f32)
+            .collect();
+        if median(&mut gaps) < 45_000.0 {
+            return true;
+        }
+    }
+    for i in 0..candidates.len() {
+        for j in (i + 1)..candidates.len() {
+            let dt = candidates[j].start_ms.saturating_sub(candidates[i].start_ms);
+            if (105_000..=195_000).contains(&dt) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn round_duration_score(dt_ms: u64, penalize_short_rounds: bool) -> Option<f32> {
     if !(MIN_ROUND_MS..=MAX_ROUND_MS).contains(&dt_ms) {
         return None;
     }
@@ -345,9 +369,13 @@ fn round_duration_score(dt_ms: u64) -> Option<f32> {
     } else if (45_000..105_000).contains(&dt_ms) || (195_001..=260_000).contains(&dt_ms) {
         3.0
     } else if (5_000..45_000).contains(&dt_ms) {
-        // Penalize circuit-timer intervals (e.g. 30s) so alternating 30s round+rest
-        // cycles cannot outscore genuine sparring rounds.
-        -8.0
+        if penalize_short_rounds {
+            // Penalize circuit-timer intervals (e.g. 30s) when competing against
+            // multi-buzzer circuit timers or standard sparring rounds.
+            -8.0
+        } else {
+            0.5
+        }
     } else {
         // 260..=300s remains admissible only with strong evidence, without bonus.
         0.0
@@ -427,6 +455,7 @@ fn solve_rounds_dp(
     motion_stats: Option<(f32, f32)>,
     duration_ms: u64,
     is_single_family: bool,
+    penalize_short_rounds: bool,
 ) -> Option<DpSolution> {
     let n = subset.len();
     if n == 0 {
@@ -519,7 +548,7 @@ fn solve_rounds_dp(
                 }
                 State::InRound(start_idx) => {
                     let dt = cand.start_ms.saturating_sub(subset[start_idx].start_ms);
-                    if let Some(cadence) = round_duration_score(dt) {
+                    if let Some(cadence) = round_duration_score(dt, penalize_short_rounds) {
                         update_best(
                             &mut next_layer,
                             n,
@@ -692,11 +721,18 @@ pub fn segment_rounds(
 
     let motion_stats = adaptive_motion_stats(motion_energy_1hz);
     let families = partition_harmonic_families(&ordered);
+    let penalize_short_rounds = should_penalize_short_rounds(&ordered);
     let mut best: Option<DpSolution> = None;
 
     for family in &families {
-        if let Some(sol) = solve_rounds_dp(family, motion_energy_1hz, motion_stats, duration_ms, true)
-        {
+        if let Some(sol) = solve_rounds_dp(
+            family,
+            motion_energy_1hz,
+            motion_stats,
+            duration_ms,
+            true,
+            penalize_short_rounds,
+        ) {
             if best
                 .as_ref()
                 .is_none_or(|cur| sol.selection_score > cur.selection_score)
@@ -708,9 +744,14 @@ pub fn segment_rounds(
 
     if families.len() > 1 {
         let filtered = filter_nonharmonic_outliers(&ordered);
-        if let Some(sol) =
-            solve_rounds_dp(&filtered, motion_energy_1hz, motion_stats, duration_ms, false)
-        {
+        if let Some(sol) = solve_rounds_dp(
+            &filtered,
+            motion_energy_1hz,
+            motion_stats,
+            duration_ms,
+            false,
+            penalize_short_rounds,
+        ) {
             if best
                 .as_ref()
                 .is_none_or(|cur| sol.selection_score > cur.selection_score)
