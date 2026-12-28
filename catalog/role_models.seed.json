@@ -1,0 +1,68 @@
+[
+  {
+    "id": "high_guard",
+    "boxer_name": "하이 가드 압박형 (검증 대기)",
+    "style_tags": ["pressure", "infighting", "orthodox", "high_guard"],
+    "skill_tags": ["guard_drop", "guard_keep", "high_guard", "defense"],
+    "youtube_video_id": "",
+    "title": "[시드] 하이 가드 유지 및 근접 방어 — Task 10 YouTube oEmbed 검증 예정",
+    "start_sec": 0,
+    "coaching_focus_ko": "펀치 직후 반대손을 광대뼈와 턱 옆으로 즉시 회수하고 팔꿈치를 갈비뼈에 붙여 근접 안면 노출을 줄입니다.",
+    "embed_allowed": false
+  },
+  {
+    "id": "jab_control",
+    "boxer_name": "잽 컨트롤 아웃복서형 (검증 대기)",
+    "style_tags": ["outboxer", "distance", "jab_control"],
+    "skill_tags": ["jab", "recoil_delay", "punch", "combo"],
+    "youtube_video_id": "",
+    "title": "[시드] 잽 리듬 및 회수 속도 제어 — Task 10 YouTube oEmbed 검증 예정",
+    "start_sec": 0,
+    "coaching_focus_ko": "어깨와 턱을 닫은 상태에서 잽을 빠르게 뻗고 직선으로 회수해 상대의 카운터 타이밍을 차단합니다.",
+    "embed_allowed": false
+  },
+  {
+    "id": "slip_counter",
+    "boxer_name": "슬립 카운터형 (검증 대기)",
+    "style_tags": ["counter", "head_movement", "slip_counter"],
+    "skill_tags": ["slip_weave", "slip", "weaving", "near_exchange"],
+    "youtube_video_id": "",
+    "title": "[시드] 슬립·위빙 회피 후 반격 전환 — Task 10 YouTube oEmbed 검증 예정",
+    "start_sec": 0,
+    "coaching_focus_ko": "상대 직선 공격에서 머리를 바깥쪽으로 짧게 빼고, 체중 이동과 동시에 짧은 카운터 연결을 연습합니다.",
+    "embed_allowed": false
+  },
+  {
+    "id": "pivot_angle",
+    "boxer_name": "피벗 앵글 전환형 (검증 대기)",
+    "style_tags": ["footwork", "angle", "pivot_angle"],
+    "skill_tags": ["corner_trapped", "ring_control", "center_control", "footwork"],
+    "youtube_video_id": "",
+    "title": "[시드] 로프·코너 탈출 측면 피벗 — Task 10 YouTube oEmbed 검증 예정",
+    "start_sec": 0,
+    "coaching_focus_ko": "코너에 몰릴 때 뒤로 직선 후퇴하지 않고 앞발을 축으로 측면 피벗을 돌아 링 중앙 주도권을 되찾습니다.",
+    "embed_allowed": false
+  },
+  {
+    "id": "body_shot",
+    "boxer_name": "바디 샷 압박형 (검증 대기)",
+    "style_tags": ["infighting", "pressure", "body_shot"],
+    "skill_tags": ["body", "near_exchange", "combo", "fatigue_drop"],
+    "youtube_video_id": "",
+    "title": "[시드] 레벨 체인지 바디 샷 연계 — Task 10 YouTube oEmbed 검증 예정",
+    "start_sec": 0,
+    "coaching_focus_ko": "무릎을 굽혀 시선과 중심을 낮춘 뒤 바디 훅을 꽂고, 반대손 가드를 유지하며 상단 콤비네이션으로 연결합니다.",
+    "embed_allowed": false
+  },
+  {
+    "id": "outboxer_footwork",
+    "boxer_name": "아웃복서 풋워크형 (검증 대기)",
+    "style_tags": ["outboxer", "footwork", "pacing", "outboxer_footwork"],
+    "skill_tags": ["ring_control", "center_control", "fatigue_drop", "jab"],
+    "youtube_video_id": "",
+    "title": "[시드] 거리 조절 스텝 및 체력 배분 — Task 10 YouTube oEmbed 검증 예정",
+    "start_sec": 0,
+    "coaching_focus_ko": "후반 라운드 체력 저하를 줄이기 위해 불필요한 상체 흔들림 대신 절제된 스텝으로 유효 사거리를 유지합니다.",
+    "embed_allowed": false
+  }
+]
