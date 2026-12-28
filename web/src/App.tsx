@@ -2,6 +2,8 @@ import { useCallback, useEffect, useState } from "react";
 import { listAiProviders } from "./api/client";
 import { CalendarPage } from "./pages/CalendarPage";
 import { UploadCalibratePage } from "./pages/UploadCalibratePage";
+import { AnalysisPage } from "./pages/AnalysisPage";
+import { SettingsPage } from "./pages/SettingsPage";
 
 type RouteState =
   | { view: "calendar" }
@@ -18,7 +20,11 @@ function parseLocation(pathname: string): RouteState {
   }
   const sessionMatch = pathname.match(/^\/sessions\/([^/]+)/);
   if (sessionMatch?.[1]) {
-    return { view: "analysis", sessionId: decodeURIComponent(sessionMatch[1]) };
+    try {
+      return { view: "analysis", sessionId: decodeURIComponent(sessionMatch[1]) };
+    } catch {
+      return { view: "calendar" };
+    }
   }
   return { view: "calendar" };
 }
@@ -67,6 +73,16 @@ export function App() {
     }
   }, []);
 
+  const refreshAiBadge = useCallback(() => {
+    listAiProviders()
+      .then((res) => {
+        setAiStatusLabel(formatAiBadge(res.configs, res.discovered));
+      })
+      .catch(() => {
+        // Keep current fallback label while server is offline during dev
+      });
+  }, []);
+
   useEffect(() => {
     const handlePop = () => {
       setRoute(parseLocation(window.location.pathname));
@@ -76,19 +92,8 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    let active = true;
-    listAiProviders()
-      .then((res) => {
-        if (!active) return;
-        setAiStatusLabel(formatAiBadge(res.configs, res.discovered));
-      })
-      .catch(() => {
-        // Keep default fallback label while server is offline during dev
-      });
-    return () => {
-      active = false;
-    };
-  }, []);
+    refreshAiBadge();
+  }, [refreshAiBadge]);
 
   const openSession = useCallback(
     (sessionId: string) => {
@@ -159,51 +164,17 @@ export function App() {
         ) : route.view === "upload" ? (
           <UploadCalibratePage onOpenSession={openSession} />
         ) : route.view === "analysis" ? (
-          <div className="page-container">
-            <section className="panel-card placeholder-card">
-              <h1 className="page-title">세션 분석 뷰어</h1>
-              <p className="page-subtitle">
-                선택된 세션: <code>{route.sessionId}</code>
-              </p>
-              <p className="muted-text">
-                스켈레톤 오버레이 영상 플레이어, 라운드/코너 보정, 홍·청 대칭 AI 코칭 리포트 및 롤모델 영상 패널은 다음 단계(Task 12)에서 연결됩니다.
-              </p>
-              <div className="panel-footer-actions">
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  onClick={() => navigate({ view: "calendar" })}
-                >
-                  캘린더로 돌아가기
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={() => navigate({ view: "upload" })}
-                >
-                  새 영상 업로드
-                </button>
-              </div>
-            </section>
-          </div>
+          <AnalysisPage
+            sessionId={route.sessionId}
+            onBackToCalendar={() => navigate({ view: "calendar" })}
+            onNavigateSettings={() => navigate({ view: "settings" })}
+          />
         ) : (
-          <div className="page-container">
-            <section className="panel-card placeholder-card">
-              <h1 className="page-title">AI 코치 및 런타임 설정</h1>
-              <p className="muted-text">
-                Ollama/llama-server/클라우드 API 제공자 설정 및 ONNX/Gemma 모델 다운로드 매니저는 다음 단계(Task 12)에서 연결됩니다.
-              </p>
-              <div className="panel-footer-actions">
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  onClick={() => navigate({ view: "calendar" })}
-                >
-                  캘린더로 돌아가기
-                </button>
-              </div>
-            </section>
-          </div>
+          <SettingsPage
+            onBackToCalendar={() => navigate({ view: "calendar" })}
+            onOpenSession={openSession}
+            onAiConfigChanged={refreshAiBadge}
+          />
         )}
       </main>
     </div>
