@@ -897,10 +897,15 @@ code {
   border-radius: var(--radius-md);
   overflow: hidden;
   background: #0e1524;
+  display: flex;
+  justify-content: center;
+  align-items: center;
 }
 
 .calibration-svg {
-  width: 100%;
+  width: auto;
+  max-width: 100%;
+  max-height: 520px;
   height: auto;
   display: block;
   user-select: none;
@@ -1087,3 +1092,54 @@ code {
     grid-template-columns: 1fr;
   }
 }
+
+.toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  flex-wrap: wrap;
+}
+
+.view-toggle {
+  display: inline-flex;
+  gap: 0.25rem;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 0.2rem;
+}
+
+.week-heading {
+  min-width: 220px;
+}
+
+.calendar-week-cell {
+  min-height: 82px;
+}
+
+.week-empty-label {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}
+
+.dirty-upload-guard {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  padding: 0.9rem 1rem;
+  margin-bottom: 1rem;
+  border-radius: var(--radius-md);
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.5);
+  color: #fef3c7;
+}
+
+.dirty-upload-guard p {
+  margin: 0;
+  color: #fde68a;
+}
+
+.dirty-upload-guard .form-row-inline {
+  margin-bottom: 0;
+}
+

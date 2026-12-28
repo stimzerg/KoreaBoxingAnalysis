@@ -28,8 +28,8 @@ const existingPresets: RingPresetRow[] = [
         { x: 0.94, y: 0.88 },
         { x: 0.06, y: 0.88 },
       ],
-      width_m: 5.5,
-      height_m: 5.5,
+      width_m: 6.1,
+      height_m: 5.8,
       red_post: { x: 0.12, y: 0.25 },
       blue_post: { x: 0.94, y: 0.88 },
     },
@@ -163,8 +163,9 @@ describe("UploadCalibratePage", () => {
 
     await screen.findByText("A관 중앙링");
 
-    // Drag topLeft handle on SVG canvas
+    // Drag topLeft handle on SVG canvas (default 16:9 viewBox 1600x900)
     const svg = screen.getByTestId("ring-calibration-svg");
+    expect(svg).toHaveAttribute("viewBox", "0 0 1600 900");
     Object.defineProperty(svg, "getBoundingClientRect", {
       value: () => ({ left: 0, top: 0, width: 1000, height: 500, right: 1000, bottom: 500 }),
     });
@@ -173,9 +174,11 @@ describe("UploadCalibratePage", () => {
     fireEvent.pointerMove(svg, { clientX: 200, clientY: 100, pointerId: 1 });
     fireEvent.pointerUp(svg, { clientX: 200, clientY: 100, pointerId: 1 });
 
-    // Select red post tool and click canvas
+    // Select red post and blue post tools
     await user.click(screen.getByRole("button", { name: "홍 기둥 지정" }));
     fireEvent.click(svg, { clientX: 220, clientY: 110 });
+    await user.click(screen.getByRole("button", { name: "청 기둥 지정" }));
+    fireEvent.click(svg, { clientX: 880, clientY: 420 });
 
     // Save preset
     const presetNameInput = screen.getByLabelText("프리셋 이름");
@@ -189,12 +192,15 @@ describe("UploadCalibratePage", () => {
     const savedCalib = savedPresetBody!.calibration as {
       corners: Array<{ x: number; y: number }>;
       red_post: { x: number; y: number };
+      blue_post: { x: number; y: number };
     };
     expect(savedPresetBody!.name).toBe("B관 메인링");
     expect(savedCalib.corners[0]!.x).toBeCloseTo(0.2, 2);
     expect(savedCalib.corners[0]!.y).toBeCloseTo(0.2, 2);
     expect(savedCalib.red_post.x).toBeCloseTo(0.22, 2);
     expect(savedCalib.red_post.y).toBeCloseTo(0.22, 2);
+    expect(savedCalib.blue_post.x).toBeCloseTo(0.88, 2);
+    expect(savedCalib.blue_post.y).toBeCloseTo(0.84, 2);
 
     // Register via local path leaving names blank (defaults: 홍프로 / 청프로)
     const pathInput = screen.getByLabelText("영상 파일 경로");
@@ -220,7 +226,196 @@ describe("UploadCalibratePage", () => {
     expect(await screen.findByText("대기열 등록")).toBeInTheDocument();
   });
 
-  it("uploads video file via drag-and-drop multipart POST /api/sessions/upload", async () => {
+  it("applies preset coordinates, updates preset via PATCH, and validates ring dimensions", async () => {
+    let patchedUrl = "";
+    let patchedBody: Record<string, unknown> | null = null;
+    let createSessionCalls = 0;
+    let createPresetCalls = 0;
+
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url === "/api/ring-presets" && method === "GET") {
+        return new Response(JSON.stringify(existingPresets), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url === "/api/ring-presets/preset-a" && method === "PATCH") {
+        patchedUrl = url;
+        patchedBody = JSON.parse(String(init?.body));
+        return new Response(
+          JSON.stringify({
+            ...existingPresets[0]!,
+            name: String(patchedBody?.name ?? existingPresets[0]!.name),
+            calibration: patchedBody?.calibration,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url === "/api/ring-presets" && method === "POST") {
+        createPresetCalls += 1;
+      }
+      if (url === "/api/sessions" && method === "POST") {
+        createSessionCalls += 1;
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    const user = userEvent.setup();
+    render(<UploadCalibratePage />);
+
+    await screen.findByText("A관 중앙링");
+    await user.selectOptions(screen.getByLabelText("링 프리셋 불러오기"), "preset-a");
+
+    // Verify stored preset values loaded
+    expect(screen.getByLabelText("프리셋 이름")).toHaveValue("A관 중앙링");
+    expect(screen.getByLabelText("링 가로 (m)")).toHaveValue(6.1);
+    expect(screen.getByLabelText("링 세로 (m)")).toHaveValue(5.8);
+    expect(screen.getAllByText("(0.12, 0.25)")).toHaveLength(2);
+
+    // Clear width_m -> validation blocks preset save & session register
+    const widthInput = screen.getByLabelText("링 가로 (m)");
+    await user.clear(widthInput);
+    await user.click(screen.getByRole("button", { name: "새 프리셋 저장" }));
+    expect(
+      await screen.findAllByText(/링 가로·세로 길이를 모두 입력해 주세요/),
+    ).not.toHaveLength(0);
+    expect(createPresetCalls).toBe(0);
+
+    await user.type(screen.getByLabelText("영상 파일 경로"), "/videos/check.mp4");
+    await user.click(screen.getByRole("button", { name: "경로로 세션 등록" }));
+    expect(createSessionCalls).toBe(0);
+
+    // Out-of-range 0 also blocked
+    await user.type(widthInput, "0");
+    await user.click(screen.getByRole("button", { name: "선택 프리셋 업데이트" }));
+    expect(
+      await screen.findAllByText(/2m 이상 12m 이하/),
+    ).not.toHaveLength(0);
+    expect(patchedUrl).toBe("");
+
+    // Valid dimension allows PATCH /api/ring-presets/preset-a
+    await user.clear(widthInput);
+    await user.type(widthInput, "6.5");
+    await user.click(screen.getByRole("button", { name: "선택 프리셋 업데이트" }));
+
+    await waitFor(() => {
+      expect(patchedUrl).toBe("/api/ring-presets/preset-a");
+    });
+    expect((patchedBody!.calibration as { width_m: number }).width_m).toBeCloseTo(6.5, 2);
+  });
+
+  it("guards multipart upload when calibration is dirty and supports save-then-upload and ignore-and-upload", async () => {
+    const uploadForms: FormData[] = [];
+    let presetCreated = false;
+
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url === "/api/ring-presets" && method === "GET") {
+        return new Response(JSON.stringify(existingPresets), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url === "/api/ring-presets" && method === "POST") {
+        presetCreated = true;
+        const body = JSON.parse(String(init?.body));
+        return new Response(
+          JSON.stringify({
+            id: "preset-saved",
+            tenant_id: "local",
+            name: String(body.name),
+            calibration: body.calibration,
+            roi_polygon_json: null,
+            timer_fingerprint_blob: null,
+            created_at: "2026-12-28T00:00:00Z",
+            updated_at: "2026-12-28T00:00:00Z",
+          }),
+          { status: 201, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url === "/api/sessions/upload" && method === "POST") {
+        uploadForms.push(init!.body as FormData);
+        return new Response(
+          JSON.stringify({
+            id: "sess-upload",
+            tenant_id: "local",
+            owner_user_id: null,
+            video_path: "/data/videos/drop.mp4",
+            proxy_path: null,
+            video_hash: null,
+            recorded_date: "2026-12-28",
+            date_source: "Filename",
+            duration_ms: 0,
+            fps: 0,
+            width: 0,
+            height: 0,
+            red_profile_id: null,
+            blue_profile_id: null,
+            red_display_name: "홍프로",
+            blue_display_name: "청프로",
+            primary_corner: null,
+            ring_preset_id: null,
+            calibration_json: null,
+            pose_cache_path: null,
+            pose_model_id: null,
+            status: "registered",
+            created_at: "2026-12-28T10:00:00Z",
+          }),
+          { status: 201, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    const user = userEvent.setup();
+    render(<UploadCalibratePage />);
+    await screen.findByText("A관 중앙링");
+
+    // Make calibration dirty
+    const svg = screen.getByTestId("ring-calibration-svg");
+    Object.defineProperty(svg, "getBoundingClientRect", {
+      value: () => ({ left: 0, top: 0, width: 1600, height: 900, right: 1600, bottom: 900 }),
+    });
+    await user.click(screen.getByRole("button", { name: "홍 기둥 지정" }));
+    fireEvent.click(svg, { clientX: 320, clientY: 270 });
+
+    const file = new File(["video-bytes"], "dirty_drop.mp4", { type: "video/mp4" });
+    fireEvent.drop(screen.getByTestId("upload-dropzone"), {
+      dataTransfer: { files: [file] },
+    });
+
+    // Immediate upload must be blocked with guard alert
+    expect(await screen.findByTestId("dirty-upload-guard")).toBeInTheDocument();
+    expect(uploadForms).toHaveLength(0);
+
+    // Save preset first then upload
+    await user.type(screen.getByLabelText("저장할 프리셋 이름"), "신규링");
+    await user.click(screen.getByRole("button", { name: "프리셋으로 먼저 저장 후 업로드" }));
+
+    await waitFor(() => {
+      expect(presetCreated).toBe(true);
+      expect(uploadForms).toHaveLength(1);
+    });
+    expect(uploadForms[0]!.get("ring_preset_id")).toBe("preset-saved");
+
+    // Dirty again -> ignore and upload proceeds immediately
+    await user.click(screen.getByRole("button", { name: "청 기둥 지정" }));
+    fireEvent.click(svg, { clientX: 1200, clientY: 700 });
+    const file2 = new File(["bytes-2"], "ignore_drop.mp4", { type: "video/mp4" });
+    fireEvent.drop(screen.getByTestId("upload-dropzone"), {
+      dataTransfer: { files: [file2] },
+    });
+    expect(await screen.findByTestId("dirty-upload-guard")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "현재 프리셋 무시하고 업로드" }));
+    await waitFor(() => {
+      expect(uploadForms).toHaveLength(2);
+    });
+  });
+
+  it("uploads video file via drag-and-drop multipart POST /api/sessions/upload when clean", async () => {
     let uploadedForm: FormData | null = null;
     fetchMock.mockImplementation(async (input, init) => {
       const url = String(input);
@@ -272,11 +467,8 @@ describe("UploadCalibratePage", () => {
     await user.selectOptions(screen.getByLabelText("주요 분석 코너"), "Red");
 
     const file = new File(["video-bytes"], "2026-12-28_drop.mp4", { type: "video/mp4" });
-    const dropzone = screen.getByTestId("upload-dropzone");
-    fireEvent.drop(dropzone, {
-      dataTransfer: {
-        files: [file],
-      },
+    fireEvent.drop(screen.getByTestId("upload-dropzone"), {
+      dataTransfer: { files: [file] },
     });
 
     await waitFor(() => {
@@ -287,5 +479,55 @@ describe("UploadCalibratePage", () => {
     expect(uploadedForm!.get("primary_corner")).toBe("Red");
     expect(uploadedForm!.get("blue_display_name")).toBeNull();
     expect(await screen.findByText(/업로드 완료/)).toBeInTheDocument();
+  });
+
+  it("updates SVG viewBox to loaded reference image natural dimensions without slice cropping", async () => {
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+    const origImage = globalThis.Image;
+
+    URL.createObjectURL = vi.fn(() => "blob:mock-portrait");
+    URL.revokeObjectURL = vi.fn();
+    class MockImage {
+      naturalWidth = 1080;
+      naturalHeight = 1920;
+      onload: (() => void) | null = null;
+      set src(_val: string) {
+        queueMicrotask(() => this.onload?.());
+      }
+    }
+    globalThis.Image = MockImage as unknown as typeof Image;
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify(existingPresets), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+
+    try {
+      const user = userEvent.setup();
+      const { unmount } = render(<UploadCalibratePage />);
+      await screen.findByText("A관 중앙링");
+
+      const frameInput = screen.getByLabelText(/대표 프레임 이미지 불러오기/);
+      const imgFile = new File(["png"], "portrait_frame.png", { type: "image/png" });
+      await user.upload(frameInput, imgFile);
+
+      const svg = screen.getByTestId("ring-calibration-svg");
+      await waitFor(() => {
+        expect(svg).toHaveAttribute("viewBox", "0 0 1080 1920");
+      });
+      const svgImage = svg.querySelector("image");
+      expect(svgImage).not.toBeNull();
+      expect(svgImage).toHaveAttribute("preserveAspectRatio", "none");
+      expect(svgImage).toHaveAttribute("width", "1080");
+      expect(svgImage).toHaveAttribute("height", "1920");
+      unmount();
+    } finally {
+      URL.createObjectURL = origCreateObjectURL;
+      URL.revokeObjectURL = origRevokeObjectURL;
+      globalThis.Image = origImage;
+    }
   });
 });

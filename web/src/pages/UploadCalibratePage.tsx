@@ -1,4 +1,12 @@
-import { type ChangeEvent, type DragEvent, type PointerEvent, type MouseEvent, useEffect, useRef, useState } from "react";
+import {
+  type ChangeEvent,
+  type DragEvent,
+  type MouseEvent,
+  type PointerEvent,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import {
   analyzeSession,
   ApiClientError,
@@ -28,8 +36,14 @@ export interface UploadCalibratePageProps {
 
 type ToolMode = "drag" | "sequentialCorners" | "redPost" | "bluePost";
 
-const SVG_WIDTH = 1000;
-const SVG_HEIGHT = 500;
+interface FrameSize {
+  width: number;
+  height: number;
+}
+
+const DEFAULT_FRAME_SIZE: FrameSize = { width: 1600, height: 900 };
+const MIN_RING_DIM_M = 2;
+const MAX_RING_DIM_M = 12;
 const CORNER_LABELS = ["좌상 (TL)", "우상 (TR)", "우하 (BR)", "좌하 (BL)"] as const;
 
 const DEFAULT_CALIBRATION: RingCalibration = {
@@ -64,19 +78,80 @@ function clamp01(val: number): number {
   return Math.round(Math.max(0, Math.min(1, val)) * 10000) / 10000;
 }
 
+function validateRingDimensions(
+  widthRaw: string,
+  heightRaw: string,
+): { ok: true; width_m: number; height_m: number } | { ok: false; error: string } {
+  const wt = widthRaw.trim();
+  const ht = heightRaw.trim();
+  if (!wt || !ht) {
+    return {
+      ok: false,
+      error: "링 가로·세로 길이를 모두 입력해 주세요 (2m ~ 12m).",
+    };
+  }
+  const w = Number(wt);
+  const h = Number(ht);
+  if (!Number.isFinite(w) || !Number.isFinite(h)) {
+    return {
+      ok: false,
+      error: "링 가로·세로 길이는 올바른 숫자여야 합니다.",
+    };
+  }
+  if (
+    w < MIN_RING_DIM_M ||
+    w > MAX_RING_DIM_M ||
+    h < MIN_RING_DIM_M ||
+    h > MAX_RING_DIM_M
+  ) {
+    return {
+      ok: false,
+      error: `링 가로·세로 길이는 ${MIN_RING_DIM_M}m 이상 ${MAX_RING_DIM_M}m 이하로 입력해 주세요.`,
+    };
+  }
+  return { ok: true, width_m: w, height_m: h };
+}
+
 function toNormalizedPoint(
   clientX: number,
   clientY: number,
   svgEl: SVGSVGElement,
+  frameSize: FrameSize,
 ): Point2D {
+  const safeX = Number.isFinite(clientX) ? clientX : 0;
+  const safeY = Number.isFinite(clientY) ? clientY : 0;
+
+  if (
+    typeof svgEl.getScreenCTM === "function" &&
+    typeof svgEl.createSVGPoint === "function"
+  ) {
+    const ctm = svgEl.getScreenCTM();
+    if (ctm && ctm.a !== 0 && ctm.d !== 0) {
+      try {
+        const pt = svgEl.createSVGPoint();
+        pt.x = safeX;
+        pt.y = safeY;
+        const local = pt.matrixTransform(ctm.inverse());
+        if (Number.isFinite(local.x) && Number.isFinite(local.y)) {
+          return {
+            x: clamp01(local.x / frameSize.width),
+            y: clamp01(local.y / frameSize.height),
+          };
+        }
+      } catch {
+        // Fall back to bounding rect math
+      }
+    }
+  }
+
   const rect = svgEl.getBoundingClientRect();
-  const w = rect.width || SVG_WIDTH;
-  const h = rect.height || SVG_HEIGHT;
-  const safeX = Number.isFinite(clientX) ? clientX : rect.left;
-  const safeY = Number.isFinite(clientY) ? clientY : rect.top;
+  const w = rect.width || frameSize.width;
+  const h = rect.height || frameSize.height;
+  const xInput = Number.isFinite(clientX) ? clientX : rect.left;
+  const yInput = Number.isFinite(clientY) ? clientY : rect.top;
   return {
-    x: clamp01((safeX - rect.left) / w),
-    y: clamp01((safeY - rect.top) / h),
+    x: clamp01((xInput - rect.left) / w),
+    y: clamp01((yInput - rect.top) / h),
   };
 }
 
@@ -95,13 +170,18 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
   const [calibration, setCalibration] = useState<RingCalibration>(() =>
     cloneCalibration(DEFAULT_CALIBRATION),
   );
+  const [widthInput, setWidthInput] = useState(String(DEFAULT_CALIBRATION.width_m));
+  const [heightInput, setHeightInput] = useState(String(DEFAULT_CALIBRATION.height_m));
+  const [dimError, setDimError] = useState<string | null>(null);
   const [calibrationDirty, setCalibrationDirty] = useState(false);
 
   const [toolMode, setToolMode] = useState<ToolMode>("drag");
   const [nextCornerIdx, setNextCornerIdx] = useState(0);
   const [draggingIdx, setDraggingIdx] = useState<number | null>(null);
   const [framePreviewUrl, setFramePreviewUrl] = useState<string | null>(null);
+  const [frameSize, setFrameSize] = useState<FrameSize>(DEFAULT_FRAME_SIZE);
   const [isDragOver, setIsDragOver] = useState(false);
+  const [pendingUploadFile, setPendingUploadFile] = useState<File | null>(null);
 
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -113,6 +193,7 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
 
   const svgRef = useRef<SVGSVGElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const activePreviewUrlRef = useRef<string | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -130,12 +211,28 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
   }, []);
 
   useEffect(() => {
+    activePreviewUrlRef.current = framePreviewUrl;
     return () => {
-      if (framePreviewUrl) {
+      if (framePreviewUrl && typeof URL.revokeObjectURL === "function") {
         URL.revokeObjectURL(framePreviewUrl);
       }
     };
   }, [framePreviewUrl]);
+
+  const resolveValidatedCalibration = (): RingCalibration | null => {
+    const dimResult = validateRingDimensions(widthInput, heightInput);
+    if (!dimResult.ok) {
+      setDimError(dimResult.error);
+      setError(dimResult.error);
+      return null;
+    }
+    setDimError(null);
+    return {
+      ...cloneCalibration(calibration),
+      width_m: dimResult.width_m,
+      height_m: dimResult.height_m,
+    };
+  };
 
   const handleNativePick = async () => {
     setError(null);
@@ -162,7 +259,7 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
     }
   };
 
-  const handleUploadFile = async (file: File) => {
+  const performUpload = async (file: File, presetIdOverride?: string) => {
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -173,12 +270,16 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
         blue_display_name: blueName.trim() || undefined,
         red_profile_id: redProfileId.trim() || undefined,
         blue_profile_id: blueProfileId.trim() || undefined,
-        ring_preset_id: selectedPresetId || undefined,
+        ring_preset_id:
+          presetIdOverride !== undefined
+            ? presetIdOverride || undefined
+            : selectedPresetId || undefined,
         recorded_date: recordedDate.trim() || undefined,
         primary_corner: primaryCorner || undefined,
       });
       setRegisteredSession(session);
       setActiveJob(null);
+      setPendingUploadFile(null);
       setNotice(`업로드 완료: ${file.name}`);
     } catch (err) {
       if (err instanceof ApiClientError) {
@@ -187,6 +288,67 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
         setError("영상 업로드 중 오류가 발생했습니다.");
       }
     } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUploadFile = async (
+    file: File,
+    options?: { ignoreDirty?: boolean },
+  ) => {
+    if (calibrationDirty && !options?.ignoreDirty) {
+      setPendingUploadFile(file);
+      setError(null);
+      setNotice(
+        "저장되지 않은 링 캘리브레이션 변경사항이 있습니다. 아래 안내에서 프리셋으로 저장 후 업로드하거나 변경사항을 무시하고 업로드를 진행해 주세요.",
+      );
+      return;
+    }
+    await performUpload(file);
+  };
+
+  const handleSavePresetAndUpload = async () => {
+    if (!pendingUploadFile) return;
+    const validCalib = resolveValidatedCalibration();
+    if (!validCalib) return;
+
+    const trimmedName = presetName.trim();
+    if (!trimmedName) {
+      setError("저장할 프리셋 이름을 입력해 주세요.");
+      return;
+    }
+
+    setBusy(true);
+    setError(null);
+    try {
+      const saved = selectedPresetId
+        ? await patchRingPresetById(selectedPresetId, {
+            name: trimmedName,
+            calibration: validCalib,
+          })
+        : await createRingPreset({
+            name: trimmedName,
+            calibration: validCalib,
+          });
+      setPresets((prev) => {
+        const exists = prev.some((p) => p.id === saved.id);
+        return exists
+          ? prev.map((p) => (p.id === saved.id ? saved : p))
+          : [...prev, saved];
+      });
+      setSelectedPresetId(saved.id);
+      setPresetName(saved.name);
+      setCalibration(cloneCalibration(saved.calibration));
+      setWidthInput(String(saved.calibration.width_m));
+      setHeightInput(String(saved.calibration.height_m));
+      setCalibrationDirty(false);
+      await performUpload(pendingUploadFile, saved.id);
+    } catch (err) {
+      if (err instanceof ApiClientError) {
+        setError(`프리셋 저장 실패 (${err.code}): ${err.message}`);
+      } else {
+        setError("프리셋 저장 중 오류가 발생했습니다.");
+      }
       setBusy(false);
     }
   };
@@ -214,6 +376,9 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
       setError("영상 파일 경로를 입력하거나 업로드해 주세요.");
       return;
     }
+    const validCalib = resolveValidatedCalibration();
+    if (!validCalib) return;
+
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -226,12 +391,14 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
         blue_profile_id: blueProfileId.trim() || undefined,
         primary_corner: primaryCorner || undefined,
         ring_preset_id: selectedPresetId || undefined,
-        calibration: cloneCalibration(calibration),
+        calibration: validCalib,
         recorded_date: recordedDate.trim() || undefined,
       });
       setRegisteredSession(session);
       setActiveJob(null);
-      setNotice(`세션 등록 완료: ${session.red_display_name} vs ${session.blue_display_name}`);
+      setNotice(
+        `세션 등록 완료: ${session.red_display_name} vs ${session.blue_display_name}`,
+      );
     } catch (err) {
       if (err instanceof ApiClientError) {
         setError(`세션 등록 실패 (${err.code}): ${err.message}`);
@@ -267,12 +434,18 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
     if (found) {
       setPresetName(found.name);
       setCalibration(cloneCalibration(found.calibration));
+      setWidthInput(String(found.calibration.width_m));
+      setHeightInput(String(found.calibration.height_m));
+      setDimError(null);
       setCalibrationDirty(false);
       setNotice(`프리셋 적용: ${found.name}`);
     }
   };
 
   const handleSaveNewPreset = async () => {
+    const validCalib = resolveValidatedCalibration();
+    if (!validCalib) return;
+
     const trimmedName = presetName.trim();
     if (!trimmedName) {
       setError("저장할 프리셋 이름을 입력해 주세요.");
@@ -283,11 +456,14 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
     try {
       const saved = await createRingPreset({
         name: trimmedName,
-        calibration: cloneCalibration(calibration),
+        calibration: validCalib,
       });
       setPresets((prev) => [...prev.filter((p) => p.id !== saved.id), saved]);
       setSelectedPresetId(saved.id);
       setPresetName(saved.name);
+      setCalibration(cloneCalibration(saved.calibration));
+      setWidthInput(String(saved.calibration.width_m));
+      setHeightInput(String(saved.calibration.height_m));
       setCalibrationDirty(false);
       setNotice(`새 프리셋 '${saved.name}' 저장 완료`);
     } catch (err) {
@@ -306,15 +482,21 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
       setError("수정할 프리셋을 먼저 선택해 주세요.");
       return;
     }
+    const validCalib = resolveValidatedCalibration();
+    if (!validCalib) return;
+
     setBusy(true);
     setError(null);
     try {
       const updated = await patchRingPresetById(selectedPresetId, {
         name: presetName.trim() || undefined,
-        calibration: cloneCalibration(calibration),
+        calibration: validCalib,
       });
       setPresets((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
       setPresetName(updated.name);
+      setCalibration(cloneCalibration(updated.calibration));
+      setWidthInput(String(updated.calibration.width_m));
+      setHeightInput(String(updated.calibration.height_m));
       setCalibrationDirty(false);
       setNotice(`프리셋 '${updated.name}' 수정 완료`);
     } catch (err) {
@@ -331,11 +513,40 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
   const handleFrameImageChange = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (framePreviewUrl) {
-      URL.revokeObjectURL(framePreviewUrl);
-    }
-    setFramePreviewUrl(URL.createObjectURL(file));
+    const nextUrl = URL.createObjectURL(file);
+    activePreviewUrlRef.current = nextUrl;
+    setFramePreviewUrl(nextUrl);
+
+    const probeImg = new Image();
+    probeImg.onload = () => {
+      if (
+        activePreviewUrlRef.current === nextUrl &&
+        probeImg.naturalWidth > 0 &&
+        probeImg.naturalHeight > 0
+      ) {
+        setFrameSize({
+          width: probeImg.naturalWidth,
+          height: probeImg.naturalHeight,
+        });
+      }
+    };
+    probeImg.src = nextUrl;
     e.target.value = "";
+  };
+
+  const handleSvgImageLoad = (e: React.SyntheticEvent<SVGImageElement>) => {
+    const target = e.currentTarget as SVGImageElement & {
+      naturalWidth?: number;
+      naturalHeight?: number;
+    };
+    if (
+      target.naturalWidth &&
+      target.naturalHeight &&
+      target.naturalWidth > 0 &&
+      target.naturalHeight > 0
+    ) {
+      setFrameSize({ width: target.naturalWidth, height: target.naturalHeight });
+    }
   };
 
   const updateCorner = (idx: number, pt: Point2D) => {
@@ -370,7 +581,10 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
 
   const handleSvgPointerMove = (e: PointerEvent<SVGSVGElement>) => {
     if (draggingIdx === null || !svgRef.current) return;
-    updateCorner(draggingIdx, toNormalizedPoint(e.clientX, e.clientY, svgRef.current));
+    updateCorner(
+      draggingIdx,
+      toNormalizedPoint(e.clientX, e.clientY, svgRef.current, frameSize),
+    );
   };
 
   const handleSvgPointerUp = () => {
@@ -379,7 +593,7 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
 
   const handleSvgClick = (e: MouseEvent<SVGSVGElement>) => {
     if (!svgRef.current || draggingIdx !== null) return;
-    const pt = toNormalizedPoint(e.clientX, e.clientY, svgRef.current);
+    const pt = toNormalizedPoint(e.clientX, e.clientY, svgRef.current, frameSize);
     if (toolMode === "redPost") {
       setCalibration((prev) => ({ ...prev, red_post: pt }));
       setCalibrationDirty(true);
@@ -399,8 +613,11 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
     }
   };
 
+  const svgW = frameSize.width;
+  const svgH = frameSize.height;
+  const unitScale = Math.max(svgW, svgH) / 1000;
   const polygonPoints = calibration.corners
-    .map((p) => `${p.x * SVG_WIDTH},${p.y * SVG_HEIGHT}`)
+    .map((p) => `${p.x * svgW},${p.y * svgH}`)
     .join(" ");
 
   return (
@@ -470,10 +687,62 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
             <span className="muted-text">MP4, MOV, MKV, AVI, WebM 지원</span>
             {calibrationDirty ? (
               <span className="dropzone-hint">
-                수정된 링 좌표를 업로드에 적용하려면 먼저 우측에서 프리셋으로 저장·선택하세요.
+                수정된 링 좌표가 아직 저장되지 않았습니다. 업로드 시 프리셋 저장 확인 안내가 표시됩니다.
               </span>
             ) : null}
           </div>
+
+          {pendingUploadFile ? (
+            <div
+              className="dirty-upload-guard"
+              role="alert"
+              data-testid="dirty-upload-guard"
+            >
+              <strong>
+                미저장 링 캘리브레이션 감지 ({pendingUploadFile.name})
+              </strong>
+              <p className="muted-text">
+                멀티파트 업로드는 저장된 프리셋 ID(<code>ring_preset_id</code>)만 전달합니다.
+                변경된 4코너·기둥 좌표를 보존하려면 먼저 프리셋으로 저장하세요.
+              </p>
+              <div className="field-group">
+                <label htmlFor="guard-preset-name">저장할 프리셋 이름</label>
+                <input
+                  id="guard-preset-name"
+                  type="text"
+                  value={presetName}
+                  onChange={(e) => setPresetName(e.target.value)}
+                  placeholder="예: B관 스파링링"
+                />
+              </div>
+              <div className="form-row-inline">
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={handleSavePresetAndUpload}
+                  disabled={busy}
+                >
+                  프리셋으로 먼저 저장 후 업로드
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => void handleUploadFile(pendingUploadFile, { ignoreDirty: true })}
+                  disabled={busy}
+                >
+                  현재 프리셋 무시하고 업로드
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => setPendingUploadFile(null)}
+                  disabled={busy}
+                >
+                  취소
+                </button>
+              </div>
+            </div>
+          ) : null}
 
           <div className="field-grid">
             <div className="field-group field-full">
@@ -752,7 +1021,9 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
               ref={svgRef}
               data-testid="ring-calibration-svg"
               className={`calibration-svg mode-${toolMode}`}
-              viewBox={`0 0 ${SVG_WIDTH} ${SVG_HEIGHT}`}
+              viewBox={`0 0 ${svgW} ${svgH}`}
+              preserveAspectRatio="xMidYMid meet"
+              style={{ aspectRatio: `${svgW} / ${svgH}` }}
               onPointerMove={handleSvgPointerMove}
               onPointerUp={handleSvgPointerUp}
               onPointerLeave={handleSvgPointerUp}
@@ -764,41 +1035,44 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
                   href={framePreviewUrl}
                   x="0"
                   y="0"
-                  width={SVG_WIDTH}
-                  height={SVG_HEIGHT}
-                  preserveAspectRatio="xMidYMid slice"
+                  width={svgW}
+                  height={svgH}
+                  preserveAspectRatio="none"
+                  onLoad={handleSvgImageLoad}
                 />
               ) : (
                 <g className="ring-backdrop">
-                  <rect x="0" y="0" width={SVG_WIDTH} height={SVG_HEIGHT} fill="#0e1524" />
-                  {[1, 2, 3, 4].map((i) => (
+                  <rect x="0" y="0" width={svgW} height={svgH} fill="#0e1524" />
+                  {[1, 2, 3, 4, 5].map((i) => (
                     <line
                       key={`h-${i}`}
                       x1="0"
-                      y1={i * 100}
-                      x2={SVG_WIDTH}
-                      y2={i * 100}
+                      y1={(svgH / 6) * i}
+                      x2={svgW}
+                      y2={(svgH / 6) * i}
                       stroke="#1f2c44"
-                      strokeDasharray="6 6"
+                      strokeWidth={unitScale}
+                      strokeDasharray={`${6 * unitScale} ${6 * unitScale}`}
                     />
                   ))}
                   {[1, 2, 3, 4, 5, 6, 7, 8, 9].map((i) => (
                     <line
                       key={`v-${i}`}
-                      x1={i * 100}
+                      x1={(svgW / 10) * i}
                       y1="0"
-                      x2={i * 100}
-                      y2={SVG_HEIGHT}
+                      x2={(svgW / 10) * i}
+                      y2={svgH}
                       stroke="#1f2c44"
-                      strokeDasharray="6 6"
+                      strokeWidth={unitScale}
+                      strokeDasharray={`${6 * unitScale} ${6 * unitScale}`}
                     />
                   ))}
                   <text
-                    x={SVG_WIDTH / 2}
-                    y={SVG_HEIGHT / 2}
+                    x={svgW / 2}
+                    y={svgH / 2}
                     textAnchor="middle"
                     fill="#64748b"
-                    fontSize="18"
+                    fontSize={18 * unitScale}
                   >
                     링 바닥 4코너 가이드 (대표 프레임을 불러오거나 좌표를 직접 보정)
                   </text>
@@ -809,26 +1083,26 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
                 points={polygonPoints}
                 fill="rgba(59, 130, 246, 0.14)"
                 stroke="#f8fafc"
-                strokeWidth="2.5"
-                strokeDasharray="8 5"
+                strokeWidth={2.5 * unitScale}
+                strokeDasharray={`${8 * unitScale} ${5 * unitScale}`}
               />
 
               {/* Red & Blue corner post markers */}
               <g data-testid="red-post-marker" className="post-marker">
                 <circle
-                  cx={calibration.red_post.x * SVG_WIDTH}
-                  cy={calibration.red_post.y * SVG_HEIGHT}
-                  r="14"
+                  cx={calibration.red_post.x * svgW}
+                  cy={calibration.red_post.y * svgH}
+                  r={14 * unitScale}
                   fill="rgba(239, 68, 68, 0.35)"
                   stroke="#ef4444"
-                  strokeWidth="3"
+                  strokeWidth={3 * unitScale}
                 />
                 <text
-                  x={calibration.red_post.x * SVG_WIDTH}
-                  y={calibration.red_post.y * SVG_HEIGHT + 5}
+                  x={calibration.red_post.x * svgW}
+                  y={calibration.red_post.y * svgH + 5 * unitScale}
                   textAnchor="middle"
                   fill="#ffffff"
-                  fontSize="11"
+                  fontSize={11 * unitScale}
                   fontWeight="700"
                 >
                   홍
@@ -837,19 +1111,19 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
 
               <g data-testid="blue-post-marker" className="post-marker">
                 <circle
-                  cx={calibration.blue_post.x * SVG_WIDTH}
-                  cy={calibration.blue_post.y * SVG_HEIGHT}
-                  r="14"
+                  cx={calibration.blue_post.x * svgW}
+                  cy={calibration.blue_post.y * svgH}
+                  r={14 * unitScale}
                   fill="rgba(59, 130, 246, 0.35)"
                   stroke="#3b82f6"
-                  strokeWidth="3"
+                  strokeWidth={3 * unitScale}
                 />
                 <text
-                  x={calibration.blue_post.x * SVG_WIDTH}
-                  y={calibration.blue_post.y * SVG_HEIGHT + 5}
+                  x={calibration.blue_post.x * svgW}
+                  y={calibration.blue_post.y * svgH + 5 * unitScale}
                   textAnchor="middle"
                   fill="#ffffff"
-                  fontSize="11"
+                  fontSize={11 * unitScale}
                   fontWeight="700"
                 >
                   청
@@ -861,21 +1135,21 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
                 <g key={idx}>
                   <circle
                     data-testid={`corner-handle-${idx}`}
-                    cx={pt.x * SVG_WIDTH}
-                    cy={pt.y * SVG_HEIGHT}
-                    r="11"
+                    cx={pt.x * svgW}
+                    cy={pt.y * svgH}
+                    r={11 * unitScale}
                     fill={draggingIdx === idx ? "#f59e0b" : "#f8fafc"}
                     stroke="#0f172a"
-                    strokeWidth="2.5"
+                    strokeWidth={2.5 * unitScale}
                     className="corner-handle"
                     onPointerDown={(e) => handleCornerPointerDown(idx, e)}
                   />
                   <text
-                    x={pt.x * SVG_WIDTH}
-                    y={pt.y * SVG_HEIGHT - 16}
+                    x={pt.x * svgW}
+                    y={pt.y * svgH - 16 * unitScale}
                     textAnchor="middle"
                     fill="#e2e8f0"
-                    fontSize="12"
+                    fontSize={12 * unitScale}
                     fontWeight="600"
                     className="handle-label"
                   >
@@ -894,14 +1168,19 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
                   id="ring-width-input"
                   type="number"
                   step="0.1"
-                  min="2"
-                  max="12"
-                  value={calibration.width_m}
+                  min={MIN_RING_DIM_M}
+                  max={MAX_RING_DIM_M}
+                  value={widthInput}
                   onChange={(e) => {
-                    const val = Number(e.target.value);
-                    if (Number.isFinite(val)) {
-                      setCalibration((prev) => ({ ...prev, width_m: val }));
-                      setCalibrationDirty(true);
+                    const raw = e.target.value;
+                    setWidthInput(raw);
+                    setCalibrationDirty(true);
+                    const check = validateRingDimensions(raw, heightInput);
+                    if (check.ok) {
+                      setDimError(null);
+                      setCalibration((prev) => ({ ...prev, width_m: check.width_m }));
+                    } else {
+                      setDimError(check.error);
                     }
                   }}
                 />
@@ -912,19 +1191,29 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
                   id="ring-height-input"
                   type="number"
                   step="0.1"
-                  min="2"
-                  max="12"
-                  value={calibration.height_m}
+                  min={MIN_RING_DIM_M}
+                  max={MAX_RING_DIM_M}
+                  value={heightInput}
                   onChange={(e) => {
-                    const val = Number(e.target.value);
-                    if (Number.isFinite(val)) {
-                      setCalibration((prev) => ({ ...prev, height_m: val }));
-                      setCalibrationDirty(true);
+                    const raw = e.target.value;
+                    setHeightInput(raw);
+                    setCalibrationDirty(true);
+                    const check = validateRingDimensions(widthInput, raw);
+                    if (check.ok) {
+                      setDimError(null);
+                      setCalibration((prev) => ({ ...prev, height_m: check.height_m }));
+                    } else {
+                      setDimError(check.error);
                     }
                   }}
                 />
               </div>
             </div>
+            {dimError ? (
+              <p className="inline-error" role="alert">
+                {dimError}
+              </p>
+            ) : null}
 
             <div className="coords-grid">
               {calibration.corners.map((c, idx) => (

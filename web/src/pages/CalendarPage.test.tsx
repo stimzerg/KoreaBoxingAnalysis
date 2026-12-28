@@ -91,7 +91,7 @@ describe("CalendarPage", () => {
     vi.unstubAllGlobals();
   });
 
-  it("fetches month calendar, renders symmetrical Red and Blue cards, and opens session on click", async () => {
+  it("fetches month calendar, renders symmetrical Red and Blue cards, supports day filtering, and opens session on click", async () => {
     const onOpenSession = vi.fn();
     fetchMock.mockImplementation(async (input) => {
       const url = String(input);
@@ -123,24 +123,19 @@ describe("CalendarPage", () => {
       expect(fetchMock).toHaveBeenCalledWith("/api/calendar?month=2026-12");
     });
 
-    // AI engine badge rendered
     expect(screen.getByText(/AI: Gemma 4 E4B \(비전\)/)).toBeInTheDocument();
 
-    // Symmetrical Red & Blue cards for anonymous default session
     const sess1Card = await screen.findByTestId("session-card-sess-1");
     expect(within(sess1Card).getByText("홍프로")).toBeInTheDocument();
     expect(within(sess1Card).getByText("청프로")).toBeInTheDocument();
     expect(within(sess1Card).getByText("78.4")).toBeInTheDocument();
     expect(within(sess1Card).getByText("76.2")).toBeInTheDocument();
-    // Offense & defense from trends
     expect(within(sess1Card).getByText(/공격 80.1/)).toBeInTheDocument();
     expect(within(sess1Card).getByText(/수비 76.7/)).toBeInTheDocument();
     expect(within(sess1Card).getByText(/공격 74.2/)).toBeInTheDocument();
     expect(within(sess1Card).getByText(/수비 78.2/)).toBeInTheDocument();
-    // Anonymous session badge when no mission counts
     expect(within(sess1Card).getByText("익명 세션")).toBeInTheDocument();
 
-    // Named session mission badges
     const sess2Card = screen.getByTestId("session-card-sess-2");
     expect(within(sess2Card).getByText("김철수")).toBeInTheDocument();
     expect(within(sess2Card).getByText("박영희")).toBeInTheDocument();
@@ -148,25 +143,123 @@ describe("CalendarPage", () => {
     expect(within(sess2Card).getByText(/부분 1/)).toBeInTheDocument();
     expect(within(sess2Card).getByText(/대기 1/)).toBeInTheDocument();
 
-    await user.click(sess1Card);
+    // Day-click filtering hides sessions on other dates
+    await user.click(screen.getByTestId("calendar-day-2026-12-15"));
+    expect(screen.getByTestId("session-card-sess-1")).toBeInTheDocument();
+    expect(screen.queryByTestId("session-card-sess-2")).not.toBeInTheDocument();
+    expect(screen.getByText(/2026-12-15 필터 해제/)).toBeInTheDocument();
+
+    // Clear filter restores both sessions
+    await user.click(screen.getByRole("button", { name: /2026-12-15 필터 해제/ }));
+    expect(screen.getByTestId("session-card-sess-2")).toBeInTheDocument();
+
+    await user.click(screen.getByTestId("session-card-sess-1"));
     expect(onOpenSession).toHaveBeenCalledWith("sess-1");
   });
 
-  it("navigates months and shows empty state when no sessions exist", async () => {
+  it("toggles between monthly and weekly views and fetches adjacent month across boundary", async () => {
     fetchMock.mockImplementation(async (input) => {
       const url = String(input);
-      if (url.startsWith("/api/calendar")) {
+      if (url === "/api/calendar?month=2026-12") {
+        return new Response(
+          JSON.stringify([
+            {
+              date: "2026-12-30",
+              session_count: 1,
+              sessions: [
+                {
+                  session_id: "sess-dec",
+                  red_display_name: "홍십이",
+                  blue_display_name: "청십이",
+                  primary_corner: null,
+                  red_avg_score: 70,
+                  blue_avg_score: 71,
+                  status: "completed",
+                  pending_mission_count: 0,
+                  achieved_mission_count: 0,
+                  partial_mission_count: 0,
+                  missed_mission_count: 0,
+                },
+              ],
+            },
+          ]),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url === "/api/calendar?month=2027-01") {
+        return new Response(
+          JSON.stringify([
+            {
+              date: "2027-01-02",
+              session_count: 1,
+              sessions: [
+                {
+                  session_id: "sess-jan",
+                  red_display_name: "홍일월",
+                  blue_display_name: "청일월",
+                  primary_corner: null,
+                  red_avg_score: 88,
+                  blue_avg_score: 84,
+                  status: "completed",
+                  pending_mission_count: 0,
+                  achieved_mission_count: 0,
+                  partial_mission_count: 0,
+                  missed_mission_count: 0,
+                },
+              ],
+            },
+          ]),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.startsWith("/api/trends")) {
+        return new Response(
+          JSON.stringify({ profile_id: null, from: "2026-12-01", to: "2027-01-31", points: [] }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    const user = userEvent.setup();
+    render(<CalendarPage initialMonth="2026-12" onOpenSession={vi.fn()} />);
+
+    expect(await screen.findByTestId("session-card-sess-dec")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "주간" }));
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith("/api/calendar?month=2027-01");
+    });
+
+    expect(screen.getByText("2026-12-27 ~ 2027-01-02")).toBeInTheDocument();
+    expect(await screen.findByTestId("session-card-sess-dec")).toBeInTheDocument();
+    expect(await screen.findByTestId("session-card-sess-jan")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "월간" }));
+    expect(screen.getByRole("button", { name: "이전 달" })).toBeInTheDocument();
+  });
+
+  it("navigates months, shows empty state, and renders error banner on API failure", async () => {
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === "/api/calendar?month=2026-12") {
         return new Response(JSON.stringify([]), {
           status: 200,
           headers: { "Content-Type": "application/json" },
         });
+      }
+      if (url === "/api/calendar?month=2026-11") {
+        return new Response(
+          JSON.stringify({ code: "DB_ERROR", error: "Calendar read failed" }),
+          { status: 500, headers: { "Content-Type": "application/json" } },
+        );
       }
       if (url.startsWith("/api/trends")) {
         return new Response(
           JSON.stringify({
             profile_id: null,
             from: "2026-11-01",
-            to: "2026-11-30",
+            to: "2026-12-31",
             points: [],
           }),
           { status: 200, headers: { "Content-Type": "application/json" } },
@@ -187,5 +280,8 @@ describe("CalendarPage", () => {
       expect(fetchMock).toHaveBeenCalledWith("/api/calendar?month=2026-11");
     });
     expect(screen.getByText("2026년 11월")).toBeInTheDocument();
+    expect(
+      await screen.findByText(/캘린더를 불러오지 못했습니다 \(DB_ERROR\): Calendar read failed/),
+    ).toBeInTheDocument();
   });
 });
