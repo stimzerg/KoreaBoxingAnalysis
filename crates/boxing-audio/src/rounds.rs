@@ -180,6 +180,9 @@ fn filter_nonharmonic_outliers(ordered: Vec<&BuzzerCandidate>) -> Vec<&BuzzerCan
 }
 
 fn snr_to_confidence(snr: f32) -> f32 {
+    if !snr.is_finite() {
+        return 0.5;
+    }
     ((snr - 5.0) / 25.0).clamp(0.5, 0.99)
 }
 
@@ -498,10 +501,13 @@ pub fn segment_rounds(
         };
         let state = index_to_state(s_idx, n);
         let terminal_penalty = match state {
-            State::InRound(start_idx)
-                if duration_ms > filtered[start_idx].start_ms.saturating_add(MIN_TRAILING_PARTIAL_MS) =>
-            {
-                TRAILING_OPEN_PENALTY
+            State::InRound(start_idx) => {
+                if duration_ms > filtered[start_idx].start_ms.saturating_add(MIN_TRAILING_PARTIAL_MS) {
+                    TRAILING_OPEN_PENALTY
+                } else {
+                    // Never let an un-emittable trailing open round beat a valid terminal state.
+                    continue;
+                }
             }
             _ => 0.0,
         };

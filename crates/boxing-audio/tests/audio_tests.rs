@@ -341,3 +341,35 @@ fn segment_rounds_preserves_3_2_harmonic_end_buzzer_and_two_full_rounds() {
     }
 }
 
+#[test]
+fn single_end_buzzer_near_eof_preserves_partial_r1() {
+    let candidates = vec![BuzzerCandidate {
+        start_ms: 160_000,
+        end_ms: 161_200,
+        peak_freq_hz: 2250.0,
+        snr: 50.0,
+    }];
+
+    let rounds = segment_rounds(&candidates, &[], 162_000);
+    assert_eq!(rounds.len(), 1, "expected PARTIAL_R1, got: {rounds:?}");
+    assert_eq!(rounds[0].round_number, 1);
+    assert_eq!(rounds[0].label, "1라운드");
+    assert_eq!(rounds[0].start_ms, 0);
+    assert_eq!(rounds[0].end_ms, 160_000);
+    assert!(rounds[0].is_partial);
+}
+
+#[test]
+fn nan_snr_yields_finite_default_confidence() {
+    let candidates = vec![BuzzerCandidate {
+        start_ms: 160_000,
+        end_ms: 161_200,
+        peak_freq_hz: 2250.0,
+        snr: f32::NAN,
+    }];
+
+    let rounds = segment_rounds(&candidates, &[], 162_000);
+    assert_eq!(rounds.len(), 1, "expected PARTIAL_R1, got: {rounds:?}");
+    assert!(rounds[0].confidence.is_finite());
+    assert_eq!(rounds[0].confidence, 0.5);
+}
