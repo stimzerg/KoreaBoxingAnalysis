@@ -1,0 +1,10 @@
+[package]
+name = "boxing-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+boxing-domain = { path = "../boxing-domain" }
+rustfft = "6"
+serde.workspace = true

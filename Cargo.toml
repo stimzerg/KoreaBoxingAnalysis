@@ -3,6 +3,8 @@ resolver = "2"
 members = [
     "crates/boxing-domain",
     "crates/boxing-storage",
+    "crates/boxing-media",
+    "crates/boxing-audio",
 ]
 
 [workspace.package]

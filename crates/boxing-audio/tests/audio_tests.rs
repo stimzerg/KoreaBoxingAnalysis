@@ -1,0 +1,175 @@
+use boxing_audio::{detect_buzzers, segment_rounds, BuzzerCandidate, TimerFingerprint};
+use std::f32::consts::PI;
+
+fn synthesize_signal(sr: u32, duration_s: usize, buzzer_starts_s: &[usize]) -> Vec<f32> {
+    let total_samples = sr as usize * duration_s;
+    let mut pcm = vec![0.0_f32; total_samples];
+    let buzzer_len = (sr as f32 * 0.8) as usize;
+
+    for (i, sample) in pcm.iter_mut().enumerate() {
+        let t = i as f32 / sr as f32;
+        // Background music below 1.8 kHz: 120 Hz + 800 Hz + 1400 Hz
+        *sample = 0.25 * (2.0 * PI * 120.0 * t).sin()
+            + 0.20 * (2.0 * PI * 800.0 * t).sin()
+            + 0.15 * (2.0 * PI * 1400.0 * t).sin();
+    }
+
+    for &start_s in buzzer_starts_s {
+        let start_idx = start_s * sr as usize;
+        for offset in 0..buzzer_len {
+            let idx = start_idx + offset;
+            if idx >= total_samples {
+                break;
+            }
+            let t = idx as f32 / sr as f32;
+            pcm[idx] += 0.45 * (2.0 * PI * 2250.0 * t).sin();
+        }
+    }
+
+    pcm
+}
+
+#[test]
+fn buzzer_detector_catches_2250hz_ignores_1khz_music() {
+    let sr = 16_000_u32;
+    let expected_s = [160_usize, 190, 370];
+    let pcm = synthesize_signal(sr, 385, &expected_s);
+
+    let candidates = detect_buzzers(&pcm, sr, None);
+    assert_eq!(
+        candidates.len(),
+        3,
+        "expected exactly 3 buzzers, got: {candidates:?}"
+    );
+
+    for (cand, &exp_s) in candidates.iter().zip(expected_s.iter()) {
+        let exp_ms = (exp_s * 1000) as i64;
+        let diff_ms = (cand.start_ms as i64 - exp_ms).abs();
+        assert!(
+            diff_ms <= 200,
+            "expected buzzer near {exp_ms}ms, got {}ms (diff={diff_ms}ms)",
+            cand.start_ms
+        );
+        assert!(
+            (cand.peak_freq_hz - 2250.0).abs() <= 50.0,
+            "expected peak near 2250Hz, got {}Hz",
+            cand.peak_freq_hz
+        );
+        assert!(cand.snr >= 10.0, "expected SNR >= 10.0, got {}", cand.snr);
+    }
+}
+
+#[test]
+fn buzzer_detector_applies_refractory_window_and_fingerprint() {
+    let sr = 16_000_u32;
+    // Two buzzers only 6 seconds apart -> should merge into 1 within 15s refractory window.
+    let pcm_close = synthesize_signal(sr, 20, &[2, 8]);
+    let deduped = detect_buzzers(&pcm_close, sr, None);
+    assert_eq!(deduped.len(), 1, "expected refractory merge: {deduped:?}");
+
+    // Verify fingerprint matching handles TimerFingerprint without false positives on music.
+    let music_only = synthesize_signal(sr, 10, &[]);
+    let fp = TimerFingerprint {
+        mel_template: vec![0.0; 32],
+    };
+    let music_hits = detect_buzzers(&music_only, sr, Some(&fp));
+    assert!(music_hits.is_empty(), "expected no music hits: {music_hits:?}");
+
+    // Broadband tone burst (flat-ish across 1800..2600 Hz so narrowband SNR < 10)
+    // should still be detected when matched by its mel-band TimerFingerprint.
+    let mut broadband = vec![0.0_f32; sr as usize * 5];
+    let burst_start = sr as usize * 2;
+    let burst_len = (sr as f32 * 0.5) as usize;
+    for offset in 0..burst_len {
+        let i = burst_start + offset;
+        let t = i as f64 / sr as f64;
+        let mut s = 0.0_f64;
+        for f in (1800..=2600).step_by(40) {
+            s += (2.0 * std::f64::consts::PI * f as f64 * t).sin();
+        }
+        broadband[i] = (s / 21.0 * 0.4) as f32;
+    }
+    assert!(
+        detect_buzzers(&broadband, sr, None).is_empty(),
+        "broadband burst should not pass narrowband SNR threshold alone"
+    );
+    let mid_frames = boxing_audio::stft::compute_stft(
+        &broadband[burst_start..burst_start + burst_len],
+        sr,
+        boxing_audio::stft::FFT_SIZE,
+        boxing_audio::stft::HOP_SIZE,
+    );
+    let template = boxing_audio::stft::mel_band_energies(
+        &mid_frames[mid_frames.len() / 2].magnitudes,
+        sr,
+        boxing_audio::stft::FFT_SIZE,
+        32,
+    );
+    let fp_hits = detect_buzzers(
+        &broadband,
+        sr,
+        Some(&TimerFingerprint {
+            mel_template: template,
+        }),
+    );
+    assert_eq!(fp_hits.len(), 1, "expected fingerprint match: {fp_hits:?}");
+    assert!((fp_hits[0].start_ms as i64 - 2000).abs() <= 200);
+}
+
+#[test]
+fn segment_rounds_supports_partial_r1_and_rejects_warning_beep() {
+    let candidates = vec![
+        BuzzerCandidate {
+            start_ms: 130_000,
+            end_ms: 130_800,
+            peak_freq_hz: 2250.0,
+            snr: 25.0,
+        },
+        BuzzerCandidate {
+            start_ms: 160_000,
+            end_ms: 160_800,
+            peak_freq_hz: 2250.0,
+            snr: 30.0,
+        },
+        BuzzerCandidate {
+            start_ms: 190_000,
+            end_ms: 190_800,
+            peak_freq_hz: 2250.0,
+            snr: 28.0,
+        },
+        BuzzerCandidate {
+            start_ms: 370_000,
+            end_ms: 370_800,
+            peak_freq_hz: 2250.0,
+            snr: 29.0,
+        },
+    ];
+
+    let duration_s = 385_usize;
+    let mut motion = vec![0.10_f32; duration_s];
+    // R1 partial sparring: 0..160s
+    for m in &mut motion[0..160] {
+        *m = 0.85;
+    }
+    // Rest: 160..190s (0.10)
+    // R2 sparring: 190..370s
+    for m in &mut motion[190..370] {
+        *m = 0.80;
+    }
+    // Rest/tail: 370..385s (0.10)
+
+    let rounds = segment_rounds(&candidates, &motion, (duration_s as u64) * 1000);
+    assert_eq!(rounds.len(), 2, "expected 2 rounds, got: {rounds:?}");
+
+    assert_eq!(rounds[0].round_number, 1);
+    assert_eq!(rounds[0].label, "1라운드");
+    assert_eq!(rounds[0].start_ms, 0);
+    assert_eq!(rounds[0].end_ms, 160_000);
+    assert!(rounds[0].is_partial);
+
+    assert_eq!(rounds[1].round_number, 2);
+    assert_eq!(rounds[1].label, "2라운드");
+    assert_eq!(rounds[1].start_ms, 190_000);
+    assert_eq!(rounds[1].end_ms, 370_000);
+    assert!(!rounds[1].is_partial);
+}
