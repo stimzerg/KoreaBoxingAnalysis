@@ -1023,7 +1023,11 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
               className={`calibration-svg mode-${toolMode}`}
               viewBox={`0 0 ${svgW} ${svgH}`}
               preserveAspectRatio="xMidYMid meet"
-              style={{ aspectRatio: `${svgW} / ${svgH}` }}
+              style={{
+                aspectRatio: `${svgW} / ${svgH}`,
+                width: "100%",
+                maxWidth: `${Math.round((520 * svgW) / svgH)}px`,
+              }}
               onPointerMove={handleSvgPointerMove}
               onPointerUp={handleSvgPointerUp}
               onPointerLeave={handleSvgPointerUp}

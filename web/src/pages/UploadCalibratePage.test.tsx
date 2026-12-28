@@ -510,14 +510,20 @@ describe("UploadCalibratePage", () => {
       const { unmount } = render(<UploadCalibratePage />);
       await screen.findByText("A관 중앙링");
 
+      const svg = screen.getByTestId("ring-calibration-svg");
+      expect(svg).toHaveAttribute("viewBox", "0 0 1600 900");
+      expect(svg.style.width).toBe("100%");
+      expect(svg.style.maxWidth).toBe(`${Math.round((520 * 1600) / 900)}px`);
+
       const frameInput = screen.getByLabelText(/대표 프레임 이미지 불러오기/);
       const imgFile = new File(["png"], "portrait_frame.png", { type: "image/png" });
       await user.upload(frameInput, imgFile);
 
-      const svg = screen.getByTestId("ring-calibration-svg");
       await waitFor(() => {
         expect(svg).toHaveAttribute("viewBox", "0 0 1080 1920");
       });
+      expect(svg.style.width).toBe("100%");
+      expect(svg.style.maxWidth).toBe(`${Math.round((520 * 1080) / 1920)}px`);
       const svgImage = svg.querySelector("image");
       expect(svgImage).not.toBeNull();
       expect(svgImage).toHaveAttribute("preserveAspectRatio", "none");
