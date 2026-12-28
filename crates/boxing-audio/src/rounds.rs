@@ -86,7 +86,7 @@ fn mean_slice(values: &[f32]) -> Option<f32> {
             count += 1;
         }
     }
-    (count > 0).then(|| sum / count as f32)
+    (count > 0).then_some(sum / count as f32)
 }
 
 fn adaptive_motion_stats(motion_energy_1hz: &[f32]) -> Option<(f32, f32)> {
