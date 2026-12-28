@@ -770,7 +770,7 @@ fn clinch_exit_uses_clean_appearance_to_prevent_swap() {
         0.60,
     );
 
-    // Frame 0: separated (IoU = 45/115 = 0.391 <= 0.45) to record clean pre-clinch embeddings.
+    // Frame 0: non-clinch (IoU = 45/115 = 0.391 <= 0.45) to record clean pre-clinch embeddings.
     let out0 = tracker.step(
         0,
         0,
@@ -784,35 +784,94 @@ fn clinch_exit_uses_clean_appearance_to_prevent_swap() {
     let id_blue = out0[1].track_id;
     assert_ne!(id_red, id_blue);
 
-    // Frames 1..=2: clinch (IoU = 0.673 > 0.45) with corrupted embeddings (freezes embed updates
-    // and leaves track_clinch = true when entering frame 3).
-    for frame_idx in 1..=2_u32 {
-        let out = tracker.step(
-            frame_idx,
-            frame_idx as u64 * 67,
-            vec![
-                make_person(0, [200.0, 100.0, 280.0, 300.0], 0.92, (225.0, 295.0, 0.9), (255.0, 295.0, 0.9)),
-                make_person(0, [215.0, 102.0, 295.0, 302.0], 0.91, (240.0, 297.0, 0.9), (270.0, 297.0, 0.9)),
-            ],
-            &[corrupt_emb.clone(), corrupt_emb.clone()],
-        );
-        assert_eq!(out.len(), 2);
-    }
+    // Frame 1: clinch (IoU = 65/95 = 0.684 > 0.45) with corrupted embeddings.
+    // id_red matches D0 [200..280] -> vel = +10, pred on Frame 2 = [210..290] (right).
+    // id_blue matches D1 [215..295] -> vel = -10, pred on Frame 2 = [205..285] (left).
+    // Both tracks remain in track_clinch = true when entering Frame 2.
+    let out1 = tracker.step(
+        1,
+        67,
+        vec![
+            make_person(0, [200.0, 100.0, 280.0, 300.0], 0.92, (225.0, 295.0, 0.9), (255.0, 295.0, 0.9)),
+            make_person(0, [215.0, 100.0, 295.0, 300.0], 0.91, (240.0, 295.0, 0.9), (270.0, 295.0, 0.9)),
+        ],
+        &[corrupt_emb.clone(), corrupt_emb.clone()],
+    );
+    assert_eq!(out1[0].track_id, id_red);
+    assert_eq!(out1[1].track_id, id_blue);
 
-    // Frame 3: immediate clinch exit (det-det IoU = 15/145 = 0.103 <= 0.45, clean crops),
-    // with blue closer in IoU to red's predicted box and red closer to blue's predicted box.
-    // Without Re-ID on clinch exit, pure IoU would swap track IDs!
-    let out3 = tracker.step(
-        3,
-        3 * 67,
+    // Frame 2: immediate clinch exit (det-det IoU = 15/145 = 0.103 <= 0.45 -> valid.in_clinch == false).
+    // Exact IoU vs predicted boxes:
+    //   pred(id_red)=[210..290]  vs D0=[175..255] (red_emb):  45/115 = 0.3913 (cost 0.6087)
+    //   pred(id_red)=[210..290]  vs D1=[240..320] (blue_emb): 50/110 = 0.4545 (cost 0.5455)
+    //   pred(id_blue)=[205..285] vs D0=[175..255] (red_emb):  50/110 = 0.4545 (cost 0.5455)
+    //   pred(id_blue)=[205..285] vs D1=[240..320] (blue_emb): 45/115 = 0.3913 (cost 0.6087)
+    // Pure IoU picks swapped (1.0910 < 1.2174); IoU + Re-ID picks correct (0.6696 < 1.4116).
+    let out2 = tracker.step(
+        2,
+        134,
         vec![
             make_person(0, [175.0, 100.0, 255.0, 300.0], 0.95, (200.0, 295.0, 0.9), (230.0, 295.0, 0.9)),
             make_person(0, [240.0, 100.0, 320.0, 300.0], 0.95, (265.0, 295.0, 0.9), (295.0, 295.0, 0.9)),
         ],
-        &[blue_emb, red_emb],
+        &[red_emb.clone(), blue_emb.clone()],
     );
-    assert_eq!(out3.len(), 2);
-    assert_eq!(out3[0].track_id, id_blue);
-    assert_eq!(out3[1].track_id, id_red);
+    assert_eq!(out2.len(), 2);
+    assert_eq!(out2[0].track_id, id_red);
+    assert_eq!(out2[1].track_id, id_blue);
+
+    // Secondary check: verify allow_update stayed frozen on clinch exit while track_clinch == true.
+    let mut freeze_tracker = FighterTracker::new();
+    let f0 = freeze_tracker.step(
+        0,
+        0,
+        vec![
+            make_person(0, [190.0, 100.0, 270.0, 300.0], 0.95, (215.0, 295.0, 0.9), (245.0, 295.0, 0.9)),
+            make_person(0, [225.0, 100.0, 305.0, 300.0], 0.95, (250.0, 295.0, 0.9), (280.0, 295.0, 0.9)),
+        ],
+        &[red_emb, blue_emb],
+    );
+    let fid_red = f0[0].track_id;
+    let fid_blue = f0[1].track_id;
+    // Frame 1: clinch enters track_clinch = true.
+    let _ = freeze_tracker.step(
+        1,
+        67,
+        vec![
+            make_person(0, [200.0, 100.0, 280.0, 300.0], 0.92, (225.0, 295.0, 0.9), (255.0, 295.0, 0.9)),
+            make_person(0, [215.0, 100.0, 295.0, 300.0], 0.91, (240.0, 295.0, 0.9), (270.0, 295.0, 0.9)),
+        ],
+        &[corrupt_emb.clone(), corrupt_emb.clone()],
+    );
+    // Frame 2: clean non-overlapping exit feeding corrupt_emb; embed must stay frozen.
+    let _ = freeze_tracker.step(
+        2,
+        134,
+        vec![
+            make_person(0, [175.0, 100.0, 255.0, 300.0], 0.95, (200.0, 295.0, 0.9), (230.0, 295.0, 0.9)),
+            make_person(0, [240.0, 100.0, 320.0, 300.0], 0.95, (265.0, 295.0, 0.9), (295.0, 295.0, 0.9)),
+        ],
+        &[corrupt_emb.clone(), corrupt_emb],
+    );
+    // Frame 3: 1-frame occlusion gap so Stage 1 (IoU) does not match on Frame 4.
+    assert!(freeze_tracker.step(3, 201, vec![], &[]).is_empty());
+    // Frame 4: probe=[0.55, 0.0, 0.45] has dist 0.4575 (> 0.45) vs frozen red=[1,0,0],
+    // but would have dist 0.2139 (<= 0.45) if Frame 2 had EMA-blended 0.15 * corrupt=[0,0,1].
+    let probe = make_embed(
+        vec![0.55, 0.0, 0.45],
+        vec![0.55, 0.0, 0.45],
+        vec![0.55, 0.0, 0.45],
+        vec![0.5, 0.5, 0.0],
+        0.60,
+    );
+    let f4 = freeze_tracker.step(
+        4,
+        268,
+        vec![make_person(0, [360.0, 100.0, 440.0, 300.0], 0.95, (385.0, 295.0, 0.9), (415.0, 295.0, 0.9))],
+        &[probe],
+    );
+    assert_eq!(f4.len(), 1);
+    assert_ne!(f4[0].track_id, fid_red, "clinch-exit corrupt embed must not overwrite track embed");
+    assert_ne!(f4[0].track_id, fid_blue);
 }
 
