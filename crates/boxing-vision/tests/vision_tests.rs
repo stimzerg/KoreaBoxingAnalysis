@@ -584,3 +584,235 @@ fn swap_corners_from_ms_flips_only_target_range() {
     assert_eq!(frames[2].persons[0].corner, Some(Corner::Blue));
     assert_eq!(frames[2].persons[1].corner, Some(Corner::Red));
 }
+
+#[test]
+fn explicit_final_rest_ignores_post_rest_frames() {
+    let calib = RingCalibration {
+        corners: [
+            Point2D { x: 0.0, y: 0.0 },
+            Point2D { x: 600.0, y: 0.0 },
+            Point2D { x: 600.0, y: 400.0 },
+            Point2D { x: 0.0, y: 400.0 },
+        ],
+        width_m: 5.5,
+        height_m: 5.5,
+        red_post: Point2D { x: 20.0, y: 20.0 },
+        blue_post: Point2D { x: 580.0, y: 380.0 },
+    };
+
+    let rounds = vec![
+        RoundSegment {
+            id: "r1".to_string(),
+            round_number: 1,
+            label: "PARTIAL_R1".to_string(),
+            start_ms: 0,
+            end_ms: 160_000,
+            is_partial: true,
+            detect_source: "audio".to_string(),
+            confidence: 0.9,
+            corner_swapped: false,
+        },
+        RoundSegment {
+            id: "rest1".to_string(),
+            round_number: 1,
+            label: "REST".to_string(),
+            start_ms: 160_000,
+            end_ms: 190_000,
+            is_partial: false,
+            detect_source: "audio".to_string(),
+            confidence: 0.9,
+            corner_swapped: false,
+        },
+        RoundSegment {
+            id: "r2".to_string(),
+            round_number: 2,
+            label: "2라운드".to_string(),
+            start_ms: 190_000,
+            end_ms: 370_000,
+            is_partial: false,
+            detect_source: "audio".to_string(),
+            confidence: 0.9,
+            corner_swapped: false,
+        },
+        RoundSegment {
+            id: "rest2".to_string(),
+            round_number: 2,
+            label: "REST".to_string(),
+            start_ms: 370_000,
+            end_ms: 400_000,
+            is_partial: false,
+            detect_source: "audio".to_string(),
+            confidence: 0.9,
+            corner_swapped: false,
+        },
+    ];
+
+    let mut frames = vec![
+        // REST 1: track 2 at Red post, track 1 at Blue post
+        PoseFrame {
+            frame_idx: 0,
+            pts_ms: 170_000,
+            persons: vec![
+                make_person(2, [10.0, 10.0, 60.0, 120.0], 0.95, (25.0, 40.0, 0.9), (45.0, 40.0, 0.9)),
+                make_person(1, [510.0, 260.0, 570.0, 385.0], 0.95, (550.0, 365.0, 0.9), (570.0, 365.0, 0.9)),
+            ],
+        },
+        // REST 2 (370..400s): consistent with REST 1
+        PoseFrame {
+            frame_idx: 1,
+            pts_ms: 380_000,
+            persons: vec![
+                make_person(2, [10.0, 10.0, 60.0, 120.0], 0.95, (25.0, 40.0, 0.9), (45.0, 40.0, 0.9)),
+                make_person(1, [510.0, 260.0, 570.0, 385.0], 0.95, (550.0, 365.0, 0.9), (570.0, 365.0, 0.9)),
+            ],
+        },
+        // Post-final-rest walking / handshake frames (2 frames opposite corner would flip median if included!)
+        PoseFrame {
+            frame_idx: 2,
+            pts_ms: 410_000,
+            persons: vec![
+                make_person(1, [10.0, 10.0, 60.0, 120.0], 0.95, (25.0, 40.0, 0.9), (45.0, 40.0, 0.9)),
+                make_person(2, [510.0, 260.0, 570.0, 385.0], 0.95, (550.0, 365.0, 0.9), (570.0, 365.0, 0.9)),
+            ],
+        },
+        PoseFrame {
+            frame_idx: 3,
+            pts_ms: 415_000,
+            persons: vec![
+                make_person(1, [10.0, 10.0, 60.0, 120.0], 0.95, (25.0, 40.0, 0.9), (45.0, 40.0, 0.9)),
+                make_person(2, [510.0, 260.0, 570.0, 385.0], 0.95, (550.0, 365.0, 0.9), (570.0, 365.0, 0.9)),
+            ],
+        },
+    ];
+
+    let warnings = assign_corners_and_backpropagate(&mut frames, &rounds, &calib);
+    assert!(warnings.is_empty(), "post-rest frames must not trigger swap warning: {warnings:?}");
+    for frame in &frames {
+        for p in &frame.persons {
+            let expected = if p.track_id == 2 {
+                Corner::Red
+            } else {
+                Corner::Blue
+            };
+            assert_eq!(p.corner, Some(expected), "frame {} track {}", frame.pts_ms, p.track_id);
+        }
+    }
+
+    // Without explicit final REST, fallback trailing window is bounded to +30s (ignores 420s).
+    let rounds_no_final_rest = &rounds[..3];
+    let mut frames_fallback = frames.clone();
+    frames_fallback[2].pts_ms = 420_000;
+    frames_fallback[3].pts_ms = 425_000;
+    let fallback_warnings = assign_corners_and_backpropagate(&mut frames_fallback, rounds_no_final_rest, &calib);
+    assert!(fallback_warnings.is_empty(), "frames past bounded +30s fallback must not corrupt median: {fallback_warnings:?}");
+}
+
+#[test]
+fn appearance_distance_renormalizes_occluded_body_parts() {
+    let full = make_embed(
+        vec![1.0, 0.0],
+        vec![1.0, 0.0],
+        vec![1.0, 0.0],
+        vec![0.9, 0.1],
+        0.60,
+    );
+    let same_occluded = make_embed(
+        vec![1.0, 0.0],
+        Vec::new(), // occluded legs/socks
+        Vec::new(), // occluded gloves
+        vec![0.9, 0.1],
+        0.60,
+    );
+    let diff_head_occluded = make_embed(
+        vec![0.0, 1.0],
+        Vec::new(),
+        Vec::new(),
+        vec![0.9, 0.1],
+        0.60,
+    );
+    let empty = make_embed(Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0.0);
+
+    let d_same = appearance_distance(&full, &same_occluded);
+    let d_diff_head = appearance_distance(&full, &diff_head_occluded);
+    assert!(d_same < 1e-4, "expected occluded same fighter distance ~0, got {d_same}");
+    // Remaining weights: head 0.40 + torso 0.05 + height 0.05 = 0.50 -> 0.40 / 0.50 = 0.80
+    assert!(
+        (d_diff_head - 0.80).abs() < 1e-4,
+        "expected renormalized headgear mismatch 0.80, got {d_diff_head}"
+    );
+    assert!((appearance_distance(&full, &empty) - 1.0).abs() < 1e-4);
+    assert!((appearance_distance(&empty, &empty) - 1.0).abs() < 1e-4);
+}
+
+#[test]
+fn clinch_exit_uses_clean_appearance_to_prevent_swap() {
+    let mut tracker = FighterTracker::new();
+
+    let red_emb = make_embed(
+        vec![1.0, 0.0, 0.0],
+        vec![1.0, 0.0, 0.0],
+        vec![1.0, 0.0, 0.0],
+        vec![0.5, 0.5, 0.0],
+        0.60,
+    );
+    let blue_emb = make_embed(
+        vec![0.0, 1.0, 0.0],
+        vec![0.0, 1.0, 0.0],
+        vec![0.0, 1.0, 0.0],
+        vec![0.5, 0.5, 0.0],
+        0.58,
+    );
+    let corrupt_emb = make_embed(
+        vec![0.0, 0.0, 1.0],
+        vec![0.0, 0.0, 1.0],
+        vec![0.0, 0.0, 1.0],
+        vec![0.5, 0.5, 0.0],
+        0.60,
+    );
+
+    // Frame 0: separated (IoU = 45/115 = 0.391 <= 0.45) to record clean pre-clinch embeddings.
+    let out0 = tracker.step(
+        0,
+        0,
+        vec![
+            make_person(0, [190.0, 100.0, 270.0, 300.0], 0.95, (215.0, 295.0, 0.9), (245.0, 295.0, 0.9)),
+            make_person(0, [225.0, 100.0, 305.0, 300.0], 0.95, (250.0, 295.0, 0.9), (280.0, 295.0, 0.9)),
+        ],
+        &[red_emb.clone(), blue_emb.clone()],
+    );
+    let id_red = out0[0].track_id;
+    let id_blue = out0[1].track_id;
+    assert_ne!(id_red, id_blue);
+
+    // Frames 1..=2: clinch (IoU = 0.673 > 0.45) with corrupted embeddings (freezes embed updates
+    // and leaves track_clinch = true when entering frame 3).
+    for frame_idx in 1..=2_u32 {
+        let out = tracker.step(
+            frame_idx,
+            frame_idx as u64 * 67,
+            vec![
+                make_person(0, [200.0, 100.0, 280.0, 300.0], 0.92, (225.0, 295.0, 0.9), (255.0, 295.0, 0.9)),
+                make_person(0, [215.0, 102.0, 295.0, 302.0], 0.91, (240.0, 297.0, 0.9), (270.0, 297.0, 0.9)),
+            ],
+            &[corrupt_emb.clone(), corrupt_emb.clone()],
+        );
+        assert_eq!(out.len(), 2);
+    }
+
+    // Frame 3: immediate clinch exit (det-det IoU = 15/145 = 0.103 <= 0.45, clean crops),
+    // with blue closer in IoU to red's predicted box and red closer to blue's predicted box.
+    // Without Re-ID on clinch exit, pure IoU would swap track IDs!
+    let out3 = tracker.step(
+        3,
+        3 * 67,
+        vec![
+            make_person(0, [175.0, 100.0, 255.0, 300.0], 0.95, (200.0, 295.0, 0.9), (230.0, 295.0, 0.9)),
+            make_person(0, [240.0, 100.0, 320.0, 300.0], 0.95, (265.0, 295.0, 0.9), (295.0, 295.0, 0.9)),
+        ],
+        &[blue_emb, red_emb],
+    );
+    assert_eq!(out3.len(), 2);
+    assert_eq!(out3[0].track_id, id_blue);
+    assert_eq!(out3[1].track_id, id_red);
+}
+

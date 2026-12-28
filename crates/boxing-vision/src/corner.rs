@@ -5,6 +5,7 @@ use boxing_domain::{Corner, Point2D, PoseFrame, RingCalibration, RoundSegment};
 use crate::filter::ankle_midpoint;
 
 const START_WINDOW_MS: u64 = 2_000;
+const TRAILING_REST_FALLBACK_MS: u64 = 30_000;
 
 fn is_rest_segment(seg: &RoundSegment) -> bool {
     let upper = seg.label.trim().to_ascii_uppercase();
@@ -29,7 +30,7 @@ fn collect_assignment_windows(rounds: &[RoundSegment]) -> (Vec<(u64, u64)>, bool
     active_rounds.sort_by_key(|r| (r.start_ms, r.end_ms));
     let first_is_partial = active_rounds.first().is_some_and(|r| r.is_partial);
 
-    let mut windows = explicit_rests;
+    let mut windows = explicit_rests.clone();
 
     if let Some(first) = active_rounds.first() {
         if !first.is_partial {
@@ -50,7 +51,13 @@ fn collect_assignment_windows(rounds: &[RoundSegment]) -> (Vec<(u64, u64)>, bool
     }
 
     if let Some(last) = active_rounds.last() {
-        windows.push((last.end_ms, u64::MAX));
+        let covered_by_explicit_rest = explicit_rests.iter().any(|&(_, e)| e > last.end_ms);
+        if !covered_by_explicit_rest {
+            windows.push((
+                last.end_ms,
+                last.end_ms.saturating_add(TRAILING_REST_FALLBACK_MS),
+            ));
+        }
     }
 
     windows.sort_by_key(|&(s, e)| (s, e));

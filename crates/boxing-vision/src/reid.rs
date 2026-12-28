@@ -29,21 +29,15 @@ fn normalized_sum(hist: &[f32]) -> Option<f32> {
 }
 
 /// Bhattacharyya (Hellinger) distance between two non-negative histograms,
-/// normalized to `[0.0, 1.0]`.
-fn histogram_distance(a: &[f32], b: &[f32]) -> f32 {
-    if a.is_empty() && b.is_empty() {
-        return 0.0;
-    }
+/// normalized to `[0.0, 1.0]`. Returns `None` when either histogram is missing,
+/// empty, all-zero, or mismatched in length.
+fn histogram_distance(a: &[f32], b: &[f32]) -> Option<f32> {
     if a.len() != b.len() {
-        return 1.0;
+        return None;
     }
 
     let (Some(sum_a), Some(sum_b)) = (normalized_sum(a), normalized_sum(b)) else {
-        return if normalized_sum(a).is_none() && normalized_sum(b).is_none() {
-            0.0
-        } else {
-            1.0
-        };
+        return None;
     };
 
     let mut bc = 0.0_f32;
@@ -61,35 +55,48 @@ fn histogram_distance(a: &[f32], b: &[f32]) -> f32 {
         bc += (pa * pb).sqrt();
     }
 
-    (1.0 - bc.clamp(0.0, 1.0)).max(0.0).sqrt()
+    Some((1.0 - bc.clamp(0.0, 1.0)).max(0.0).sqrt())
 }
 
-fn height_distance(a: f32, b: f32) -> f32 {
+fn height_distance(a: f32, b: f32) -> Option<f32> {
     let a_ok = a.is_finite() && a > 0.0;
     let b_ok = b.is_finite() && b > 0.0;
-    match (a_ok, b_ok) {
-        (false, false) => 0.0,
-        (true, false) | (false, true) => 1.0,
-        (true, true) => ((a - b).abs() / a.max(b).max(1e-6)).clamp(0.0, 1.0),
-    }
+    (a_ok && b_ok).then(|| ((a - b).abs() / a.max(b).max(1e-6)).clamp(0.0, 1.0))
 }
 
 /// Weighted appearance distance emphasizing headgear, lower legs/socks/shoes,
 /// and gloves over often-identical black gym torsos.
-/// Exact weights: `head 0.40 + legs 0.30 + gloves 0.20 + torso 0.05 + height 0.05`.
+/// Exact weights: `head 0.40 + legs 0.30 + gloves 0.20 + torso 0.05 + height 0.05`,
+/// renormalized across parts present in both embeddings (`1.0` when no parts overlap).
 pub fn appearance_distance(a: &AppearanceEmbed, b: &AppearanceEmbed) -> f32 {
-    let d_head = histogram_distance(&a.head_lab, &b.head_lab);
-    let d_legs = histogram_distance(&a.legs_lab, &b.legs_lab);
-    let d_gloves = histogram_distance(&a.gloves_lab, &b.gloves_lab);
-    let d_torso = histogram_distance(&a.torso_lab, &b.torso_lab);
-    let d_height = height_distance(a.height_ratio, b.height_ratio);
+    let parts = [
+        (WEIGHT_HEAD, histogram_distance(&a.head_lab, &b.head_lab)),
+        (WEIGHT_LEGS, histogram_distance(&a.legs_lab, &b.legs_lab)),
+        (
+            WEIGHT_GLOVES,
+            histogram_distance(&a.gloves_lab, &b.gloves_lab),
+        ),
+        (WEIGHT_TORSO, histogram_distance(&a.torso_lab, &b.torso_lab)),
+        (
+            WEIGHT_HEIGHT,
+            height_distance(a.height_ratio, b.height_ratio),
+        ),
+    ];
 
-    (WEIGHT_HEAD * d_head
-        + WEIGHT_LEGS * d_legs
-        + WEIGHT_GLOVES * d_gloves
-        + WEIGHT_TORSO * d_torso
-        + WEIGHT_HEIGHT * d_height)
-        .clamp(0.0, 1.0)
+    let mut weighted_sum = 0.0_f32;
+    let mut weight_total = 0.0_f32;
+    for (w, dist_opt) in parts {
+        if let Some(d) = dist_opt {
+            weighted_sum += w * d;
+            weight_total += w;
+        }
+    }
+
+    if weight_total <= 0.0 {
+        return 1.0;
+    }
+
+    (weighted_sum / weight_total).clamp(0.0, 1.0)
 }
 
 pub(crate) fn is_usable_embed(emb: &AppearanceEmbed) -> bool {

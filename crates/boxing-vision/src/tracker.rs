@@ -231,8 +231,8 @@ impl FighterTracker {
                         continue;
                     }
                     let iou_cost = 1.0 - iou;
-                    let cost = if track_clinch[ti] || valid[di].in_clinch {
-                        // Rely on motion/IoU during clinch; frozen appearance is unreliable under overlap.
+                    let cost = if valid[di].in_clinch {
+                        // Rely on motion/IoU while the detection overlaps another fighter.
                         iou_cost
                     } else if let (Some(te), Some(de)) = (&track.embed, &valid[di].embed) {
                         0.55 * iou_cost + 0.45 * appearance_distance(te, de)
