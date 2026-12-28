@@ -220,7 +220,13 @@ fn resolve_pose_model_path(
 #[cfg(feature = "onnx-dynamic")]
 fn find_bundled_onnx_runtime(data_dir: &Path) -> Option<PathBuf> {
     let rt_dir = data_dir.join("runtime").join("onnxruntime");
-    for name in ["onnxruntime.dll", "libonnxruntime.so"] {
+    for name in [
+        "onnxruntime-cuda.dll",
+        "onnxruntime-directml.dll",
+        "onnxruntime.dll",
+        "libonnxruntime.so",
+        "libonnxruntime.dylib",
+    ] {
         let candidate = rt_dir.join(name);
         if is_safe_regular_file_within(&rt_dir, &candidate) {
             return Some(candidate);
@@ -1579,7 +1585,7 @@ async fn run_analyze_job(
     let detector_factory = ctx.detector_factory.clone();
     let session_for_pose = session.clone();
     let opts_for_pose = opts.clone();
-    let ring_poly = calib.as_ref().map(|c| c.corners);
+    let calib_for_pose = calib.clone();
     let token_for_pose = token.clone();
 
     let blocking_pose = tokio::task::spawn_blocking(move || {
@@ -1590,6 +1596,7 @@ async fn run_analyze_job(
             .unwrap_or_else(|| detector.model_id().to_string());
         let mut tracker = FighterTracker::new();
         let mut pose_frames = Vec::new();
+        let mut pose_dims: Option<(u32, u32)> = None;
         let mut frame_idx = 0u32;
         let mut cancelled = false;
         let mut detect_err = None;
@@ -1599,6 +1606,9 @@ async fn run_analyze_job(
                 cancelled = true;
                 break;
             }
+            if pose_dims.is_none() && frame.width > 0 && frame.height > 0 {
+                pose_dims = Some((frame.width, frame.height));
+            }
             let mut dets = match detector.detect(&frame.rgb, frame.width, frame.height) {
                 Ok(d) => d,
                 Err(e) => {
@@ -1606,8 +1616,9 @@ async fn run_analyze_job(
                     break;
                 }
             };
-            if let Some(poly) = ring_poly.as_ref() {
-                dets = filter_inside_ring(dets, poly);
+            if let Some(c) = calib_for_pose.as_ref() {
+                let frame_calib = c.to_pixel_space(frame.width, frame.height);
+                dets = filter_inside_ring(dets, &frame_calib.corners);
             }
             let embeds: Vec<_> = dets
                 .iter()
@@ -1631,7 +1642,7 @@ async fn run_analyze_job(
         } else if cancelled || token_for_pose.is_cancelled() {
             Ok(None)
         } else {
-            Ok(Some((pose_frames, model_id)))
+            Ok(Some((pose_frames, model_id, pose_dims)))
         }
     })
     .await;
@@ -1641,7 +1652,7 @@ async fn run_analyze_job(
         .map_err(|e| format!("frame stream task failed: {e}"))
         .and_then(|r| r);
 
-    let (mut pose_frames, model_id) = match blocking_pose {
+    let (mut pose_frames, model_id, pose_dims) = match blocking_pose {
         Ok(Ok(Some(res))) => {
             if let Err(msg) = stream_res {
                 finish_job(
@@ -1699,7 +1710,11 @@ async fn run_analyze_job(
         }
     };
 
-    if let Some(c) = calib.as_ref() {
+    let (pose_width, pose_height) = pose_dims.unwrap_or((width, height));
+    let scaled_calib = calib
+        .as_ref()
+        .map(|c| c.to_pixel_space(pose_width, pose_height));
+    if let Some(c) = scaled_calib.as_ref() {
         let _suspected_swaps = assign_corners_and_backpropagate(&mut pose_frames, &rounds, c);
     }
 
@@ -1722,7 +1737,7 @@ async fn run_analyze_job(
     );
 
     let rounds_for_compute = rounds.clone();
-    let calib_for_compute = calib.clone();
+    let calib_for_compute = scaled_calib.clone();
     let bpose_path_write = bpose_path.clone();
     let model_id_header = model_id.clone();
     let (pose_frames, metrics) = {
@@ -1738,8 +1753,8 @@ async fn run_analyze_job(
                 header: BposeHeader {
                     version: BPOSE_VERSION,
                     fps,
-                    width: width.min(u16::MAX as u32) as u16,
-                    height: height.min(u16::MAX as u32) as u16,
+                    width: pose_width.min(u16::MAX as u32) as u16,
+                    height: pose_height.min(u16::MAX as u32) as u16,
                     model_id: model_id_header,
                     frame_count: pose_frames.len() as u32,
                     ring_json,
@@ -2210,7 +2225,9 @@ async fn run_recoach_job(
     if round_metrics.is_empty() {
         let rounds = ctx.repo.list_rounds(&session_id).await.unwrap_or_default();
         if !rounds.is_empty() {
-            let calib = parse_calibration(&session).ok().flatten();
+            let calib = parse_calibration(&session).ok().flatten().map(|c| {
+                c.to_pixel_space(u32::from(bpose.header.width), u32::from(bpose.header.height))
+            });
             let frames = bpose.frames;
             let rounds_for_compute = rounds.clone();
             if let Ok(computed) = tokio::task::spawn_blocking(move || {

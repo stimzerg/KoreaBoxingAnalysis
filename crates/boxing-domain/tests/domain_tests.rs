@@ -73,6 +73,64 @@ fn ring_calibration_default_size() {
 }
 
 #[test]
+fn ring_calibration_to_pixel_space_scales_only_normalized_coords() {
+    let norm = RingCalibration {
+        corners: [
+            Point2D { x: -0.02, y: 0.1 },
+            Point2D { x: 1.02, y: 0.1 },
+            Point2D { x: 0.9, y: 0.95 },
+            Point2D { x: 0.1, y: 0.95 },
+        ],
+        width_m: 5.5,
+        height_m: 5.5,
+        red_post: Point2D { x: 0.1, y: 0.2 },
+        blue_post: Point2D { x: 0.9, y: 0.8 },
+    };
+    let scaled = norm.to_pixel_space(1280, 720);
+    assert!((scaled.corners[0].x - (-25.6)).abs() < 1e-3);
+    assert!((scaled.corners[0].y - 72.0).abs() < 1e-3);
+    assert!((scaled.corners[1].x - 1305.6).abs() < 1e-3);
+    assert!((scaled.corners[2].x - 1152.0).abs() < 1e-3);
+    assert!((scaled.corners[2].y - 684.0).abs() < 1e-3);
+    assert!((scaled.red_post.x - 128.0).abs() < 1e-3);
+    assert!((scaled.red_post.y - 144.0).abs() < 1e-3);
+    assert!((scaled.blue_post.x - 1152.0).abs() < 1e-3);
+    assert!((scaled.blue_post.y - 576.0).abs() < 1e-3);
+    assert_eq!(scaled.width_m, 5.5);
+    assert_eq!(scaled.height_m, 5.5);
+
+    // Zero dimensions leave calibration unchanged.
+    assert_eq!(norm.to_pixel_space(0, 720), norm);
+    assert_eq!(norm.to_pixel_space(1280, 0), norm);
+
+    // Pixel-space calibrations are returned unchanged.
+    let px = RingCalibration {
+        corners: [
+            Point2D { x: 100.0, y: 120.0 },
+            Point2D { x: 1100.0, y: 120.0 },
+            Point2D { x: 1180.0, y: 680.0 },
+            Point2D { x: 60.0, y: 680.0 },
+        ],
+        width_m: 6.0,
+        height_m: 6.0,
+        red_post: Point2D { x: 100.0, y: 120.0 },
+        blue_post: Point2D { x: 1180.0, y: 680.0 },
+    };
+    assert_eq!(px.to_pixel_space(1280, 720), px);
+
+    // Out-of-slack or non-finite values leave calibration unchanged.
+    let mut out_of_slack = norm.clone();
+    out_of_slack.blue_post.x = 1.06;
+    assert_eq!(out_of_slack.to_pixel_space(1280, 720), out_of_slack);
+
+    let mut non_finite = norm;
+    non_finite.red_post.y = f32::NAN;
+    let untouched = non_finite.to_pixel_space(1280, 720);
+    assert!(untouched.red_post.y.is_nan());
+    assert_eq!(untouched.corners, non_finite.corners);
+}
+
+#[test]
 fn validate_report_refs_rejects_hallucinated_ids() {
     let valid_events: HashSet<String> = ["ev-red-1", "ev-red-2", "ev-blue-1", "ev-blue-2"]
         .into_iter()

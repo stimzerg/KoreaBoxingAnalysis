@@ -1794,3 +1794,284 @@ async fn reanalyzing_same_session_replaces_pending_missions_without_duplicates()
     );
     assert_eq!(achieved_count, 1, "already-evaluated missions must not be deleted");
 }
+
+struct CustomProbeMediaPipeline {
+    frames: Vec<DecodedVideoFrame>,
+    duration_ms: u64,
+    probe_width: u32,
+    probe_height: u32,
+    pcm: Vec<f32>,
+}
+
+#[async_trait]
+impl MediaPipeline for CustomProbeMediaPipeline {
+    async fn probe(
+        &self,
+        _ffprobe_bin: &Path,
+        _video_path: &Path,
+    ) -> Result<VideoProbeInfo, String> {
+        Ok(VideoProbeInfo {
+            duration_ms: self.duration_ms,
+            fps: 10.0,
+            is_vfr: false,
+            width: self.probe_width,
+            height: self.probe_height,
+            video_codec: "h264".to_string(),
+            audio_codec: Some("aac".to_string()),
+            creation_time_iso: None,
+            needs_proxy: false,
+        })
+    }
+
+    async fn transcode_proxy(
+        &self,
+        _ffmpeg_bin: &Path,
+        _input: &Path,
+        _output: &Path,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn extract_audio_pcm(
+        &self,
+        _ffmpeg_bin: &Path,
+        _video_path: &Path,
+    ) -> Result<Vec<f32>, String> {
+        Ok(self.pcm.clone())
+    }
+
+    async fn stream_frames(
+        &self,
+        _ffmpeg_bin: &Path,
+        _ffprobe_bin: &Path,
+        _video_path: &Path,
+        _sample_fps: f32,
+        cancel_token: tokio_util::sync::CancellationToken,
+        tx: tokio::sync::mpsc::Sender<DecodedVideoFrame>,
+    ) -> Result<(), String> {
+        for frame in &self.frames {
+            if cancel_token.is_cancelled() {
+                break;
+            }
+            if tx.send(frame.clone()).await.is_err() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    async fn decode_single_frame(
+        &self,
+        _ffmpeg_bin: &Path,
+        _ffprobe_bin: &Path,
+        _video_path: &Path,
+        pts_ms: u64,
+    ) -> Result<Option<DecodedVideoFrame>, String> {
+        Ok(self
+            .frames
+            .iter()
+            .min_by_key(|f| f.pts_ms.abs_diff(pts_ms))
+            .cloned())
+    }
+}
+
+#[tokio::test]
+async fn normalized_calibration_scales_to_decoded_pose_dims_and_filters_spectator() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = StorageRepo::open_sqlite(Path::new(":memory:"))
+        .await
+        .expect("open sqlite");
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+    let catalog = Arc::new(
+        RoleModelCatalog::from_json_str(include_str!("../../../catalog/role_models.seed.json"))
+            .expect("catalog"),
+    );
+
+    // Normalized [0, 1] ring polygon inside 1280x720 frame: x in [128, 1152], y in [108, 648].
+    let norm_calib = RingCalibration {
+        corners: [
+            Point2D { x: 0.10, y: 0.15 },
+            Point2D { x: 0.90, y: 0.15 },
+            Point2D { x: 0.90, y: 0.90 },
+            Point2D { x: 0.10, y: 0.90 },
+        ],
+        width_m: 5.5,
+        height_m: 5.5,
+        red_post: Point2D { x: 0.15, y: 0.80 },
+        blue_post: Point2D { x: 0.85, y: 0.80 },
+    };
+
+    let frame_count = 16usize;
+    let decoded_w = 1280u32;
+    let decoded_h = 720u32;
+    let video_frames: Vec<DecodedVideoFrame> = (0..frame_count)
+        .map(|i| DecodedVideoFrame {
+            pts_ms: (i as u64) * 200,
+            width: decoded_w,
+            height: decoded_h,
+            rgb: vec![80u8; (decoded_w * decoded_h * 3) as usize],
+        })
+        .collect();
+
+    // Two boxers moving horizontally inside [128..1152, 108..648] plus an apron spectator at y=700.
+    let detections: Vec<Vec<DetectedPerson>> = (0..frame_count)
+        .map(|i| {
+            let shift = (i as f32) * 10.0;
+            let foot_y = 580.0;
+            let sh_y = foot_y - 310.0;
+            let red_x = 220.0 + shift;
+            let blue_x = 1040.0 - shift;
+            let red = make_boxer(
+                None,
+                1,
+                red_x,
+                foot_y,
+                (red_x + 30.0, sh_y),
+                (red_x - 20.0, sh_y - 20.0),
+            );
+            let blue = make_boxer(
+                None,
+                2,
+                blue_x,
+                foot_y,
+                (blue_x - 30.0, sh_y),
+                (blue_x + 20.0, sh_y - 20.0),
+            );
+            let spectator = make_boxer(
+                None,
+                3,
+                640.0,
+                705.0, // Below y=0.90*720=648 -> outside ring canvas apron!
+                (660.0, 395.0),
+                (620.0, 395.0),
+            );
+            vec![red, blue, spectator]
+        })
+        .collect();
+
+    let create_calls = Arc::new(AtomicUsize::new(0));
+    let detect_calls = Arc::new(AtomicUsize::new(0));
+    let drop_count = Arc::new(AtomicUsize::new(0));
+    let active_in_gpu = Arc::new(AtomicUsize::new(0));
+    let max_concurrent = Arc::new(AtomicUsize::new(0));
+    let drops_seen = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+
+    let scheduler = JobScheduler::new(
+        repo.clone(),
+        secrets.clone(),
+        tmp.path().to_path_buf(),
+        catalog.clone(),
+    )
+    .with_detector_factory(Arc::new(MockDetectorFactory {
+        frames: detections,
+        create_calls,
+        detect_calls,
+        drop_count: drop_count.clone(),
+        active_in_gpu: active_in_gpu.clone(),
+        max_concurrent: max_concurrent.clone(),
+    }))
+    .with_coach_factory(Arc::new(MockCoachFactory {
+        drop_count,
+        drops_seen_on_call: drops_seen,
+        active_in_gpu,
+        max_concurrent,
+        delay: Duration::ZERO,
+        entered: None,
+    }))
+    .with_media_pipeline(Arc::new(CustomProbeMediaPipeline {
+        frames: video_frames,
+        duration_ms: 3_200,
+        probe_width: 1920,
+        probe_height: 1080,
+        pcm: vec![0.0; 16_000],
+    }));
+
+    let video_dir = tmp.path().join("videos");
+    tokio::fs::create_dir_all(&video_dir).await.unwrap();
+    let vpath = video_dir.join("norm-scale.mp4");
+    tokio::fs::write(&vpath, b"fake-mp4").await.unwrap();
+
+    repo.create_session(&NewSession {
+        id: "sess-norm-scale".to_string(),
+        video_path: vpath.to_string_lossy().to_string(),
+        proxy_path: None,
+        video_hash: None,
+        recorded_date: "2026-12-28".to_string(),
+        date_source: DateSource::Manual,
+        duration_ms: 3_200,
+        fps: 10.0,
+        width: 1920,
+        height: 1080,
+        red_profile_id: None,
+        blue_profile_id: None,
+        red_display_name: Some("홍프로".to_string()),
+        blue_display_name: Some("청프로".to_string()),
+        primary_corner: Some(Corner::Red),
+        ring_preset_id: None,
+        calibration_json: Some(serde_json::to_string(&norm_calib).unwrap()),
+        pose_cache_path: None,
+        pose_model_id: None,
+        status: "registered".to_string(),
+    })
+    .await
+    .unwrap();
+
+    let mut rx = scheduler.subscribe();
+    let job_id = scheduler.enqueue_analyze(
+        "sess-norm-scale".to_string(),
+        AnalyzeOptions {
+            provider_id: Some("mock-coach".to_string()),
+            ..Default::default()
+        },
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let ev = tokio::time::timeout_at(deadline, rx.recv())
+            .await
+            .expect("analyze timeout")
+            .expect("recv ok");
+        if ev.job_id == job_id && matches!(ev.stage, JobStage::Completed | JobStage::Failed) {
+            assert_eq!(ev.stage, JobStage::Completed, "job failed: {}", ev.message);
+            break;
+        }
+    }
+
+    let updated = repo.get_session("sess-norm-scale").await.unwrap().unwrap();
+    let bpose_path = updated.pose_cache_path.expect("bpose path set");
+    let bpose = boxing_storage::read_bpose(Path::new(&bpose_path)).expect("read bpose");
+
+    // Must record actual decoded dimensions (1280x720), not raw probe (1920x1080).
+    assert_eq!(bpose.header.width, 1280);
+    assert_eq!(bpose.header.height, 720);
+    assert_eq!(bpose.frames.len(), frame_count);
+
+    for frame in &bpose.frames {
+        assert_eq!(
+            frame.persons.len(),
+            2,
+            "apron spectator at y=705 must be dropped while keeping 2 boxers (frame {})",
+            frame.frame_idx
+        );
+        let mut corners: Vec<Corner> = frame.persons.iter().filter_map(|p| p.corner).collect();
+        corners.sort_by_key(|c| matches!(c, Corner::Blue));
+        assert_eq!(
+            corners,
+            vec![Corner::Red, Corner::Blue],
+            "both boxers must receive corner-post assignments on frame {}",
+            frame.frame_idx
+        );
+    }
+
+    let metrics = repo.list_round_metrics("sess-norm-scale").await.unwrap();
+    assert_eq!(metrics.len(), 2);
+    for m in &metrics {
+        assert!(
+            m.distance_moved_m > 0.2 && m.distance_moved_m < 5.0,
+            "expected realistic non-zero floor distance for {:?}, got {}m",
+            m.corner,
+            m.distance_moved_m
+        );
+    }
+}
+

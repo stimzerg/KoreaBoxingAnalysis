@@ -59,6 +59,42 @@ impl Default for RingCalibration {
     }
 }
 
+impl RingCalibration {
+    /// Scales normalized `[0, 1]` coordinates (with `[-0.05, 1.05]` slack) to
+    /// pixel coordinates `(width, height)`. Leaves pixel-space calibrations and
+    /// zero-sized frames untouched.
+    pub fn to_pixel_space(&self, width: u32, height: u32) -> Self {
+        if width == 0 || height == 0 {
+            return self.clone();
+        }
+        let is_normalized = |p: &Point2D| {
+            p.x.is_finite()
+                && p.y.is_finite()
+                && (-0.05..=1.05).contains(&p.x)
+                && (-0.05..=1.05).contains(&p.y)
+        };
+        let all_normalized = self.corners.iter().all(is_normalized)
+            && is_normalized(&self.red_post)
+            && is_normalized(&self.blue_post);
+        if !all_normalized {
+            return self.clone();
+        }
+        let w = width as f32;
+        let h = height as f32;
+        let scale = |p: Point2D| Point2D {
+            x: p.x * w,
+            y: p.y * h,
+        };
+        Self {
+            corners: self.corners.map(scale),
+            width_m: self.width_m,
+            height_m: self.height_m,
+            red_post: scale(self.red_post),
+            blue_post: scale(self.blue_post),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RoundSegment {
     pub id: String,

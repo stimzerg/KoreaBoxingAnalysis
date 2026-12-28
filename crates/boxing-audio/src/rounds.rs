@@ -1,4 +1,4 @@
-use crate::detector::BuzzerCandidate;
+use crate::detector::{same_harmonic_family, BuzzerCandidate};
 use boxing_domain::RoundSegment;
 
 const PRE_WINDOW_SECS: usize = 5;
@@ -8,9 +8,13 @@ const MIN_TRAILING_PARTIAL_MS: u64 = 5_000;
 
 const DOMINANT_MIN_CANDIDATES: usize = 3;
 const DOMINANT_MIN_MAX_SNR: f32 = 30.0;
-const FREQ_MATCH_HZ: f32 = 60.0;
-const HARMONIC_REL_TOL: f32 = 0.03;
 const OUTLIER_SNR_RATIO: f32 = 0.45;
+const WEAK_SPIKE_SNR_RATIO: f32 = 0.55;
+const WEAK_SPIKE_MAX_DUR_MS: u64 = 350;
+const WEAK_SPIKE_ACTION_PENALTY: f32 = -6.0;
+const SINGLE_FAMILY_STD_ROUND_BONUS: f32 = 2.0;
+const FAMILY_IGNORE_HIGH_SNR_PENALTY: f32 = -5.0;
+const FAMILY_HIGH_SNR_RATIO: f32 = 0.50;
 
 const PARTIAL_R1_MIN_MS: u64 = 15_000;
 const PARTIAL_R1_MAX_MS: u64 = 210_000;
@@ -53,6 +57,11 @@ enum Action {
     StartRound,
     EndRound,
     EndPartialR1,
+}
+
+struct DpSolution {
+    rounds: Vec<RoundSegment>,
+    selection_score: f32,
 }
 
 fn median(values: &mut [f32]) -> f32 {
@@ -106,41 +115,92 @@ fn adaptive_motion_stats(motion_energy_1hz: &[f32]) -> Option<(f32, f32)> {
     Some((threshold, weight))
 }
 
-fn freqs_in_same_family(f1: f32, f2: f32) -> bool {
-    if !f1.is_finite() || !f2.is_finite() || f1 <= 0.0 || f2 <= 0.0 {
-        return false;
+fn median_finite_snr(candidates: &[&BuzzerCandidate]) -> f32 {
+    let mut snrs: Vec<f32> = candidates
+        .iter()
+        .map(|c| c.snr)
+        .filter(|v| v.is_finite())
+        .collect();
+    if snrs.is_empty() {
+        return 0.0;
     }
-    if (f1 - f2).abs() <= FREQ_MATCH_HZ {
-        return true;
+    median(&mut snrs)
+}
+
+/// Partitions candidates into harmonic families greedily by largest member count
+/// (tie-broken by total finite SNR) so `{f, 1.5f, 2f}` stay grouped together.
+fn partition_harmonic_families<'a>(ordered: &[&'a BuzzerCandidate]) -> Vec<Vec<&'a BuzzerCandidate>> {
+    let mut assigned = vec![false; ordered.len()];
+    let mut families = Vec::new();
+
+    loop {
+        let mut best_mask: Option<Vec<bool>> = None;
+        let mut best_count = 0_usize;
+        let mut best_total_snr = f32::NEG_INFINITY;
+
+        for (i, anchor) in ordered.iter().enumerate() {
+            if assigned[i] {
+                continue;
+            }
+            let mut mask = vec![false; ordered.len()];
+            let mut count = 0_usize;
+            let mut total_snr = 0.0_f32;
+            for (j, cand) in ordered.iter().enumerate() {
+                if !assigned[j] && same_harmonic_family(anchor.peak_freq_hz, cand.peak_freq_hz) {
+                    mask[j] = true;
+                    count += 1;
+                    if cand.snr.is_finite() {
+                        total_snr += cand.snr;
+                    }
+                }
+            }
+            if count > best_count || (count == best_count && total_snr > best_total_snr) {
+                best_count = count;
+                best_total_snr = total_snr;
+                best_mask = Some(mask);
+            }
+        }
+
+        let Some(mask) = best_mask else {
+            break;
+        };
+        let mut family = Vec::with_capacity(best_count);
+        for (idx, &in_fam) in mask.iter().enumerate() {
+            if in_fam {
+                assigned[idx] = true;
+                family.push(ordered[idx]);
+            }
+        }
+        if !family.is_empty() {
+            families.push(family);
+        }
     }
-    let ratio = f1.max(f2) / f1.min(f2);
-    let near_3_2 = (ratio - 1.5).abs() <= 1.5 * HARMONIC_REL_TOL;
-    let near_2_1 = (ratio - 2.0).abs() <= 2.0 * HARMONIC_REL_TOL;
-    near_3_2 || near_2_1
+
+    families
 }
 
 /// Drops weak out-of-family spikes while preserving harmonic timer overtones
 /// (for example `3359.4 Hz / 2250.0 Hz = 1.493`, within 3% of `3/2`).
-fn filter_nonharmonic_outliers(ordered: Vec<&BuzzerCandidate>) -> Vec<&BuzzerCandidate> {
+fn filter_nonharmonic_outliers<'a>(ordered: &[&'a BuzzerCandidate]) -> Vec<&'a BuzzerCandidate> {
     let max_snr = ordered
         .iter()
         .map(|c| c.snr)
         .filter(|v| v.is_finite())
         .fold(0.0_f32, f32::max);
     if ordered.len() < DOMINANT_MIN_CANDIDATES || max_snr < DOMINANT_MIN_MAX_SNR {
-        return ordered;
+        return ordered.to_vec();
     }
 
     let mut best_family: Vec<bool> = vec![false; ordered.len()];
     let mut best_count = 0_usize;
     let mut best_total_snr = f32::NEG_INFINITY;
 
-    for anchor in &ordered {
+    for anchor in ordered {
         let mut mask = vec![false; ordered.len()];
         let mut count = 0_usize;
         let mut total_snr = 0.0_f32;
         for (idx, cand) in ordered.iter().enumerate() {
-            if freqs_in_same_family(anchor.peak_freq_hz, cand.peak_freq_hz) {
+            if same_harmonic_family(anchor.peak_freq_hz, cand.peak_freq_hz) {
                 mask[idx] = true;
                 count += 1;
                 if cand.snr.is_finite() {
@@ -161,15 +221,15 @@ fn filter_nonharmonic_outliers(ordered: Vec<&BuzzerCandidate>) -> Vec<&BuzzerCan
         .filter_map(|(idx, c)| (best_family[idx] && c.snr.is_finite()).then_some(c.snr))
         .collect();
     if dom_snrs.is_empty() {
-        return ordered;
+        return ordered.to_vec();
     }
     let dom_med_snr = median(&mut dom_snrs);
     let min_allowed_snr = OUTLIER_SNR_RATIO * dom_med_snr;
 
     ordered
-        .into_iter()
+        .iter()
         .enumerate()
-        .filter_map(|(idx, cand)| {
+        .filter_map(|(idx, &cand)| {
             if best_family[idx] || (cand.snr.is_finite() && cand.snr >= min_allowed_snr) {
                 Some(cand)
             } else {
@@ -285,7 +345,9 @@ fn round_duration_score(dt_ms: u64) -> Option<f32> {
     } else if (45_000..105_000).contains(&dt_ms) || (195_001..=260_000).contains(&dt_ms) {
         3.0
     } else if (5_000..45_000).contains(&dt_ms) {
-        0.5
+        // Penalize circuit-timer intervals (e.g. 30s) so alternating 30s round+rest
+        // cycles cannot outscore genuine sparring rounds.
+        -8.0
     } else {
         // 260..=300s remains admissible only with strong evidence, without bonus.
         0.0
@@ -322,6 +384,18 @@ fn ignore_penalty(snr: f32, max_snr: f32) -> f32 {
     -1.0 - norm * 1.5
 }
 
+fn weak_spike_penalty(cand: &BuzzerCandidate, count: usize, med_snr: f32) -> f32 {
+    if count < DOMINANT_MIN_CANDIDATES || med_snr <= 0.0 || !cand.snr.is_finite() {
+        return 0.0;
+    }
+    let dur_ms = cand.end_ms.saturating_sub(cand.start_ms);
+    if cand.snr < WEAK_SPIKE_SNR_RATIO * med_snr && dur_ms < WEAK_SPIKE_MAX_DUR_MS {
+        WEAK_SPIKE_ACTION_PENALTY
+    } else {
+        0.0
+    }
+}
+
 fn state_index(state: State, n: usize) -> usize {
     match state {
         State::BeforeFirst => 0,
@@ -347,41 +421,28 @@ fn update_best(layer: &mut [Option<DpEntry>], n: usize, next: State, candidate: 
     }
 }
 
-/// Filters weak non-harmonic outlier spikes and segments sparring rounds using a
-/// cadence + contrast-weighted motion DP solver.
-///
-/// Works cleanly both when 1Hz motion energy is available (including noisy low-contrast
-/// gym footage) and when motion energy is empty/flat.
-pub fn segment_rounds(
-    candidates: &[BuzzerCandidate],
+fn solve_rounds_dp(
+    subset: &[&BuzzerCandidate],
     motion_energy_1hz: &[f32],
+    motion_stats: Option<(f32, f32)>,
     duration_ms: u64,
-) -> Vec<RoundSegment> {
-    if candidates.is_empty() {
-        return Vec::new();
-    }
-
-    let mut ordered: Vec<&BuzzerCandidate> = candidates
-        .iter()
-        .filter(|c| c.start_ms <= duration_ms)
-        .collect();
-    ordered.sort_by_key(|c| c.start_ms);
-
-    let filtered = filter_nonharmonic_outliers(ordered);
-    let n = filtered.len();
+    is_single_family: bool,
+) -> Option<DpSolution> {
+    let n = subset.len();
     if n == 0 {
-        return Vec::new();
+        return None;
     }
 
-    let max_snr = filtered
+    let max_snr = subset
         .iter()
         .map(|c| c.snr)
         .filter(|v| v.is_finite())
         .fold(0.0_f32, f32::max);
+    let med_snr = median_finite_snr(subset);
 
     let (motion_hints, motion_weight): (Vec<MotionHint>, f32) =
-        if let Some((threshold, weight)) = adaptive_motion_stats(motion_energy_1hz) {
-            let hints = filtered
+        if let Some((threshold, weight)) = motion_stats {
+            let hints = subset
                 .iter()
                 .map(|c| motion_hint_for_candidate(c, motion_energy_1hz, threshold))
                 .collect();
@@ -400,10 +461,11 @@ pub fn segment_rounds(
     });
     layers.push(init_layer);
 
-    for (i, cand) in filtered.iter().enumerate() {
+    for (i, cand) in subset.iter().enumerate() {
         let hint = motion_hints[i];
         let ign_score = ignore_penalty(cand.snr, max_snr)
             + motion_score(hint, motion_weight, Action::Ignore);
+        let spike_pen = weak_spike_penalty(cand, n, med_snr);
         let mut next_layer = vec![None; num_states];
 
         for (s_idx, entry_opt) in layers[i].iter().enumerate() {
@@ -433,6 +495,7 @@ pub fn segment_rounds(
                         State::InRound(i),
                         DpEntry {
                             score: entry.score
+                                + spike_pen
                                 + motion_score(hint, motion_weight, Action::StartRound),
                             prev_state: Some(state),
                             action: Action::StartRound,
@@ -446,6 +509,7 @@ pub fn segment_rounds(
                             State::InRest(i),
                             DpEntry {
                                 score: entry.score
+                                    + spike_pen
                                     + motion_score(hint, motion_weight, Action::EndPartialR1),
                                 prev_state: Some(state),
                                 action: Action::EndPartialR1,
@@ -454,7 +518,7 @@ pub fn segment_rounds(
                     }
                 }
                 State::InRound(start_idx) => {
-                    let dt = cand.start_ms.saturating_sub(filtered[start_idx].start_ms);
+                    let dt = cand.start_ms.saturating_sub(subset[start_idx].start_ms);
                     if let Some(cadence) = round_duration_score(dt) {
                         update_best(
                             &mut next_layer,
@@ -463,6 +527,7 @@ pub fn segment_rounds(
                             DpEntry {
                                 score: entry.score
                                     + cadence
+                                    + spike_pen
                                     + motion_score(hint, motion_weight, Action::EndRound),
                                 prev_state: Some(state),
                                 action: Action::EndRound,
@@ -471,7 +536,7 @@ pub fn segment_rounds(
                     }
                 }
                 State::InRest(end_idx) => {
-                    let dt = cand.start_ms.saturating_sub(filtered[end_idx].start_ms);
+                    let dt = cand.start_ms.saturating_sub(subset[end_idx].start_ms);
                     if let Some(cadence) = rest_duration_score(dt) {
                         update_best(
                             &mut next_layer,
@@ -480,6 +545,7 @@ pub fn segment_rounds(
                             DpEntry {
                                 score: entry.score
                                     + cadence
+                                    + spike_pen
                                     + motion_score(hint, motion_weight, Action::StartRound),
                                 prev_state: Some(state),
                                 action: Action::StartRound,
@@ -502,7 +568,7 @@ pub fn segment_rounds(
         let state = index_to_state(s_idx, n);
         let terminal_penalty = match state {
             State::InRound(start_idx) => {
-                if duration_ms > filtered[start_idx].start_ms.saturating_add(MIN_TRAILING_PARTIAL_MS) {
+                if duration_ms > subset[start_idx].start_ms.saturating_add(MIN_TRAILING_PARTIAL_MS) {
                     TRAILING_OPEN_PENALTY
                 } else {
                     // Never let an un-emittable trailing open round beat a valid terminal state.
@@ -517,9 +583,7 @@ pub fn segment_rounds(
         }
     }
 
-    let Some((mut cur_state, _)) = best_final else {
-        return Vec::new();
-    };
+    let (mut cur_state, dp_score) = best_final?;
 
     let mut actions = vec![Action::Ignore; n];
     for i in (1..=n).rev() {
@@ -532,10 +596,19 @@ pub fn segment_rounds(
 
     let mut rounds: Vec<RoundSegment> = Vec::new();
     let mut open_start: Option<&BuzzerCandidate> = None;
+    let mut ignored_high_snr = 0_usize;
 
-    for (cand, action) in filtered.iter().zip(actions) {
+    for (cand, &action) in subset.iter().zip(actions.iter()) {
         match action {
-            Action::Init | Action::Ignore => {}
+            Action::Init => {}
+            Action::Ignore => {
+                if med_snr > 0.0
+                    && cand.snr.is_finite()
+                    && cand.snr >= FAMILY_HIGH_SNR_RATIO * med_snr
+                {
+                    ignored_high_snr += 1;
+                }
+            }
             Action::StartRound => {
                 open_start = Some(cand);
             }
@@ -576,5 +649,76 @@ pub fn segment_rounds(
         }
     }
 
-    rounds
+    let standard_rounds = rounds
+        .iter()
+        .filter(|r| !r.is_partial && (105_000..=195_000).contains(&r.end_ms.saturating_sub(r.start_ms)))
+        .count();
+    let consistency_bonus = if is_single_family {
+        SINGLE_FAMILY_STD_ROUND_BONUS * standard_rounds as f32
+    } else {
+        0.0
+    };
+    let ignore_excess_pen = FAMILY_IGNORE_HIGH_SNR_PENALTY * ignored_high_snr as f32;
+
+    Some(DpSolution {
+        rounds,
+        selection_score: dp_score + consistency_bonus + ignore_excess_pen,
+    })
+}
+
+/// Segments sparring rounds by running the cadence + contrast-weighted motion DP
+/// independently per harmonic buzzer family (plus the combined outlier-filtered set
+/// as a fallback for heterogeneous-bell gyms).
+///
+/// Works cleanly both when 1Hz motion energy is available (including noisy low-contrast
+/// gym footage) and when motion energy is empty/flat.
+pub fn segment_rounds(
+    candidates: &[BuzzerCandidate],
+    motion_energy_1hz: &[f32],
+    duration_ms: u64,
+) -> Vec<RoundSegment> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+
+    let mut ordered: Vec<&BuzzerCandidate> = candidates
+        .iter()
+        .filter(|c| c.start_ms <= duration_ms)
+        .collect();
+    ordered.sort_by_key(|c| c.start_ms);
+    if ordered.is_empty() {
+        return Vec::new();
+    }
+
+    let motion_stats = adaptive_motion_stats(motion_energy_1hz);
+    let families = partition_harmonic_families(&ordered);
+    let mut best: Option<DpSolution> = None;
+
+    for family in &families {
+        if let Some(sol) = solve_rounds_dp(family, motion_energy_1hz, motion_stats, duration_ms, true)
+        {
+            if best
+                .as_ref()
+                .is_none_or(|cur| sol.selection_score > cur.selection_score)
+            {
+                best = Some(sol);
+            }
+        }
+    }
+
+    if families.len() > 1 {
+        let filtered = filter_nonharmonic_outliers(&ordered);
+        if let Some(sol) =
+            solve_rounds_dp(&filtered, motion_energy_1hz, motion_stats, duration_ms, false)
+        {
+            if best
+                .as_ref()
+                .is_none_or(|cur| sol.selection_score > cur.selection_score)
+            {
+                best = Some(sol);
+            }
+        }
+    }
+
+    best.map(|sol| sol.rounds).unwrap_or_default()
 }

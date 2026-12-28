@@ -373,3 +373,111 @@ fn nan_snr_yields_finite_default_confidence() {
     assert!(rounds[0].confidence.is_finite());
     assert_eq!(rounds[0].confidence, 0.5);
 }
+
+#[test]
+fn dual_timer_pcm_isolates_2250hz_sparring_bells_from_louder_2975hz_circuit_timer() {
+    let sr = 16_000_u32;
+    let duration_s = 568_usize;
+    let mut pcm = vec![0.0_f32; sr as usize * duration_s];
+    for (i, sample) in pcm.iter_mut().enumerate() {
+        let t = i as f64 / sr as f64;
+        *sample = (0.20 * (2.0 * PI * 120.0 * t).sin()
+            + 0.12 * (2.0 * PI * 800.0 * t).sin()) as f32;
+    }
+
+    let add_tone = |buf: &mut [f32], start_s: f64, dur_s: f64, freq_hz: f64, amp: f64| {
+        let start_idx = (start_s * sr as f64).round() as usize;
+        let len = (dur_s * sr as f64).round() as usize;
+        for offset in 0..len {
+            let idx = start_idx + offset;
+            if idx >= buf.len() {
+                break;
+            }
+            let t = idx as f64 / sr as f64;
+            buf[idx] += (amp * (2.0 * PI * freq_hz * t).sin()) as f32;
+        }
+    };
+
+    // Louder 2975 Hz circuit timer beeping every 30s (incl. ~13-14s away from sparring bells).
+    for s in (28..=538).step_by(30) {
+        add_tone(&mut pcm, s as f64, 0.8, 2975.0, 0.45);
+    }
+
+    // Quieter true 2250 Hz sparring bells (partial R1 + 2 full rounds).
+    let sparring_bells = [73.0_f64, 103.0, 283.0, 314.0, 494.0];
+    for &s in &sparring_bells {
+        add_tone(&mut pcm, s, 0.9, 2250.0, 0.15);
+    }
+
+    let buzzers = detect_buzzers(&pcm, sr, None);
+    let bells_2250: Vec<&BuzzerCandidate> = buzzers
+        .iter()
+        .filter(|b| (b.peak_freq_hz - 2250.0).abs() <= 60.0)
+        .collect();
+    assert_eq!(
+        bells_2250.len(),
+        sparring_bells.len(),
+        "per-family refractory must preserve all 2250Hz bells despite louder 2975Hz timer 13-14s away: {buzzers:?}"
+    );
+
+    let rounds = segment_rounds(&buzzers, &[], (duration_s as u64) * 1000);
+    assert_eq!(rounds.len(), 3, "expected 3 sparring rounds, got: {rounds:?}");
+
+    assert_eq!(rounds[0].start_ms, 0);
+    assert!((rounds[0].end_ms as i64 - 73_000).abs() <= 200);
+    assert!(rounds[0].is_partial);
+
+    assert!((rounds[1].start_ms as i64 - 103_000).abs() <= 200);
+    assert!((rounds[1].end_ms as i64 - 283_000).abs() <= 200);
+    assert!(!rounds[1].is_partial);
+
+    assert!((rounds[2].start_ms as i64 - 314_000).abs() <= 200);
+    assert!((rounds[2].end_ms as i64 - 494_000).abs() <= 200);
+    assert!(!rounds[2].is_partial);
+}
+
+#[test]
+fn segment_rounds_2026_10_21_pattern_ignores_3968hz_spike() {
+    let candidates = vec![
+        BuzzerCandidate { start_ms: 61_140, end_ms: 62_820, peak_freq_hz: 2250.0, snr: 78.24 },
+        BuzzerCandidate { start_ms: 91_540, end_ms: 92_620, peak_freq_hz: 2250.0, snr: 76.48 },
+        BuzzerCandidate { start_ms: 272_420, end_ms: 273_540, peak_freq_hz: 2250.0, snr: 72.13 },
+        BuzzerCandidate { start_ms: 301_950, end_ms: 303_390, peak_freq_hz: 2250.0, snr: 79.89 },
+        BuzzerCandidate { start_ms: 424_430, end_ms: 424_620, peak_freq_hz: 3968.8, snr: 23.92 },
+        BuzzerCandidate { start_ms: 482_050, end_ms: 484_160, peak_freq_hz: 2250.0, snr: 148.99 },
+    ];
+    let rounds = segment_rounds(&candidates, &[], 492_983);
+    assert_eq!(rounds.len(), 3, "expected 3 rounds, got: {rounds:?}");
+    assert_eq!((rounds[0].start_ms, rounds[0].end_ms, rounds[0].is_partial), (0, 61_140, true));
+    assert_eq!((rounds[1].start_ms, rounds[1].end_ms, rounds[1].is_partial), (91_540, 272_420, false));
+    assert_eq!((rounds[2].start_ms, rounds[2].end_ms, rounds[2].is_partial), (301_950, 482_050, false));
+}
+
+#[test]
+fn segment_rounds_2026_12_09_pattern_keeps_five_rounds_and_partial_r5() {
+    let candidates = vec![
+        BuzzerCandidate { start_ms: 47_540, end_ms: 48_180, peak_freq_hz: 2250.0, snr: 63.73 },
+        BuzzerCandidate { start_ms: 227_540, end_ms: 228_380, peak_freq_hz: 2250.0, snr: 54.38 },
+        BuzzerCandidate { start_ms: 258_160, end_ms: 258_700, peak_freq_hz: 2250.0, snr: 52.82 },
+        BuzzerCandidate { start_ms: 437_900, end_ms: 439_780, peak_freq_hz: 2250.0, snr: 66.67 },
+        BuzzerCandidate { start_ms: 468_240, end_ms: 468_960, peak_freq_hz: 2250.0, snr: 63.75 },
+        BuzzerCandidate { start_ms: 544_560, end_ms: 544_800, peak_freq_hz: 4312.5, snr: 22.27 },
+        BuzzerCandidate { start_ms: 649_140, end_ms: 649_680, peak_freq_hz: 2250.0, snr: 59.20 },
+        BuzzerCandidate { start_ms: 678_830, end_ms: 679_890, peak_freq_hz: 2250.0, snr: 76.73 },
+        BuzzerCandidate { start_ms: 693_870, end_ms: 694_140, peak_freq_hz: 4296.9, snr: 37.30 },
+        BuzzerCandidate { start_ms: 726_980, end_ms: 727_140, peak_freq_hz: 3218.8, snr: 13.36 },
+        BuzzerCandidate { start_ms: 858_830, end_ms: 859_220, peak_freq_hz: 3359.4, snr: 34.00 },
+        BuzzerCandidate { start_ms: 888_960, end_ms: 889_860, peak_freq_hz: 2250.0, snr: 144.58 },
+        BuzzerCandidate { start_ms: 948_140, end_ms: 948_380, peak_freq_hz: 2281.2, snr: 29.48 },
+        BuzzerCandidate { start_ms: 948_940, end_ms: 949_100, peak_freq_hz: 2781.2, snr: 32.65 },
+        BuzzerCandidate { start_ms: 1_024_880, end_ms: 1_025_070, peak_freq_hz: 2703.1, snr: 25.46 },
+    ];
+    let rounds = segment_rounds(&candidates, &[], 1_067_100);
+    assert_eq!(rounds.len(), 5, "expected 5 rounds, got: {rounds:?}");
+    assert_eq!((rounds[0].start_ms, rounds[0].end_ms, rounds[0].is_partial), (47_540, 227_540, false));
+    assert_eq!((rounds[1].start_ms, rounds[1].end_ms, rounds[1].is_partial), (258_160, 437_900, false));
+    assert_eq!((rounds[2].start_ms, rounds[2].end_ms, rounds[2].is_partial), (468_240, 649_140, false));
+    assert_eq!((rounds[3].start_ms, rounds[3].end_ms, rounds[3].is_partial), (678_830, 858_830, false));
+    assert_eq!((rounds[4].start_ms, rounds[4].end_ms, rounds[4].is_partial), (888_960, 1_067_100, true));
+}
+
