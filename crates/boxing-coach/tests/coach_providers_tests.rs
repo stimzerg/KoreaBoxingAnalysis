@@ -21,6 +21,34 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
+/// Writes an executable test script via a short-lived `/bin/sh` child so the
+/// multi-threaded Rust test process never opens the script path for writing
+/// (avoiding parallel fork/exec `ETXTBSY` races on Linux).
+#[cfg(unix)]
+fn write_exec_script(path: &std::path::Path, content: &[u8]) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "umask 022 && cat > \"$1\" && chmod 0755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn /bin/sh to write executable test script");
+    {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        stdin.write_all(content).expect("write script bytes");
+    }
+    let status = child.wait().expect("wait for script writer");
+    assert!(
+        status.success(),
+        "failed to write executable script '{}': {status}",
+        path.display()
+    );
+}
+
 fn sample_metrics(corner: Corner) -> RoundMetrics {
     let mut punch_breakdown = BTreeMap::new();
     punch_breakdown.insert(PunchType::Jab, 12);
@@ -959,23 +987,12 @@ async fn cli_args_have_no_newlines_and_pipe_prompt_via_stdin() {
 
     #[cfg(unix)]
     {
-        use std::io::Write;
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::TempDir::new().unwrap();
         let script_path = dir.path().join("fake-cli.sh");
-        {
-            let mut file = std::fs::File::create(&script_path).unwrap();
-            writeln!(
-                file,
-                "#!/bin/sh\nprintf 'ARGS=[%s]\\n' \"$*\"\ncat\n"
-            )
-            .unwrap();
-            file.sync_all().unwrap();
-        }
-        let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script_path, perms).unwrap();
+        write_exec_script(
+            &script_path,
+            b"#!/bin/sh\nprintf 'ARGS=[%s]\\n' \"$*\"\ncat\n",
+        );
 
         let cli = CliCoachProvider::new(
             "cli-fake",
@@ -1016,25 +1033,14 @@ async fn cli_rejects_malicious_model_names_and_handles_large_stdout_without_dead
 
     #[cfg(unix)]
     {
-        use std::io::Write;
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::TempDir::new().unwrap();
 
         // 1. Child writes >128KB to stdout while also reading stdin (would deadlock if stdin wait precedes stdout drain).
         let big_script = dir.path().join("big-stdout.sh");
-        {
-            let mut file = std::fs::File::create(&big_script).unwrap();
-            writeln!(
-                file,
-                "#!/bin/sh\nawk 'BEGIN{{for(i=0;i<20000;i++) printf \"0123456789\"}}'\ncat >/dev/null\n"
-            )
-            .unwrap();
-            file.sync_all().unwrap();
-        }
-        let mut perms = std::fs::metadata(&big_script).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&big_script, perms).unwrap();
+        write_exec_script(
+            &big_script,
+            b"#!/bin/sh\nawk 'BEGIN{for(i=0;i<20000;i++) printf \"0123456789\"}'\ncat >/dev/null\n",
+        );
 
         let cli_big = CliCoachProvider::new(
             "cli-big",
@@ -1049,18 +1055,10 @@ async fn cli_rejects_malicious_model_names_and_handles_large_stdout_without_dead
 
         // 2. Large stderr is truncated in the returned error message.
         let err_script = dir.path().join("big-stderr.sh");
-        {
-            let mut file = std::fs::File::create(&err_script).unwrap();
-            writeln!(
-                file,
-                "#!/bin/sh\nawk 'BEGIN{{for(i=0;i<100;i++) printf \"ERR-123456\"}}' >&2\nexit 1\n"
-            )
-            .unwrap();
-            file.sync_all().unwrap();
-        }
-        let mut perms2 = std::fs::metadata(&err_script).unwrap().permissions();
-        perms2.set_mode(0o755);
-        std::fs::set_permissions(&err_script, perms2).unwrap();
+        write_exec_script(
+            &err_script,
+            b"#!/bin/sh\nawk 'BEGIN{for(i=0;i<100;i++) printf \"ERR-123456\"}' >&2\nexit 1\n",
+        );
 
         let cli_err = CliCoachProvider::new(
             "cli-err",
@@ -1275,9 +1273,6 @@ async fn lm_studio_provider_vision_and_json_schema_fallback() {
 
 #[cfg(unix)]
 fn write_mock_llama_server_script(dir: &std::path::Path) -> std::path::PathBuf {
-    use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
-
     let script = dir.join("mock-llama-server.py");
     let code = r#"#!/usr/bin/env python3
 import http.server
@@ -1381,12 +1376,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 server = http.server.HTTPServer((host, port), Handler)
 server.serve_forever()
 "#;
-    let mut f = std::fs::File::create(&script).unwrap();
-    f.write_all(code.as_bytes()).unwrap();
-    f.sync_all().unwrap();
-    let mut perms = std::fs::metadata(&script).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&script, perms).unwrap();
+    write_exec_script(&script, code.as_bytes());
     script
 }
 
@@ -1446,27 +1436,16 @@ async fn managed_llama_server_spawn_lifecycle_gemma_and_dory_loops() {
     let valid_catalog: HashSet<String> = ["high_guard"].into_iter().map(String::from).collect();
 
     for (idx, (loop_count, mmproj, model_name)) in cases.into_iter().enumerate() {
-        use std::io::Write;
-        use std::os::unix::fs::PermissionsExt;
-
         let log_path = dir.path().join(format!("llama-{idx}.jsonl"));
         let pid_path = dir.path().join(format!("llama-{idx}.pid"));
         let wrapper = dir.path().join(format!("wrap-{idx}.sh"));
-        {
-            let mut f = std::fs::File::create(&wrapper).unwrap();
-            writeln!(
-                f,
-                "#!/bin/sh\nMOCK_LLAMA_LOG='{}' MOCK_LLAMA_PID='{}' exec python3 '{}' \"$@\"",
-                log_path.display(),
-                pid_path.display(),
-                script.display()
-            )
-            .unwrap();
-            f.sync_all().unwrap();
-        }
-        let mut perms = std::fs::metadata(&wrapper).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&wrapper, perms).unwrap();
+        let wrapper_script = format!(
+            "#!/bin/sh\nMOCK_LLAMA_LOG='{}' MOCK_LLAMA_PID='{}' exec python3 '{}' \"$@\"\n",
+            log_path.display(),
+            pid_path.display(),
+            script.display()
+        );
+        write_exec_script(&wrapper, wrapper_script.as_bytes());
 
         let port = pick_free_port();
         let provider = ManagedLlamaServerProvider::spawn(
@@ -1580,9 +1559,6 @@ async fn cli_all_three_tools_end_to_end_and_extra_model_chars_rejected() {
 
     #[cfg(unix)]
     {
-        use std::io::Write;
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::TempDir::new().unwrap();
         let script = dir.path().join("mock-cli.py");
         let code = r#"#!/usr/bin/env python3
@@ -1634,14 +1610,7 @@ report = {
 }
 print(json.dumps(report, ensure_ascii=False))
 "#;
-        {
-            let mut f = std::fs::File::create(&script).unwrap();
-            f.write_all(code.as_bytes()).unwrap();
-            f.sync_all().unwrap();
-        }
-        let mut perms = std::fs::metadata(&script).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script, perms).unwrap();
+        write_exec_script(&script, code.as_bytes());
 
         let valid_events: HashSet<String> = ["ev-red-1", "ev-blue-1"]
             .into_iter()
@@ -1668,20 +1637,12 @@ print(json.dumps(report, ensure_ascii=False))
         ] {
             let log_path = dir.path().join(format!("cli-{}.jsonl", tool.binary_name()));
             let wrapper = dir.path().join(format!("wrap-{}.sh", tool.binary_name()));
-            {
-                let mut f = std::fs::File::create(&wrapper).unwrap();
-                writeln!(
-                    f,
-                    "#!/bin/sh\nMOCK_CLI_LOG='{}' exec python3 '{}' \"$@\"",
-                    log_path.display(),
-                    script.display()
-                )
-                .unwrap();
-                f.sync_all().unwrap();
-            }
-            let mut wp = std::fs::metadata(&wrapper).unwrap().permissions();
-            wp.set_mode(0o755);
-            std::fs::set_permissions(&wrapper, wp).unwrap();
+            let wrapper_script = format!(
+                "#!/bin/sh\nMOCK_CLI_LOG='{}' exec python3 '{}' \"$@\"\n",
+                log_path.display(),
+                script.display()
+            );
+            write_exec_script(&wrapper, wrapper_script.as_bytes());
 
             let cli = CliCoachProvider::new(
                 format!("cli-{}", tool.binary_name()),
@@ -2068,9 +2029,6 @@ fn is_loopback_http_url_allows_only_plain_http_loopback_hosts() {
 #[cfg(unix)]
 #[tokio::test]
 async fn managed_llama_spawn_rejects_port_conflict_when_child_exits() {
-    use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
-
     let dir = tempfile::tempdir().unwrap();
     let model = dir.path().join("model.gguf");
     std::fs::write(&model, b"gguf").unwrap();
@@ -2096,14 +2054,7 @@ async fn managed_llama_spawn_rejects_port_conflict_when_child_exits() {
 
     // Simulate llama-server exiting after brief delay (e.g., bind failure).
     let bin = dir.path().join("llama-server");
-    {
-        let mut f = std::fs::File::create(&bin).unwrap();
-        writeln!(f, "#!/bin/sh\nsleep 0.05\nexit 1").unwrap();
-        f.sync_all().unwrap();
-    }
-    let mut perms = std::fs::metadata(&bin).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&bin, perms).unwrap();
+    write_exec_script(&bin, b"#!/bin/sh\nsleep 0.05\nexit 1\n");
 
     let res = ManagedLlamaServerProvider::spawn(
         "dory-test",

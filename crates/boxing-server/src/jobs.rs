@@ -553,6 +553,12 @@ fn ensure_no_symlinks_in_ancestors(path: &Path, label: &str) -> std::result::Res
     let mut cur = PathBuf::new();
     for comp in abs.components() {
         cur.push(comp);
+        if matches!(
+            comp,
+            std::path::Component::Prefix(_) | std::path::Component::RootDir
+        ) {
+            continue;
+        }
         match std::fs::symlink_metadata(&cur) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 return Err(format!(
@@ -3025,6 +3031,31 @@ mod tests {
     use super::*;
     use boxing_storage::MemorySecretStore;
 
+    #[cfg(unix)]
+    fn write_exec_script(path: &Path, content: &[u8]) {
+        use std::io::Write;
+        use std::process::Command;
+
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "umask 022 && cat > \"$1\" && chmod 0755 \"$1\"", "sh"])
+            .arg(path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn /bin/sh to write executable test script");
+        {
+            let mut stdin = child.stdin.take().expect("piped stdin");
+            stdin.write_all(content).expect("write script bytes");
+        }
+        let status = child.wait().expect("wait for script writer");
+        assert!(
+            status.success(),
+            "failed to write executable script '{}': {status}",
+            path.display()
+        );
+    }
+
     fn sample_cfg(
         id: &str,
         provider_type: AiProviderType,
@@ -3220,10 +3251,11 @@ mod tests {
             "dory",
             AiProviderType::LocalGguf,
             None,
-            &format!(
-                r#"{{"custom_llama_bin":"{}","loop_count":4}}"#,
-                outside_bin.display()
-            ),
+            &serde_json::json!({
+                "custom_llama_bin": outside_bin.to_string_lossy(),
+                "loop_count": 4,
+            })
+            .to_string(),
             false,
         );
         let err_outside = factory
@@ -3231,7 +3263,12 @@ mod tests {
             .await
             .err()
             .expect("binary outside runtime/llama must fail");
-        assert!(err_outside.contains("runtime/llama"), "got: {err_outside}");
+        let expected_rt_dir = dir.path().join("runtime").join("llama");
+        assert!(
+            err_outside.contains(&expected_rt_dir.display().to_string()),
+            "expected error containing '{}', got: {err_outside}",
+            expected_rt_dir.display()
+        );
 
         // Valid data_dir/runtime/llama/llama-server without base_url or model_path reports hint
         let llama_rt_dir = dir.path().join("runtime").join("llama");
@@ -3242,10 +3279,11 @@ mod tests {
             "dory",
             AiProviderType::LocalGguf,
             None,
-            &format!(
-                r#"{{"custom_llama_bin":"{}","loop_count":4}}"#,
-                valid_cfg_bin.display()
-            ),
+            &serde_json::json!({
+                "custom_llama_bin": valid_cfg_bin.to_string_lossy(),
+                "loop_count": 4,
+            })
+            .to_string(),
             false,
         );
         let err3 = factory
@@ -3270,10 +3308,12 @@ mod tests {
             "dory",
             AiProviderType::LocalGguf,
             None,
-            &format!(
-                r#"{{"custom_llama_bin":"{}","model_path":"../escape.gguf","loop_count":1}}"#,
-                valid_cfg_bin.display()
-            ),
+            &serde_json::json!({
+                "custom_llama_bin": valid_cfg_bin.to_string_lossy(),
+                "model_path": "../escape.gguf",
+                "loop_count": 1,
+            })
+            .to_string(),
             false,
         );
         assert!(factory
@@ -3291,11 +3331,12 @@ mod tests {
                 "dory",
                 AiProviderType::LocalGguf,
                 None,
-                &format!(
-                    r#"{{"custom_llama_bin":"{}","model_path":"{}","loop_count":1}}"#,
-                    valid_cfg_bin.display(),
-                    sym.display()
-                ),
+                &serde_json::json!({
+                    "custom_llama_bin": valid_cfg_bin.to_string_lossy(),
+                    "model_path": sym.to_string_lossy(),
+                    "loop_count": 1,
+                })
+                .to_string(),
                 false,
             );
             let sym_err = factory
@@ -3315,11 +3356,12 @@ mod tests {
                 "dory",
                 AiProviderType::LocalGguf,
                 None,
-                &format!(
-                    r#"{{"custom_llama_bin":"{}","model_path":"{}","loop_count":1}}"#,
-                    valid_cfg_bin.display(),
-                    sym_parent.join("inside.gguf").display()
-                ),
+                &serde_json::json!({
+                    "custom_llama_bin": valid_cfg_bin.to_string_lossy(),
+                    "model_path": sym_parent.join("inside.gguf").to_string_lossy(),
+                    "loop_count": 1,
+                })
+                .to_string(),
                 false,
             );
             let sym_parent_err = factory
@@ -3340,10 +3382,11 @@ mod tests {
                 "dory",
                 AiProviderType::LocalGguf,
                 None,
-                &format!(
-                    r#"{{"custom_llama_bin":"{}","loop_count":1}}"#,
-                    sym_rt.join("llama-server").display()
-                ),
+                &serde_json::json!({
+                    "custom_llama_bin": sym_rt.join("llama-server").to_string_lossy(),
+                    "loop_count": 1,
+                })
+                .to_string(),
                 false,
             );
             let sym_bin_err = factory
@@ -3358,9 +3401,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn default_factory_auto_spawns_managed_llama_and_dory_and_cleans_up() {
-        use std::io::Write;
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().expect("tempdir");
         let llm_dir = dir.path().join("models").join("llm");
         std::fs::create_dir_all(&llm_dir).expect("create llm dir");
@@ -3391,14 +3431,7 @@ class H(http.server.BaseHTTPRequestHandler):
         self.wfile.write(b'{"status":"ok"}')
 http.server.HTTPServer((host, port), H).serve_forever()
 "#;
-        {
-            let mut f = std::fs::File::create(&server_py).unwrap();
-            f.write_all(code.as_bytes()).unwrap();
-            f.sync_all().unwrap();
-        }
-        let mut p = std::fs::metadata(&server_py).unwrap().permissions();
-        p.set_mode(0o755);
-        std::fs::set_permissions(&server_py, p).unwrap();
+        write_exec_script(&server_py, code.as_bytes());
 
         let factory = DefaultCoachProviderFactory {
             data_dir: dir.path().to_path_buf(),
@@ -3416,11 +3449,11 @@ http.server.HTTPServer((host, port), H).serve_forever()
             (
                 "gemma",
                 AiProviderType::ManagedLlama,
-                format!(
-                    r#"{{"model_path":"{}","mmproj_path":"{}"}}"#,
-                    gemma_gguf.display(),
-                    mmproj_gguf.display()
-                ),
+                serde_json::json!({
+                    "model_path": gemma_gguf.to_string_lossy(),
+                    "mmproj_path": mmproj_gguf.to_string_lossy(),
+                })
+                .to_string(),
                 true,
                 None,
             ),
@@ -3430,21 +3463,13 @@ http.server.HTTPServer((host, port), H).serve_forever()
             let wrapper_dir = dir.path().join(case);
             std::fs::create_dir_all(&wrapper_dir).unwrap();
             let wrapper = wrapper_dir.join("llama-server");
-            {
-                let mut f = std::fs::File::create(&wrapper).unwrap();
-                writeln!(
-                    f,
-                    "#!/bin/sh\nPID_OUT='{}' ARGS_OUT='{}' exec python3 '{}' \"$@\"",
-                    pid_out.display(),
-                    args_out.display(),
-                    server_py.display()
-                )
-                .unwrap();
-                f.sync_all().unwrap();
-            }
-            let mut wp = std::fs::metadata(&wrapper).unwrap().permissions();
-            wp.set_mode(0o755);
-            std::fs::set_permissions(&wrapper, wp).unwrap();
+            let wrapper_script = format!(
+                "#!/bin/sh\nPID_OUT='{}' ARGS_OUT='{}' exec python3 '{}' \"$@\"\n",
+                pid_out.display(),
+                args_out.display(),
+                server_py.display()
+            );
+            write_exec_script(&wrapper, wrapper_script.as_bytes());
 
             let cfg = sample_cfg(case, ptype, None, &params_json, true);
             let prov = factory

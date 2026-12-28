@@ -19,6 +19,31 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
+#[cfg(unix)]
+fn write_exec_script(path: &Path, content: &[u8]) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "umask 022 && cat > \"$1\" && chmod 0755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn /bin/sh to write executable test script");
+    {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        stdin.write_all(content).expect("write script bytes");
+    }
+    let status = child.wait().expect("wait for script writer");
+    assert!(
+        status.success(),
+        "failed to write executable script '{}': {status}",
+        path.display()
+    );
+}
+
 async fn setup_test_app() -> (
     axum::Router,
     AppState,
@@ -1035,17 +1060,12 @@ async fn list_and_get_session_detail_and_clip_export_work() {
 
     #[cfg(unix)]
     let app = {
-        use std::os::unix::fs::PermissionsExt;
         let fake_ffmpeg = tmp.path().join("fake-ffmpeg.sh");
         // Write the output file passed as the final argument by export_highlight_clip_mp4.
-        std::fs::write(
+        write_exec_script(
             &fake_ffmpeg,
-            "#!/bin/sh\nout=\"\"\nfor arg in \"$@\"; do out=\"$arg\"; done\nprintf 'MP4CLIP' > \"$out\"\n",
-        )
-        .unwrap();
-        let mut perms = std::fs::metadata(&fake_ffmpeg).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&fake_ffmpeg, perms).unwrap();
+            b"#!/bin/sh\nout=\"\"\nfor arg in \"$@\"; do out=\"$arg\"; done\nprintf 'MP4CLIP' > \"$out\"\n",
+        );
         state.ffmpeg_bin = fake_ffmpeg;
         build_router(state.clone())
     };
@@ -2430,6 +2450,7 @@ async fn mid_round_swap_corners_only_toggles_rounds_starting_at_or_after_from_ms
     assert!(saved_rounds[1].corner_swapped, "R2 starting >= from_ms must flip");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn export_session_clip_prefers_original_video_over_proxy_unless_requested() {
     let (_app, state, _secrets, tmp) = setup_test_app().await;
@@ -2441,95 +2462,81 @@ async fn export_session_clip_prefers_original_video_over_proxy_unless_requested(
     std::fs::write(&proxy_path, b"proxy").unwrap();
 
     // Record the source path passed after `-i` by using a tiny fake ffmpeg script on Unix.
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::PermissionsExt;
+    let marker = tmp.path().join("ffmpeg_src.txt");
+    let fake_ffmpeg = tmp.path().join("fake-ffmpeg.sh");
+    let script = format!(
+        "#!/bin/sh\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '-i' ]; then printf '%s' \"$arg\" > '{}'; fi\n  prev=\"$arg\"\ndone\nlast=''\nfor arg in \"$@\"; do last=\"$arg\"; done\nprintf 'clip' > \"$last\"\n",
+        marker.display()
+    );
+    write_exec_script(&fake_ffmpeg, script.as_bytes());
 
-        let marker = tmp.path().join("ffmpeg_src.txt");
-        let fake_ffmpeg = tmp.path().join("fake-ffmpeg.sh");
-        {
-            let mut f = std::fs::File::create(&fake_ffmpeg).unwrap();
-            writeln!(
-                f,
-                "#!/bin/sh\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '-i' ]; then printf '%s' \"$arg\" > '{}'; fi\n  prev=\"$arg\"\ndone\nlast=''\nfor arg in \"$@\"; do last=\"$arg\"; done\nprintf 'clip' > \"$last\"\n",
-                marker.display()
-            )
-            .unwrap();
-            f.sync_all().unwrap();
-        }
-        let mut perms = std::fs::metadata(&fake_ffmpeg).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&fake_ffmpeg, perms).unwrap();
+    let mut custom_state = state.clone();
+    custom_state.ffmpeg_bin = fake_ffmpeg;
+    let custom_app = build_router(custom_state);
 
-        let mut custom_state = state.clone();
-        custom_state.ffmpeg_bin = fake_ffmpeg;
-        let custom_app = build_router(custom_state);
+    state
+        .repo
+        .create_session(&NewSession {
+            id: "sess-clip-pref".to_string(),
+            video_path: orig_path.to_string_lossy().to_string(),
+            proxy_path: Some(proxy_path.to_string_lossy().to_string()),
+            video_hash: None,
+            recorded_date: "2026-12-28".to_string(),
+            date_source: DateSource::Manual,
+            duration_ms: 4_000,
+            fps: 30.0,
+            width: 1280,
+            height: 720,
+            red_profile_id: None,
+            blue_profile_id: None,
+            red_display_name: Some("홍".to_string()),
+            blue_display_name: Some("청".to_string()),
+            primary_corner: None,
+            ring_preset_id: None,
+            calibration_json: None,
+            pose_cache_path: None,
+            pose_model_id: None,
+            status: "completed".to_string(),
+        })
+        .await
+        .unwrap();
 
-        state
-            .repo
-            .create_session(&NewSession {
-                id: "sess-clip-pref".to_string(),
-                video_path: orig_path.to_string_lossy().to_string(),
-                proxy_path: Some(proxy_path.to_string_lossy().to_string()),
-                video_hash: None,
-                recorded_date: "2026-12-28".to_string(),
-                date_source: DateSource::Manual,
-                duration_ms: 4_000,
-                fps: 30.0,
-                width: 1280,
-                height: 720,
-                red_profile_id: None,
-                blue_profile_id: None,
-                red_display_name: Some("홍".to_string()),
-                blue_display_name: Some("청".to_string()),
-                primary_corner: None,
-                ring_preset_id: None,
-                calibration_json: None,
-                pose_cache_path: None,
-                pose_model_id: None,
-                status: "completed".to_string(),
-            })
-            .await
-            .unwrap();
+    // Default prefers original
+    let r1 = custom_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/sessions/sess-clip-pref/clips")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "start_ms": 0, "end_ms": 1000 }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::CREATED);
+    assert_eq!(
+        std::fs::read_to_string(&marker).unwrap(),
+        orig_path.to_string_lossy()
+    );
 
-        // Default prefers original
-        let r1 = custom_app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/api/sessions/sess-clip-pref/clips")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(json!({ "start_ms": 0, "end_ms": 1000 }).to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(r1.status(), StatusCode::CREATED);
-        assert_eq!(
-            std::fs::read_to_string(&marker).unwrap(),
-            orig_path.to_string_lossy()
-        );
-
-        // ?variant=proxy selects proxy
-        let r2 = custom_app
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/api/sessions/sess-clip-pref/clips?variant=proxy")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(json!({ "start_ms": 0, "end_ms": 1000 }).to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(r2.status(), StatusCode::CREATED);
-        assert_eq!(
-            std::fs::read_to_string(&marker).unwrap(),
-            proxy_path.to_string_lossy()
-        );
-    }
+    // ?variant=proxy selects proxy
+    let r2 = custom_app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/sessions/sess-clip-pref/clips?variant=proxy")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "start_ms": 0, "end_ms": 1000 }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::CREATED);
+    assert_eq!(
+        std::fs::read_to_string(&marker).unwrap(),
+        proxy_path.to_string_lossy()
+    );
 }
 
 #[tokio::test]
