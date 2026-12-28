@@ -175,6 +175,25 @@ pub struct NewMission {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MissionEvalUpdate {
+    pub mission_id: String,
+    pub eval_session_id: String,
+    pub eval_value: f32,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionPoseUpdate {
+    pub session_id: String,
+    pub pose_cache_path: String,
+    pub pose_model_id: String,
+    pub duration_ms: u64,
+    pub fps: f32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AiProviderConfigRow {
     pub id: String,
     pub tenant_id: String,
@@ -541,6 +560,40 @@ impl StorageRepo {
         Ok(())
     }
 
+    pub async fn update_session_pose_and_replace_analysis(
+        &self,
+        pose: &SessionPoseUpdate,
+        rounds: &[RoundSegment],
+        metrics: &[RoundMetrics],
+        events: &[KeyEvent],
+    ) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let res = sqlx::query(
+            r#"
+            UPDATE sparring_sessions
+            SET pose_cache_path = ?, pose_model_id = ?, duration_ms = ?, fps = ?, width = ?, height = ?
+            WHERE id = ? AND tenant_id = ?
+            "#,
+        )
+        .bind(&pose.pose_cache_path)
+        .bind(&pose.pose_model_id)
+        .bind(u64_to_i64(pose.duration_ms, "duration_ms")?)
+        .bind(f64::from(pose.fps))
+        .bind(i64::from(pose.width))
+        .bind(i64::from(pose.height))
+        .bind(&pose.session_id)
+        .bind(DEFAULT_TENANT_ID)
+        .execute(&mut *tx)
+        .await?;
+        if res.rows_affected() == 0 {
+            return Err(StorageError::NotFound(format!("session {}", pose.session_id)));
+        }
+        replace_rounds_in_tx(&mut tx, &pose.session_id, rounds).await?;
+        replace_round_metrics_and_events_in_tx(&mut tx, &pose.session_id, metrics, events).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn list_rounds(&self, session_id: &str) -> Result<Vec<RoundSegment>> {
         let rows = sqlx::query(
             r#"
@@ -649,56 +702,36 @@ impl StorageRepo {
         &self,
         input: &NewCoachingReport,
     ) -> Result<CoachingReportRow> {
-        let report_json = serde_json::to_string(&input.report)
-            .map_err(|e| StorageError::Serialize(format!("encode coaching report: {e}")))?;
-
         let mut tx = self.pool.begin().await?;
-
-        if input.is_active {
-            sqlx::query("UPDATE coaching_reports SET is_active = 0 WHERE session_id = ?")
-                .bind(&input.session_id)
-                .execute(&mut *tx)
-                .await?;
-        }
-
-        sqlx::query(
-            r#"
-            INSERT INTO coaching_reports (
-                id, tenant_id, session_id, provider_id, model_name,
-                inference_params_json, raw_think_excerpt, report_json,
-                language_check_passed, is_active
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            "#,
-        )
-        .bind(&input.id)
-        .bind(DEFAULT_TENANT_ID)
-        .bind(&input.session_id)
-        .bind(&input.provider_id)
-        .bind(&input.model_name)
-        .bind(&input.inference_params_json)
-        .bind(&input.raw_think_excerpt)
-        .bind(report_json)
-        .bind(i64::from(input.language_check_passed))
-        .bind(i64::from(input.is_active))
-        .execute(&mut *tx)
-        .await?;
-
-        let row = sqlx::query(
-            r#"
-            SELECT
-                id, tenant_id, session_id, provider_id, model_name,
-                inference_params_json, raw_think_excerpt, report_json,
-                language_check_passed, is_active, created_at
-            FROM coaching_reports
-            WHERE id = ?
-            "#,
-        )
-        .bind(&input.id)
-        .fetch_one(&mut *tx)
-        .await?;
-
+        let report = insert_coaching_report_in_tx(&mut tx, input).await?;
         tx.commit().await?;
-        decode_coaching_report_row(&row)
+        Ok(report)
+    }
+
+    pub async fn commit_coaching_report_and_missions(
+        &self,
+        report: &NewCoachingReport,
+        eval_updates: &[MissionEvalUpdate],
+        new_missions: &[NewMission],
+    ) -> Result<CoachingReportRow> {
+        let mut tx = self.pool.begin().await?;
+        let saved = insert_coaching_report_in_tx(&mut tx, report).await?;
+        for upd in eval_updates {
+            apply_mission_eval_in_tx(
+                &mut tx,
+                &upd.mission_id,
+                &upd.eval_session_id,
+                upd.eval_value,
+                &upd.status,
+                true,
+            )
+            .await?;
+        }
+        if !new_missions.is_empty() {
+            insert_missions_in_tx(&mut tx, new_missions).await?;
+        }
+        tx.commit().await?;
+        Ok(saved)
     }
 
     pub async fn get_active_coaching_report(
@@ -745,46 +778,7 @@ impl StorageRepo {
 
     pub async fn insert_missions(&self, missions: &[NewMission]) -> Result<Vec<MissionRow>> {
         let mut tx = self.pool.begin().await?;
-        let mut inserted = Vec::with_capacity(missions.len());
-
-        for mission in missions {
-            sqlx::query(
-                r#"
-                INSERT INTO training_missions (
-                    id, tenant_id, session_id, profile_id, corner, title,
-                    metric_key, operator, target_value, baseline_value, status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
-                "#,
-            )
-            .bind(&mission.id)
-            .bind(DEFAULT_TENANT_ID)
-            .bind(&mission.session_id)
-            .bind(&mission.profile_id)
-            .bind(corner_to_db(mission.corner))
-            .bind(&mission.title)
-            .bind(&mission.metric_key)
-            .bind(operator_to_db(mission.operator))
-            .bind(f64::from(mission.target_value))
-            .bind(f64::from(mission.baseline_value))
-            .execute(&mut *tx)
-            .await?;
-
-            let row = sqlx::query(
-                r#"
-                SELECT
-                    id, tenant_id, session_id, profile_id, corner, title,
-                    metric_key, operator, target_value, baseline_value,
-                    eval_session_id, eval_value, status, created_at
-                FROM training_missions
-                WHERE id = ?
-                "#,
-            )
-            .bind(&mission.id)
-            .fetch_one(&mut *tx)
-            .await?;
-            inserted.push(decode_mission_row(&row)?);
-        }
-
+        let inserted = insert_missions_in_tx(&mut tx, missions).await?;
         tx.commit().await?;
         Ok(inserted)
     }
@@ -832,29 +826,10 @@ impl StorageRepo {
         eval_value: f32,
         status: &str,
     ) -> Result<()> {
-        if !matches!(status, "pending" | "achieved" | "partial" | "missed") {
-            return Err(StorageError::InvalidData(format!(
-                "invalid mission status '{status}'"
-            )));
-        }
-
-        let res = sqlx::query(
-            r#"
-            UPDATE training_missions
-            SET eval_session_id = ?, eval_value = ?, status = ?
-            WHERE id = ?
-            "#,
-        )
-        .bind(eval_session_id)
-        .bind(f64::from(eval_value))
-        .bind(status)
-        .bind(mission_id)
-        .execute(&self.pool)
-        .await?;
-
-        if res.rows_affected() == 0 {
-            return Err(StorageError::NotFound(format!("mission {mission_id}")));
-        }
+        let mut tx = self.pool.begin().await?;
+        apply_mission_eval_in_tx(&mut tx, mission_id, eval_session_id, eval_value, status, false)
+            .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1492,5 +1467,147 @@ async fn replace_round_metrics_and_events_in_tx(
         .await?;
     }
 
+    Ok(())
+}
+
+async fn insert_coaching_report_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    input: &NewCoachingReport,
+) -> Result<CoachingReportRow> {
+    let report_json = serde_json::to_string(&input.report)
+        .map_err(|e| StorageError::Serialize(format!("encode coaching report: {e}")))?;
+
+    if input.is_active {
+        sqlx::query("UPDATE coaching_reports SET is_active = 0 WHERE session_id = ?")
+            .bind(&input.session_id)
+            .execute(&mut **tx)
+            .await?;
+    }
+
+    sqlx::query(
+        r#"
+        INSERT INTO coaching_reports (
+            id, tenant_id, session_id, provider_id, model_name,
+            inference_params_json, raw_think_excerpt, report_json,
+            language_check_passed, is_active
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        "#,
+    )
+    .bind(&input.id)
+    .bind(DEFAULT_TENANT_ID)
+    .bind(&input.session_id)
+    .bind(&input.provider_id)
+    .bind(&input.model_name)
+    .bind(&input.inference_params_json)
+    .bind(&input.raw_think_excerpt)
+    .bind(report_json)
+    .bind(i64::from(input.language_check_passed))
+    .bind(i64::from(input.is_active))
+    .execute(&mut **tx)
+    .await?;
+
+    let row = sqlx::query(
+        r#"
+        SELECT
+            id, tenant_id, session_id, provider_id, model_name,
+            inference_params_json, raw_think_excerpt, report_json,
+            language_check_passed, is_active, created_at
+        FROM coaching_reports
+        WHERE id = ?
+        "#,
+    )
+    .bind(&input.id)
+    .fetch_one(&mut **tx)
+    .await?;
+
+    decode_coaching_report_row(&row)
+}
+
+async fn insert_missions_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    missions: &[NewMission],
+) -> Result<Vec<MissionRow>> {
+    let mut inserted = Vec::with_capacity(missions.len());
+
+    for mission in missions {
+        sqlx::query(
+            r#"
+            INSERT INTO training_missions (
+                id, tenant_id, session_id, profile_id, corner, title,
+                metric_key, operator, target_value, baseline_value, status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+            "#,
+        )
+        .bind(&mission.id)
+        .bind(DEFAULT_TENANT_ID)
+        .bind(&mission.session_id)
+        .bind(&mission.profile_id)
+        .bind(corner_to_db(mission.corner))
+        .bind(&mission.title)
+        .bind(&mission.metric_key)
+        .bind(operator_to_db(mission.operator))
+        .bind(f64::from(mission.target_value))
+        .bind(f64::from(mission.baseline_value))
+        .execute(&mut **tx)
+        .await?;
+
+        let row = sqlx::query(
+            r#"
+            SELECT
+                id, tenant_id, session_id, profile_id, corner, title,
+                metric_key, operator, target_value, baseline_value,
+                eval_session_id, eval_value, status, created_at
+            FROM training_missions
+            WHERE id = ?
+            "#,
+        )
+        .bind(&mission.id)
+        .fetch_one(&mut **tx)
+        .await?;
+        inserted.push(decode_mission_row(&row)?);
+    }
+
+    Ok(inserted)
+}
+
+async fn apply_mission_eval_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    mission_id: &str,
+    eval_session_id: &str,
+    eval_value: f32,
+    status: &str,
+    only_if_pending: bool,
+) -> Result<()> {
+    if !matches!(status, "pending" | "achieved" | "partial" | "missed") {
+        return Err(StorageError::InvalidData(format!(
+            "invalid mission status '{status}'"
+        )));
+    }
+
+    let sql = if only_if_pending {
+        r#"
+        UPDATE training_missions
+        SET eval_session_id = ?, eval_value = ?, status = ?
+        WHERE id = ? AND status = 'pending'
+        "#
+    } else {
+        r#"
+        UPDATE training_missions
+        SET eval_session_id = ?, eval_value = ?, status = ?
+        WHERE id = ?
+        "#
+    };
+
+    let res = sqlx::query(sql)
+        .bind(eval_session_id)
+        .bind(f64::from(eval_value))
+        .bind(status)
+        .bind(mission_id)
+        .execute(&mut **tx)
+        .await?;
+
+    if res.rows_affected() == 0 && !only_if_pending {
+        return Err(StorageError::NotFound(format!("mission {mission_id}")));
+    }
     Ok(())
 }

@@ -183,6 +183,46 @@ fn json_rejection_to_api_error(rej: JsonRejection) -> ApiError {
     }
 }
 
+const MAX_OPTIONAL_JSON_BYTES: usize = 1024 * 1024;
+
+pub struct OptionalAppJson<T>(pub T);
+
+impl<S, T> FromRequest<S> for OptionalAppJson<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned + Default,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, _state: &S) -> Result<Self, Self::Rejection> {
+        let content_type = req
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_ascii_lowercase);
+        let bytes = axum::body::to_bytes(req.into_body(), MAX_OPTIONAL_JSON_BYTES)
+            .await
+            .map_err(|e| ApiError::payload_too_large("PAYLOAD_TOO_LARGE", e.to_string()))?;
+        if bytes.iter().all(u8::is_ascii_whitespace) {
+            return Ok(Self(T::default()));
+        }
+        if let Some(ct) = content_type.as_deref() {
+            let media_type = ct.split(';').next().unwrap_or("").trim();
+            if media_type != "application/json" && !media_type.ends_with("+json") {
+                return Err(ApiError {
+                    status: StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    code: "UNSUPPORTED_MEDIA_TYPE",
+                    message: format!("Expected application/json content-type, got '{media_type}'"),
+                    content_range: None,
+                });
+            }
+        }
+        serde_json::from_slice::<T>(&bytes)
+            .map(Self)
+            .map_err(|e| ApiError::bad_request("INVALID_JSON", e.to_string()))
+    }
+}
+
 pub struct AppQuery<T>(pub T);
 
 impl<S, T> FromRequestParts<S> for AppQuery<T>

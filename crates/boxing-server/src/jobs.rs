@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -20,9 +21,9 @@ use boxing_media::{
 };
 use boxing_metrics::{compute_session_metrics, smooth_pose_frames};
 use boxing_storage::{
-    read_bpose, write_bpose, AiProviderConfigRow, BposeFile, BposeHeader, NewCoachingReport,
-    NewMission, SecretStore, SessionRow, StorageError, StorageRepo, BPOSE_VERSION,
-    DEFAULT_TENANT_ID,
+    read_bpose, write_bpose, AiProviderConfigRow, BposeFile, BposeHeader, MissionEvalUpdate,
+    NewCoachingReport, NewMission, SecretStore, SessionPoseUpdate, SessionRow, StorageError,
+    StorageRepo, BPOSE_VERSION, DEFAULT_TENANT_ID,
 };
 use boxing_vision::{
     assign_corners_and_backpropagate, extract_appearance_embed, filter_inside_ring, FighterTracker,
@@ -30,11 +31,13 @@ use boxing_vision::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
-use tokio::sync::{broadcast, Mutex as AsyncMutex, OwnedMutexGuard, Semaphore};
+use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex, OwnedMutexGuard, Semaphore};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::routes::sessions::restore_file_atomic;
 use crate::{validate_no_parent_traversal, validate_regular_file_not_symlink};
 
 const BROADCAST_CAPACITY: usize = 256;
@@ -131,12 +134,14 @@ pub trait MediaPipeline: Send + Sync {
         video_path: &Path,
     ) -> std::result::Result<Vec<f32>, String>;
 
-    async fn decode_frames(
+    async fn stream_frames(
         &self,
         ffmpeg_bin: &Path,
         video_path: &Path,
         sample_fps: f32,
-    ) -> std::result::Result<Vec<DecodedVideoFrame>, String>;
+        cancel_token: CancellationToken,
+        tx: mpsc::Sender<DecodedVideoFrame>,
+    ) -> std::result::Result<(), String>;
 
     async fn decode_single_frame(
         &self,
@@ -376,12 +381,14 @@ impl MediaPipeline for DefaultMediaPipeline {
             .map_err(|e| e.to_string())
     }
 
-    async fn decode_frames(
+    async fn stream_frames(
         &self,
         ffmpeg_bin: &Path,
         video_path: &Path,
         sample_fps: f32,
-    ) -> std::result::Result<Vec<DecodedVideoFrame>, String> {
+        cancel_token: CancellationToken,
+        tx: mpsc::Sender<DecodedVideoFrame>,
+    ) -> std::result::Result<(), String> {
         let fps = if sample_fps.is_finite() && sample_fps > 0.0 {
             sample_fps.clamp(0.5, 30.0)
         } else {
@@ -392,7 +399,15 @@ impl MediaPipeline for DefaultMediaPipeline {
             .await
             .map_err(|e| format!("probe before frame decode failed: {e}"))?;
         let (out_w, out_h) = scaled_even_dims(probe.width, probe.height, MAX_DECODE_DIM);
-        let output = Command::new(ffmpeg_bin)
+        let frame_bytes = (out_w as usize)
+            .checked_mul(out_h as usize)
+            .and_then(|px| px.checked_mul(3))
+            .ok_or_else(|| "decoded frame dimensions overflow".to_string())?;
+        if frame_bytes == 0 {
+            return Ok(());
+        }
+
+        let mut child = Command::new(ffmpeg_bin)
             .args(["-v", "error", "-i"])
             .arg(video_path)
             .args([
@@ -404,39 +419,91 @@ impl MediaPipeline for DefaultMediaPipeline {
                 "rgb24",
                 "-",
             ])
-            .output()
-            .await
-            .map_err(|e| format!("ffmpeg frame decode failed: {e}"))?;
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| format!("ffmpeg frame decode spawn failed: {e}"))?;
 
-        if !output.status.success() {
-            return Err(format!(
-                "ffmpeg frame decode exited {:?}: {}",
-                output.status.code(),
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
-        }
-
-        let frame_bytes = (out_w as usize)
-            .checked_mul(out_h as usize)
-            .and_then(|px| px.checked_mul(3))
-            .ok_or_else(|| "decoded frame dimensions overflow".to_string())?;
-        if frame_bytes == 0 {
-            return Ok(Vec::new());
-        }
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "ffmpeg stdout pipe unavailable".to_string())?;
+        let stderr_handle = child.stderr.take().map(|mut stderr| {
+            tokio::spawn(async move {
+                let mut err_buf = Vec::new();
+                let _ = stderr.read_to_end(&mut err_buf).await;
+                String::from_utf8_lossy(&err_buf).trim().to_string()
+            })
+        });
 
         let step_ms = (1000.0 / f64::from(fps)).round() as u64;
-        let frames = output
-            .stdout
-            .chunks_exact(frame_bytes)
-            .enumerate()
-            .map(|(idx, chunk)| DecodedVideoFrame {
-                pts_ms: (idx as u64).saturating_mul(step_ms),
-                width: out_w,
-                height: out_h,
-                rgb: chunk.to_vec(),
-            })
-            .collect();
-        Ok(frames)
+        let mut frame_idx = 0u64;
+        let mut stopped_early = false;
+        let mut read_err: Option<String> = None;
+
+        loop {
+            let mut rgb = vec![0u8; frame_bytes];
+            let read_res = tokio::select! {
+                _ = cancel_token.cancelled() => {
+                    stopped_early = true;
+                    break;
+                }
+                res = stdout.read_exact(&mut rgb) => res,
+            };
+
+            match read_res {
+                Ok(_) => {
+                    let frame = DecodedVideoFrame {
+                        pts_ms: frame_idx.saturating_mul(step_ms),
+                        width: out_w,
+                        height: out_h,
+                        rgb,
+                    };
+                    frame_idx += 1;
+                    let send_ok = tokio::select! {
+                        _ = cancel_token.cancelled() => false,
+                        res = tx.send(frame) => res.is_ok(),
+                    };
+                    if !send_ok {
+                        stopped_early = true;
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    break;
+                }
+                Err(e) => {
+                    read_err = Some(format!("ffmpeg stdout read failed: {e}"));
+                    stopped_early = true;
+                    break;
+                }
+            }
+        }
+
+        if stopped_early {
+            let _ = child.kill().await;
+        }
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| format!("ffmpeg wait failed: {e}"))?;
+        let stderr_text = match stderr_handle {
+            Some(handle) => handle.await.unwrap_or_default(),
+            None => String::new(),
+        };
+
+        if let Some(err) = read_err {
+            return Err(err);
+        }
+        if !stopped_early && !status.success() {
+            return Err(format!(
+                "ffmpeg frame decode exited {:?}: {}",
+                status.code(),
+                stderr_text
+            ));
+        }
+        Ok(())
     }
 
     async fn decode_single_frame(
@@ -792,6 +859,13 @@ fn emit_stage(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DbStatusPolicy {
+    QueuedAnalyze,
+    ActiveAnalyze,
+    Recoach,
+}
+
 async fn finish_job(
     ctx: &SchedulerInner,
     job_id: &str,
@@ -799,7 +873,7 @@ async fn finish_job(
     stage: JobStage,
     progress_pct: f32,
     message: impl Into<String>,
-    session_status: &str,
+    policy: DbStatusPolicy,
 ) {
     let message = message.into();
     let outcome = {
@@ -809,16 +883,12 @@ async fn finish_job(
                 None
             } else {
                 // Close race where cancel() ran concurrently while a stage was finalizing.
-                let (eff_stage, eff_status, eff_msg) =
-                    if entry.status.cancelled && stage != JobStage::Cancelled {
-                        (
-                            JobStage::Cancelled,
-                            "cancelled",
-                            "작업이 취소되었습니다.".to_string(),
-                        )
-                    } else {
-                        (stage, session_status, message)
-                    };
+                let (eff_stage, eff_msg) = if entry.status.cancelled && stage != JobStage::Cancelled
+                {
+                    (JobStage::Cancelled, "작업이 취소되었습니다.".to_string())
+                } else {
+                    (stage, message)
+                };
                 entry.terminal_emitted = true;
                 entry.status.stage = eff_stage;
                 entry.status.progress_pct = progress_pct;
@@ -827,14 +897,20 @@ async fn finish_job(
                 if eff_stage == JobStage::Cancelled {
                     entry.status.cancelled = true;
                 }
-                Some((eff_stage, eff_status, eff_msg))
+                Some((eff_stage, eff_msg))
             }
         } else {
             None
         }
     };
-    if let Some((eff_stage, eff_status, eff_msg)) = outcome {
-        let _ = update_session_status(&ctx.repo, session_id, eff_status).await;
+    if let Some((eff_stage, eff_msg)) = outcome {
+        let target_status = match eff_stage {
+            JobStage::Completed => "completed",
+            JobStage::Cancelled => "cancelled",
+            JobStage::Failed => "failed",
+            _ => "failed",
+        };
+        let _ = apply_terminal_session_status(&ctx.repo, session_id, target_status, policy).await;
         let _ = ctx.tx.send(JobEvent {
             job_id: job_id.to_string(),
             session_id: session_id.to_string(),
@@ -844,6 +920,20 @@ async fn finish_job(
             message: eff_msg,
         });
     }
+}
+
+async fn mark_session_queued_if_idle(
+    repo: &StorageRepo,
+    session_id: &str,
+) -> boxing_storage::Result<()> {
+    sqlx::query(
+        "UPDATE sparring_sessions SET status = 'queued' WHERE id = ? AND tenant_id = ? AND status NOT IN ('analyzing', 'completed')",
+    )
+    .bind(session_id)
+    .bind(DEFAULT_TENANT_ID)
+    .execute(repo.pool())
+    .await?;
+    Ok(())
 }
 
 async fn update_session_status(
@@ -858,6 +948,53 @@ async fn update_session_status(
         .execute(repo.pool())
         .await?;
     Ok(())
+}
+
+async fn apply_terminal_session_status(
+    repo: &StorageRepo,
+    session_id: &str,
+    status: &str,
+    policy: DbStatusPolicy,
+) -> boxing_storage::Result<()> {
+    let sql = match (policy, status) {
+        (DbStatusPolicy::QueuedAnalyze, _) => {
+            "UPDATE sparring_sessions SET status = ? WHERE id = ? AND tenant_id = ? AND status IN ('registered', 'queued')"
+        }
+        (DbStatusPolicy::ActiveAnalyze, _) => {
+            "UPDATE sparring_sessions SET status = ? WHERE id = ? AND tenant_id = ? AND status = 'analyzing'"
+        }
+        (DbStatusPolicy::Recoach, "completed") => {
+            "UPDATE sparring_sessions SET status = ? WHERE id = ? AND tenant_id = ? AND status != 'analyzing'"
+        }
+        (DbStatusPolicy::Recoach, _) => {
+            "UPDATE sparring_sessions SET status = ? WHERE id = ? AND tenant_id = ? AND status NOT IN ('analyzing', 'completed')"
+        }
+    };
+    sqlx::query(sql)
+        .bind(status)
+        .bind(session_id)
+        .bind(DEFAULT_TENANT_ID)
+        .execute(repo.pool())
+        .await?;
+    Ok(())
+}
+
+fn scope_rounds_to_session(session_id: &str, rounds: Vec<RoundSegment>) -> Vec<RoundSegment> {
+    let prefix = safe_path_segment(session_id);
+    let mut seen_ids = HashSet::with_capacity(rounds.len());
+    rounds
+        .into_iter()
+        .enumerate()
+        .map(|(idx, mut r)| {
+            let mut candidate = format!("{prefix}-round-{}", r.round_number);
+            if !seen_ids.insert(candidate.clone()) {
+                candidate = format!("{prefix}-round-{}-{}", r.round_number, idx + 1);
+                seen_ids.insert(candidate.clone());
+            }
+            r.id = candidate;
+            r
+        })
+        .collect()
 }
 
 fn safe_path_segment(raw: &str) -> String {
@@ -915,7 +1052,7 @@ async fn run_analyze_job(
     runtime: Option<JobRuntimeOverrides>,
     token: CancellationToken,
 ) {
-    let _ = update_session_status(&ctx.repo, &session_id, "queued").await;
+    let _ = mark_session_queued_if_idle(&ctx.repo, &session_id).await;
 
     let _gpu_permit = tokio::select! {
         _ = token.cancelled() => {
@@ -926,7 +1063,7 @@ async fn run_analyze_job(
                 JobStage::Cancelled,
                 0.0,
                 "대기 중 작업이 취소되었습니다.",
-                "cancelled",
+                DbStatusPolicy::QueuedAnalyze,
             )
             .await;
             return;
@@ -942,7 +1079,7 @@ async fn run_analyze_job(
                         JobStage::Failed,
                         0.0,
                         "GPU 스케줄러가 종료되었습니다.",
-                        "failed",
+                        DbStatusPolicy::QueuedAnalyze,
                     )
                     .await;
                     return;
@@ -959,7 +1096,7 @@ async fn run_analyze_job(
             JobStage::Cancelled,
             0.0,
             "작업이 취소되었습니다.",
-            "cancelled",
+            DbStatusPolicy::QueuedAnalyze,
         )
         .await;
         return;
@@ -990,7 +1127,7 @@ async fn run_analyze_job(
                 JobStage::Failed,
                 0.0,
                 format!("세션을 찾을 수 없습니다: {session_id}"),
-                "failed",
+                DbStatusPolicy::ActiveAnalyze,
             )
             .await;
             return;
@@ -1003,7 +1140,7 @@ async fn run_analyze_job(
                 JobStage::Failed,
                 0.0,
                 format!("세션 조회 실패: {e}"),
-                "failed",
+                DbStatusPolicy::ActiveAnalyze,
             )
             .await;
             return;
@@ -1018,7 +1155,7 @@ async fn run_analyze_job(
             JobStage::Failed,
             0.0,
             err.message,
-            "failed",
+            DbStatusPolicy::ActiveAnalyze,
         )
         .await;
         return;
@@ -1041,7 +1178,7 @@ async fn run_analyze_job(
             JobStage::Failed,
             0.0,
             err.message,
-            "failed",
+            DbStatusPolicy::ActiveAnalyze,
         )
         .await;
         return;
@@ -1057,7 +1194,7 @@ async fn run_analyze_job(
                 JobStage::Failed,
                 0.0,
                 msg,
-                "failed",
+                DbStatusPolicy::ActiveAnalyze,
             )
             .await;
             return;
@@ -1077,7 +1214,7 @@ async fn run_analyze_job(
 
     let probe_info = tokio::select! {
         _ = token.cancelled() => {
-            finish_job(&ctx, &job_id, &session_id, JobStage::Cancelled, 10.0, "작업이 취소되었습니다.", "cancelled").await;
+            finish_job(&ctx, &job_id, &session_id, JobStage::Cancelled, 10.0, "작업이 취소되었습니다.", DbStatusPolicy::ActiveAnalyze).await;
             return;
         }
         res = ctx.media_pipeline.probe(&ffprobe_bin, &video_path) => res.ok(),
@@ -1114,7 +1251,7 @@ async fn run_analyze_job(
         let proxy_path = videos_dir.join(format!("{}_proxy.mp4", safe_path_segment(&session_id)));
         let transcode_res = tokio::select! {
             _ = token.cancelled() => {
-                finish_job(&ctx, &job_id, &session_id, JobStage::Cancelled, 10.0, "작업이 취소되었습니다.", "cancelled").await;
+                finish_job(&ctx, &job_id, &session_id, JobStage::Cancelled, 10.0, "작업이 취소되었습니다.", DbStatusPolicy::ActiveAnalyze).await;
                 return;
             }
             res = ctx.media_pipeline.transcode_proxy(&ffmpeg_bin, &video_path, &proxy_path) => res,
@@ -1130,7 +1267,7 @@ async fn run_analyze_job(
 
     let pcm = match tokio::select! {
         _ = token.cancelled() => {
-            finish_job(&ctx, &job_id, &session_id, JobStage::Cancelled, 10.0, "작업이 취소되었습니다.", "cancelled").await;
+            finish_job(&ctx, &job_id, &session_id, JobStage::Cancelled, 10.0, "작업이 취소되었습니다.", DbStatusPolicy::ActiveAnalyze).await;
             return;
         }
         res = ctx.media_pipeline.extract_audio_pcm(&ffmpeg_bin, &video_path) => res,
@@ -1144,7 +1281,7 @@ async fn run_analyze_job(
                 JobStage::Failed,
                 10.0,
                 format!("오디오 추출 실패: {msg}"),
-                "failed",
+                DbStatusPolicy::ActiveAnalyze,
             )
             .await;
             return;
@@ -1159,7 +1296,7 @@ async fn run_analyze_job(
             JobStage::Cancelled,
             10.0,
             "작업이 취소되었습니다.",
-            "cancelled",
+            DbStatusPolicy::ActiveAnalyze,
         )
         .await;
         return;
@@ -1191,7 +1328,7 @@ async fn run_analyze_job(
                 JobStage::Failed,
                 25.0,
                 format!("라운드 탐지 작업 오류: {e}"),
-                "failed",
+                DbStatusPolicy::ActiveAnalyze,
             )
             .await;
             return;
@@ -1199,23 +1336,26 @@ async fn run_analyze_job(
     };
 
     let rounds = if !detected_rounds.is_empty() {
-        detected_rounds
+        scope_rounds_to_session(&session_id, detected_rounds)
     } else {
         let existing = ctx.repo.list_rounds(&session_id).await.unwrap_or_default();
         if !existing.is_empty() {
             existing
         } else if duration_ms > 0 {
-            vec![RoundSegment {
-                id: "round-1".to_string(),
-                round_number: 1,
-                label: "1라운드".to_string(),
-                start_ms: 0,
-                end_ms: duration_ms,
-                is_partial: false,
-                detect_source: "fallback".to_string(),
-                confidence: 0.3,
-                corner_swapped: false,
-            }]
+            scope_rounds_to_session(
+                &session_id,
+                vec![RoundSegment {
+                    id: "round-1".to_string(),
+                    round_number: 1,
+                    label: "1라운드".to_string(),
+                    start_ms: 0,
+                    end_ms: duration_ms,
+                    is_partial: false,
+                    detect_source: "fallback".to_string(),
+                    confidence: 0.3,
+                    corner_swapped: false,
+                }],
+            )
         } else {
             Vec::new()
         }
@@ -1229,13 +1369,13 @@ async fn run_analyze_job(
             JobStage::Cancelled,
             25.0,
             "작업이 취소되었습니다.",
-            "cancelled",
+            DbStatusPolicy::ActiveAnalyze,
         )
         .await;
         return;
     }
 
-    // Stage 3: Pose tracking with explicit drop(detector) BEFORE LLM pass.
+    // Stage 3: Streaming frame decode -> spawn_blocking PoseDetector with explicit drop(detector) BEFORE LLM pass.
     emit_stage(
         &ctx,
         &job_id,
@@ -1247,58 +1387,43 @@ async fn run_analyze_job(
     );
 
     let sample_fps = opts.sample_fps.unwrap_or(DEFAULT_SAMPLE_FPS);
-    let decoded_frames = match tokio::select! {
-        _ = token.cancelled() => {
-            finish_job(&ctx, &job_id, &session_id, JobStage::Cancelled, 45.0, "작업이 취소되었습니다.", "cancelled").await;
-            return;
-        }
-        res = ctx.media_pipeline.decode_frames(&ffmpeg_bin, &video_path, sample_fps) => res,
-    } {
-        Ok(frames) => frames,
-        Err(msg) => {
-            finish_job(
-                &ctx,
-                &job_id,
-                &session_id,
-                JobStage::Failed,
-                45.0,
-                format!("영상 프레임 디코딩 실패: {msg}"),
-                "failed",
+    let (frame_tx, mut frame_rx) = mpsc::channel::<DecodedVideoFrame>(2);
+    let media_pipeline = ctx.media_pipeline.clone();
+    let ffmpeg_for_stream = ffmpeg_bin.clone();
+    let video_for_stream = video_path.clone();
+    let cancel_for_stream = token.clone();
+    let stream_task = tokio::spawn(async move {
+        media_pipeline
+            .stream_frames(
+                &ffmpeg_for_stream,
+                &video_for_stream,
+                sample_fps,
+                cancel_for_stream,
+                frame_tx,
             )
-            .await;
-            return;
-        }
-    };
+            .await
+    });
 
-    let track_result: std::result::Result<Option<(Vec<PoseFrame>, String)>, String> = {
-        let mut detector = match ctx.detector_factory.create(&session, &opts) {
-            Ok(d) => d,
-            Err(msg) => {
-                finish_job(
-                    &ctx,
-                    &job_id,
-                    &session_id,
-                    JobStage::Failed,
-                    45.0,
-                    msg,
-                    "failed",
-                )
-                .await;
-                return;
-            }
-        };
-        let model_id = opts
+    let detector_factory = ctx.detector_factory.clone();
+    let session_for_pose = session.clone();
+    let opts_for_pose = opts.clone();
+    let ring_poly = calib.as_ref().map(|c| c.corners);
+    let token_for_pose = token.clone();
+
+    let blocking_pose = tokio::task::spawn_blocking(move || {
+        let mut detector = detector_factory.create(&session_for_pose, &opts_for_pose)?;
+        let model_id = opts_for_pose
             .pose_model_id
             .clone()
             .unwrap_or_else(|| detector.model_id().to_string());
         let mut tracker = FighterTracker::new();
-        let mut pose_frames = Vec::with_capacity(decoded_frames.len());
-        let ring_poly = calib.as_ref().map(|c| c.corners);
+        let mut pose_frames = Vec::new();
+        let mut frame_idx = 0u32;
         let mut cancelled = false;
         let mut detect_err = None;
 
-        for (idx, frame) in decoded_frames.iter().enumerate() {
-            if token.is_cancelled() {
+        while let Some(frame) = frame_rx.blocking_recv() {
+            if token_for_pose.is_cancelled() {
                 cancelled = true;
                 break;
             }
@@ -1316,29 +1441,52 @@ async fn run_analyze_job(
                 .iter()
                 .map(|p| extract_appearance_embed(&frame.rgb, frame.width, frame.height, p))
                 .collect();
-            let tracked = tracker.step(idx as u32, frame.pts_ms, dets, &embeds);
+            let tracked = tracker.step(frame_idx, frame.pts_ms, dets, &embeds);
             pose_frames.push(PoseFrame {
                 pts_ms: frame.pts_ms,
-                frame_idx: idx as u32,
+                frame_idx,
                 persons: tracked,
             });
+            frame_idx = frame_idx.saturating_add(1);
         }
 
-        // VRAM invariant: explicitly release PoseDetector before metrics/keyframes/LLM inference.
+        // VRAM invariant: explicitly release PoseDetector on the blocking worker before returning.
         drop(detector);
+        drop(frame_rx);
 
         if let Some(err) = detect_err {
             Err(err)
-        } else if cancelled {
+        } else if cancelled || token_for_pose.is_cancelled() {
             Ok(None)
         } else {
             Ok(Some((pose_frames, model_id)))
         }
-    };
+    })
+    .await;
 
-    let (mut pose_frames, model_id) = match track_result {
-        Ok(Some(res)) => res,
-        Ok(None) => {
+    let stream_res = stream_task
+        .await
+        .map_err(|e| format!("frame stream task failed: {e}"))
+        .and_then(|r| r);
+
+    let (mut pose_frames, model_id) = match blocking_pose {
+        Ok(Ok(Some(res))) => {
+            if let Err(msg) = stream_res {
+                finish_job(
+                    &ctx,
+                    &job_id,
+                    &session_id,
+                    JobStage::Failed,
+                    45.0,
+                    format!("영상 프레임 디코딩 실패: {msg}"),
+                    DbStatusPolicy::ActiveAnalyze,
+                )
+                .await;
+                return;
+            }
+            res
+        }
+        Ok(Ok(None)) => {
             finish_job(
                 &ctx,
                 &job_id,
@@ -1346,12 +1494,12 @@ async fn run_analyze_job(
                 JobStage::Cancelled,
                 45.0,
                 "작업이 취소되었습니다.",
-                "cancelled",
+                DbStatusPolicy::ActiveAnalyze,
             )
             .await;
             return;
         }
-        Err(msg) => {
+        Ok(Err(msg)) => {
             finish_job(
                 &ctx,
                 &job_id,
@@ -1359,15 +1507,25 @@ async fn run_analyze_job(
                 JobStage::Failed,
                 45.0,
                 msg,
-                "failed",
+                DbStatusPolicy::ActiveAnalyze,
+            )
+            .await;
+            return;
+        }
+        Err(e) => {
+            finish_job(
+                &ctx,
+                &job_id,
+                &session_id,
+                JobStage::Failed,
+                45.0,
+                format!("포즈 추적 태스크 오류: {e}"),
+                DbStatusPolicy::ActiveAnalyze,
             )
             .await;
             return;
         }
     };
-
-    // Free full decoded video buffers before metrics/keyframe/LLM work.
-    drop(decoded_frames);
 
     if let Some(c) = calib.as_ref() {
         let _suspected_swaps = assign_corners_and_backpropagate(&mut pose_frames, &rounds, c);
@@ -1380,7 +1538,7 @@ async fn run_analyze_job(
         .clone()
         .unwrap_or_else(|| "{}".to_string());
 
-    // Stage 4: Metrics computation + .bpose/DB persistence under per-session lock.
+    // Stage 4: Metrics computation + .bpose/DB persistence under per-session lock with rollback.
     emit_stage(
         &ctx,
         &job_id,
@@ -1398,6 +1556,11 @@ async fn run_analyze_job(
     let (pose_frames, metrics) = {
         let _session_guard = lock_session(&ctx, &session_id).await;
         let compute_res = tokio::task::spawn_blocking(move || {
+            let prior_bpose = if bpose_path_write.exists() {
+                Some(std::fs::read(&bpose_path_write)?)
+            } else {
+                None
+            };
             smooth_pose_frames(&mut pose_frames);
             let bpose = BposeFile {
                 header: BposeHeader {
@@ -1412,14 +1575,17 @@ async fn run_analyze_job(
                 frames: pose_frames,
             };
             write_bpose(&bpose_path_write, &bpose)?;
-            let metrics =
-                compute_session_metrics(&bpose.frames, &rounds_for_compute, calib_for_compute.as_ref());
-            Ok::<_, StorageError>((bpose.frames, metrics))
+            let metrics = compute_session_metrics(
+                &bpose.frames,
+                &rounds_for_compute,
+                calib_for_compute.as_ref(),
+            );
+            Ok::<_, StorageError>((prior_bpose, bpose.frames, metrics))
         })
         .await;
 
-        let (frames, metrics) = match compute_res {
-            Ok(Ok(pair)) => pair,
+        let (prior_bpose, frames, metrics) = match compute_res {
+            Ok(Ok(triple)) => triple,
             Ok(Err(e)) => {
                 finish_job(
                     &ctx,
@@ -1428,7 +1594,7 @@ async fn run_analyze_job(
                     JobStage::Failed,
                     65.0,
                     format!("포즈 캐시 저장/지표 계산 실패: {e}"),
-                    "failed",
+                    DbStatusPolicy::ActiveAnalyze,
                 )
                 .await;
                 return;
@@ -1441,59 +1607,59 @@ async fn run_analyze_job(
                     JobStage::Failed,
                     65.0,
                     format!("지표 계산 태스크 오류: {e}"),
-                    "failed",
+                    DbStatusPolicy::ActiveAnalyze,
                 )
                 .await;
                 return;
             }
         };
 
-        let pose_cache_str = bpose_path.to_string_lossy().to_string();
-        if let Err(e) = sqlx::query(
-            "UPDATE sparring_sessions SET pose_cache_path = ?, pose_model_id = ?, duration_ms = ?, fps = ?, width = ?, height = ? WHERE id = ? AND tenant_id = ?",
-        )
-        .bind(&pose_cache_str)
-        .bind(&model_id)
-        .bind(i64::try_from(duration_ms).unwrap_or(i64::MAX))
-        .bind(f64::from(fps))
-        .bind(i64::from(width))
-        .bind(i64::from(height))
-        .bind(&session_id)
-        .bind(DEFAULT_TENANT_ID)
-        .execute(ctx.repo.pool())
-        .await
-        {
-            finish_job(
-                &ctx,
-                &job_id,
-                &session_id,
-                JobStage::Failed,
-                65.0,
-                format!("세션 포즈 경로 갱신 실패: {e}"),
-                "failed",
-            )
-            .await;
-            return;
-        }
-
+        let pose_update = SessionPoseUpdate {
+            session_id: session_id.clone(),
+            pose_cache_path: bpose_path.to_string_lossy().to_string(),
+            pose_model_id: model_id.clone(),
+            duration_ms,
+            fps,
+            width,
+            height,
+        };
         if let Err(e) = ctx
             .repo
-            .replace_rounds_and_metrics_and_events(
-                &session_id,
+            .update_session_pose_and_replace_analysis(
+                &pose_update,
                 &rounds,
                 &metrics.round_metrics,
                 &metrics.key_events,
             )
             .await
         {
+            let bpose_path_rb = bpose_path.clone();
+            let rollback_res = tokio::task::spawn_blocking(move || match prior_bpose {
+                Some(bytes) => restore_file_atomic(&bpose_path_rb, &bytes),
+                None => match std::fs::remove_file(&bpose_path_rb) {
+                    Ok(()) => Ok(()),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(err) => Err(err),
+                },
+            })
+            .await;
+            let msg = match rollback_res {
+                Ok(Ok(())) => format!("지표/포즈 DB 저장 실패 (이전 .bpose 복원 완료): {e}"),
+                Ok(Err(io_err)) => {
+                    format!("지표/포즈 DB 저장 실패 ({e}); .bpose 롤백 실패 ({io_err})")
+                }
+                Err(join_err) => {
+                    format!("지표/포즈 DB 저장 실패 ({e}); .bpose 롤백 태스크 오류 ({join_err})")
+                }
+            };
             finish_job(
                 &ctx,
                 &job_id,
                 &session_id,
                 JobStage::Failed,
                 65.0,
-                format!("지표 저장 실패: {e}"),
-                "failed",
+                msg,
+                DbStatusPolicy::ActiveAnalyze,
             )
             .await;
             return;
@@ -1509,7 +1675,7 @@ async fn run_analyze_job(
             JobStage::Cancelled,
             65.0,
             "작업이 취소되었습니다.",
-            "cancelled",
+            DbStatusPolicy::ActiveAnalyze,
         )
         .await;
         return;
@@ -1543,7 +1709,7 @@ async fn run_analyze_job(
                 JobStage::Cancelled,
                 75.0,
                 "작업이 취소되었습니다.",
-                "cancelled",
+                DbStatusPolicy::ActiveAnalyze,
             )
             .await;
             return;
@@ -1558,7 +1724,7 @@ async fn run_analyze_job(
         };
         let decoded = tokio::select! {
             _ = token.cancelled() => {
-                finish_job(&ctx, &job_id, &session_id, JobStage::Cancelled, 75.0, "작업이 취소되었습니다.", "cancelled").await;
+                finish_job(&ctx, &job_id, &session_id, JobStage::Cancelled, 75.0, "작업이 취소되었습니다.", DbStatusPolicy::ActiveAnalyze).await;
                 return;
             }
             res = ctx.media_pipeline.decode_single_frame(&ffmpeg_bin, &video_path, peak_ms) => res,
@@ -1608,7 +1774,7 @@ async fn run_analyze_job(
             JobStage::Cancelled,
             75.0,
             "작업이 취소되었습니다.",
-            "cancelled",
+            DbStatusPolicy::ActiveAnalyze,
         )
         .await;
         return;
@@ -1652,7 +1818,7 @@ async fn run_analyze_job(
                 JobStage::Completed,
                 100.0,
                 "분석이 완료되었습니다.",
-                "completed",
+                DbStatusPolicy::ActiveAnalyze,
             )
             .await;
         }
@@ -1664,7 +1830,7 @@ async fn run_analyze_job(
                 JobStage::Cancelled,
                 88.0,
                 "작업이 취소되었습니다.",
-                "cancelled",
+                DbStatusPolicy::ActiveAnalyze,
             )
             .await;
         }
@@ -1676,7 +1842,7 @@ async fn run_analyze_job(
                 JobStage::Failed,
                 88.0,
                 msg,
-                "failed",
+                DbStatusPolicy::ActiveAnalyze,
             )
             .await;
         }
@@ -1705,7 +1871,7 @@ async fn run_recoach_job(
                 JobStage::Cancelled,
                 0.0,
                 "대기 중 재코칭이 취소되었습니다.",
-                "cancelled",
+                DbStatusPolicy::Recoach,
             )
             .await;
             return;
@@ -1721,7 +1887,7 @@ async fn run_recoach_job(
                         JobStage::Failed,
                         0.0,
                         "GPU 스케줄러가 종료되었습니다.",
-                        "failed",
+                        DbStatusPolicy::Recoach,
                     )
                     .await;
                     return;
@@ -1738,11 +1904,13 @@ async fn run_recoach_job(
             JobStage::Cancelled,
             0.0,
             "재코칭이 취소되었습니다.",
-            "cancelled",
+            DbStatusPolicy::Recoach,
         )
         .await;
         return;
     }
+
+    let _session_guard = lock_session(&ctx, &session_id).await;
 
     let custom_dory = runtime
         .as_ref()
@@ -1759,7 +1927,7 @@ async fn run_recoach_job(
                 JobStage::Failed,
                 0.0,
                 format!("세션을 찾을 수 없습니다: {session_id}"),
-                "failed",
+                DbStatusPolicy::Recoach,
             )
             .await;
             return;
@@ -1772,7 +1940,7 @@ async fn run_recoach_job(
                 JobStage::Failed,
                 0.0,
                 format!("세션 조회 실패: {e}"),
-                "failed",
+                DbStatusPolicy::Recoach,
             )
             .await;
             return;
@@ -1787,7 +1955,7 @@ async fn run_recoach_job(
             JobStage::Failed,
             0.0,
             "포즈 캐시(.bpose)가 없어 재코칭할 수 없습니다.",
-            "failed",
+            DbStatusPolicy::Recoach,
         )
         .await;
         return;
@@ -1800,7 +1968,7 @@ async fn run_recoach_job(
             JobStage::Failed,
             0.0,
             err.message,
-            "failed",
+            DbStatusPolicy::Recoach,
         )
         .await;
         return;
@@ -1823,7 +1991,7 @@ async fn run_recoach_job(
             JobStage::Failed,
             0.0,
             err.message,
-            "failed",
+            DbStatusPolicy::Recoach,
         )
         .await;
         return;
@@ -1839,7 +2007,7 @@ async fn run_recoach_job(
                 JobStage::Failed,
                 10.0,
                 format!("포즈 캐시 읽기 실패: {e}"),
-                "failed",
+                DbStatusPolicy::Recoach,
             )
             .await;
             return;
@@ -1852,7 +2020,7 @@ async fn run_recoach_job(
                 JobStage::Failed,
                 10.0,
                 format!("포즈 캐시 읽기 오류: {e}"),
-                "failed",
+                DbStatusPolicy::Recoach,
             )
             .await;
             return;
@@ -1944,7 +2112,7 @@ async fn run_recoach_job(
                 JobStage::Completed,
                 100.0,
                 "재코칭이 완료되었습니다.",
-                "completed",
+                DbStatusPolicy::Recoach,
             )
             .await;
         }
@@ -1956,7 +2124,7 @@ async fn run_recoach_job(
                 JobStage::Cancelled,
                 50.0,
                 "재코칭이 취소되었습니다.",
-                "cancelled",
+                DbStatusPolicy::Recoach,
             )
             .await;
         }
@@ -1968,7 +2136,7 @@ async fn run_recoach_job(
                 JobStage::Failed,
                 50.0,
                 msg,
-                "failed",
+                DbStatusPolicy::Recoach,
             )
             .await;
         }
@@ -2091,30 +2259,13 @@ async fn generate_and_persist_coaching(
         .map(|v| v.to_string())
         .unwrap_or_else(|| "{}".to_string());
 
-    if let Err(e) = ctx
-        .repo
-        .insert_coaching_report(&NewCoachingReport {
-            id: Uuid::new_v4().to_string(),
-            session_id: session.id.clone(),
-            provider_id: orchestrated.used_provider_id,
-            model_name: orchestrated.used_model,
-            inference_params_json: params_json,
-            raw_think_excerpt: orchestrated.think_excerpt,
-            report: orchestrated.report.clone(),
-            language_check_passed: orchestrated.language_check_passed,
-            is_active: true,
-        })
-        .await
-    {
-        return CoachStageOutcome::Failed(format!("코칭 리포트 저장 실패: {e}"));
-    }
-
-    if handle_missions {
-        // Grade prior pending missions BEFORE inserting this session's newly assigned missions.
-        if let Err(e) = grade_previous_missions_for_session(&ctx.repo, &session.id).await {
-            return CoachStageOutcome::Failed(format!("이전 미션 자동 채점 실패: {e}"));
-        }
-        if let Err(e) = insert_named_corner_missions(
+    let (eval_updates, new_missions) = if handle_missions {
+        let eval_updates = match collect_mission_eval_updates(&ctx.repo, session, round_metrics).await
+        {
+            Ok(updates) => updates,
+            Err(e) => return CoachStageOutcome::Failed(format!("이전 미션 자동 채점 준비 실패: {e}")),
+        };
+        let mut new_missions = match collect_named_corner_missions(
             &ctx.repo,
             session,
             Corner::Red,
@@ -2123,9 +2274,10 @@ async fn generate_and_persist_coaching(
         )
         .await
         {
-            return CoachStageOutcome::Failed(format!("홍코너 미션 저장 실패: {e}"));
-        }
-        if let Err(e) = insert_named_corner_missions(
+            Ok(rows) => rows,
+            Err(e) => return CoachStageOutcome::Failed(format!("홍코너 미션 준비 실패: {e}")),
+        };
+        match collect_named_corner_missions(
             &ctx.repo,
             session,
             Corner::Blue,
@@ -2134,25 +2286,51 @@ async fn generate_and_persist_coaching(
         )
         .await
         {
-            return CoachStageOutcome::Failed(format!("청코너 미션 저장 실패: {e}"));
+            Ok(rows) => new_missions.extend(rows),
+            Err(e) => return CoachStageOutcome::Failed(format!("청코너 미션 준비 실패: {e}")),
         }
+        (eval_updates, new_missions)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    if let Err(e) = ctx
+        .repo
+        .commit_coaching_report_and_missions(
+            &NewCoachingReport {
+                id: Uuid::new_v4().to_string(),
+                session_id: session.id.clone(),
+                provider_id: orchestrated.used_provider_id,
+                model_name: orchestrated.used_model,
+                inference_params_json: params_json,
+                raw_think_excerpt: orchestrated.think_excerpt,
+                report: orchestrated.report,
+                language_check_passed: orchestrated.language_check_passed,
+                is_active: true,
+            },
+            &eval_updates,
+            &new_missions,
+        )
+        .await
+    {
+        return CoachStageOutcome::Failed(format!("코칭 리포트 및 미션 저장 실패: {e}"));
     }
 
     CoachStageOutcome::Completed
 }
 
-async fn insert_named_corner_missions(
+async fn collect_named_corner_missions(
     repo: &StorageRepo,
     session: &SessionRow,
     corner: Corner,
     profile_id: Option<&str>,
     specs: &[boxing_domain::MissionSpec],
-) -> boxing_storage::Result<()> {
+) -> boxing_storage::Result<Vec<NewMission>> {
     let Some(pid) = profile_id else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     if specs.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let is_named: Option<i64> = sqlx::query_scalar(
         "SELECT is_anonymous FROM boxer_profiles WHERE id = ? AND tenant_id = ?",
@@ -2162,9 +2340,9 @@ async fn insert_named_corner_missions(
     .fetch_optional(repo.pool())
     .await?;
     if is_named != Some(0) {
-        return Ok(());
+        return Ok(Vec::new());
     }
-    let rows: Vec<NewMission> = specs
+    Ok(specs
         .iter()
         .filter(|m| m.target_value.is_finite() && m.baseline_value.is_finite())
         .map(|m| NewMission {
@@ -2178,11 +2356,7 @@ async fn insert_named_corner_missions(
             target_value: m.target_value,
             baseline_value: m.baseline_value,
         })
-        .collect();
-    if !rows.is_empty() {
-        repo.insert_missions(&rows).await?;
-    }
-    Ok(())
+        .collect())
 }
 
 /// Evaluates a single mission outcome against baseline and target values.
@@ -2247,22 +2421,16 @@ fn compute_corner_metric(metric_key: &str, metrics: &[&RoundMetrics]) -> Option<
     value.is_finite().then_some(value)
 }
 
-/// Grades pending missions from earlier (or same-day prior) sessions for named (`is_anonymous = 0`)
-/// boxer profiles appearing in either corner of `session_id`, regardless of corner swaps.
-pub async fn grade_previous_missions_for_session(
+async fn collect_mission_eval_updates(
     repo: &StorageRepo,
-    session_id: &str,
-) -> boxing_storage::Result<u32> {
-    let session = repo
-        .get_session(session_id)
-        .await?
-        .ok_or_else(|| StorageError::NotFound(format!("session {session_id}")))?;
-    let all_metrics = repo.list_round_metrics(session_id).await?;
+    session: &SessionRow,
+    all_metrics: &[RoundMetrics],
+) -> boxing_storage::Result<Vec<MissionEvalUpdate>> {
     if all_metrics.is_empty() {
-        return Ok(0);
+        return Ok(Vec::new());
     }
 
-    let mut graded_count = 0u32;
+    let mut updates = Vec::new();
     let mut graded_ids = HashSet::new();
 
     for (profile_id, corner) in [
@@ -2283,7 +2451,7 @@ pub async fn grade_previous_missions_for_session(
         // find_pending_missions_for_profile strictly enforces p.is_anonymous = 0 and matches
         // by profile_id rather than corner so corner swaps (Red <-> Blue) are graded transparently.
         let pending = repo
-            .find_pending_missions_for_profile(pid, &session.recorded_date, session_id)
+            .find_pending_missions_for_profile(pid, &session.recorded_date, &session.id)
             .await?;
 
         for mission in pending {
@@ -2299,11 +2467,38 @@ pub async fn grade_previous_missions_for_session(
                 mission.baseline_value,
                 actual,
             );
-            repo.update_mission_eval(&mission.id, session_id, actual, status)
-                .await?;
-            graded_count += 1;
+            updates.push(MissionEvalUpdate {
+                mission_id: mission.id,
+                eval_session_id: session.id.clone(),
+                eval_value: actual,
+                status: status.to_string(),
+            });
         }
     }
 
-    Ok(graded_count)
+    Ok(updates)
+}
+
+/// Grades pending missions from earlier (or same-day prior) sessions for named (`is_anonymous = 0`)
+/// boxer profiles appearing in either corner of `session_id`, regardless of corner swaps.
+pub async fn grade_previous_missions_for_session(
+    repo: &StorageRepo,
+    session_id: &str,
+) -> boxing_storage::Result<u32> {
+    let session = repo
+        .get_session(session_id)
+        .await?
+        .ok_or_else(|| StorageError::NotFound(format!("session {session_id}")))?;
+    let all_metrics = repo.list_round_metrics(session_id).await?;
+    let updates = collect_mission_eval_updates(repo, &session, &all_metrics).await?;
+    for upd in &updates {
+        repo.update_mission_eval(
+            &upd.mission_id,
+            &upd.eval_session_id,
+            upd.eval_value,
+            &upd.status,
+        )
+        .await?;
+    }
+    Ok(updates.len() as u32)
 }

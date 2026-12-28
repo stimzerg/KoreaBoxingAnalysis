@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use crate::{
     validate_iso_date, validate_no_parent_traversal, validate_regular_file_not_symlink, ApiError,
-    ApiResult, AppJson, AppMultipart, AppPath, AppQuery, AppState,
+    ApiResult, AppJson, AppMultipart, AppPath, AppQuery, AppState, OptionalAppJson,
 };
 
 #[derive(Debug, Deserialize)]
@@ -872,7 +872,7 @@ fn parse_session_calibration(session: &SessionRow) -> ApiResult<Option<RingCalib
     }
 }
 
-fn restore_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn restore_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -1192,7 +1192,7 @@ pub struct RecoachRequest {
 pub async fn analyze_session(
     State(state): State<AppState>,
     AppPath(id): AppPath<String>,
-    AppJson(opts): AppJson<crate::jobs::AnalyzeOptions>,
+    OptionalAppJson(opts): OptionalAppJson<crate::jobs::AnalyzeOptions>,
 ) -> ApiResult<(StatusCode, Json<EnqueueJobResponse>)> {
     let session = state
         .repo
@@ -1219,7 +1219,7 @@ pub async fn analyze_session(
 pub async fn recoach_session(
     State(state): State<AppState>,
     AppPath(id): AppPath<String>,
-    AppJson(req): AppJson<RecoachRequest>,
+    OptionalAppJson(req): OptionalAppJson<RecoachRequest>,
 ) -> ApiResult<(StatusCode, Json<EnqueueJobResponse>)> {
     let session = state
         .repo

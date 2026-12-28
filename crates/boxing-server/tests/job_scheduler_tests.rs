@@ -417,13 +417,23 @@ impl MediaPipeline for MockMediaPipeline {
         Ok(vec![0.0; 16_000])
     }
 
-    async fn decode_frames(
+    async fn stream_frames(
         &self,
         _ffmpeg_bin: &Path,
         _video_path: &Path,
         _sample_fps: f32,
-    ) -> Result<Vec<DecodedVideoFrame>, String> {
-        Ok(self.frames.clone())
+        cancel_token: tokio_util::sync::CancellationToken,
+        tx: tokio::sync::mpsc::Sender<DecodedVideoFrame>,
+    ) -> Result<(), String> {
+        for frame in &self.frames {
+            if cancel_token.is_cancelled() {
+                break;
+            }
+            if tx.send(frame.clone()).await.is_err() {
+                break;
+            }
+        }
+        Ok(())
     }
 
     async fn decode_single_frame(
@@ -1036,17 +1046,41 @@ async fn recoach_reuses_bpose_without_running_pose_detector() {
     let body = json_body(resp).await;
     let job_id = body["job_id"].as_str().unwrap().to_string();
 
+    let mut seen_stages = Vec::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         let ev = tokio::time::timeout_at(deadline, rx.recv())
             .await
             .expect("recoach timeout")
             .expect("recv ok");
-        if ev.job_id == job_id && ev.stage == JobStage::Completed {
-            break;
+        if ev.job_id == job_id {
+            assert!(
+                !matches!(
+                    ev.stage,
+                    JobStage::ExtractingAudio
+                        | JobStage::DetectingRounds
+                        | JobStage::TrackingPose
+                        | JobStage::ComputingMetrics
+                        | JobStage::ExtractingKeyframes
+                ),
+                "recoach must skip stage {:?}",
+                ev.stage
+            );
+            let done = ev.stage == JobStage::Completed;
+            seen_stages.push(ev.stage);
+            if done {
+                break;
+            }
         }
-        assert_ne!(ev.stage, JobStage::TrackingPose, "recoach must not track pose");
     }
+    assert_eq!(
+        seen_stages,
+        vec![
+            JobStage::Queued,
+            JobStage::GeneratingCoach,
+            JobStage::Completed,
+        ]
+    );
 
     assert_eq!(create_calls.load(Ordering::SeqCst), 0);
     assert_eq!(detect_calls.load(Ordering::SeqCst), 0);
@@ -1175,4 +1209,341 @@ async fn cancel_job_and_sequential_gpu_lock() {
         state.repo.get_session("s-cancel-2").await.unwrap().unwrap().status,
         "cancelled"
     );
+}
+
+#[tokio::test]
+async fn multiple_sessions_analyze_sequentially_with_scoped_round_ids_and_named_missions() {
+    let (router, state, tmp, _create, _detect, _drop, _drops_seen, max_concurrent) =
+        setup_scheduler_app(Duration::from_millis(50), None).await;
+
+    state
+        .repo
+        .upsert_boxer_profile(&NewBoxerProfile {
+            id: "kim".to_string(),
+            name: "김복서".to_string(),
+            stance: "orthodox".to_string(),
+            weight_class: Some("웰터급".to_string()),
+            notes: None,
+            is_anonymous: false,
+        })
+        .await
+        .expect("upsert kim");
+
+    let video_dir = tmp.path().join("videos");
+    tokio::fs::create_dir_all(&video_dir).await.unwrap();
+    let v1 = video_dir.join("multi-1.mp4");
+    let v2 = video_dir.join("multi-2.mp4");
+    tokio::fs::write(&v1, b"fake-mp4-1").await.unwrap();
+    tokio::fs::write(&v2, b"fake-mp4-2").await.unwrap();
+
+    // Session 1: named profile in Red, anonymous default in Blue.
+    state
+        .repo
+        .create_session(&NewSession {
+            id: "multi-1".to_string(),
+            video_path: v1.to_string_lossy().to_string(),
+            proxy_path: None,
+            video_hash: None,
+            recorded_date: "2026-12-10".to_string(),
+            date_source: DateSource::Manual,
+            duration_ms: 2_400,
+            fps: 10.0,
+            width: 1000,
+            height: 800,
+            red_profile_id: Some("kim".to_string()),
+            blue_profile_id: Some(DEFAULT_RED_PROFILE_ID.to_string()),
+            red_display_name: Some("김복서".to_string()),
+            blue_display_name: Some("청프로".to_string()),
+            primary_corner: Some(Corner::Red),
+            ring_preset_id: None,
+            calibration_json: Some(serde_json::to_string(&sample_calibration()).unwrap()),
+            pose_cache_path: None,
+            pose_model_id: None,
+            status: "registered".to_string(),
+        })
+        .await
+        .unwrap();
+
+    // Session 2: anonymous profiles only.
+    create_dummy_session(&state, &tmp, "multi-2").await;
+
+    let mut rx = state.scheduler.subscribe();
+    let r1 = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/sessions/multi-1/analyze")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::ACCEPTED);
+    let job1 = json_body(r1).await["job_id"].as_str().unwrap().to_string();
+
+    let r2 = router
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/sessions/multi-2/analyze")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::ACCEPTED);
+    let job2 = json_body(r2).await["job_id"].as_str().unwrap().to_string();
+
+    let mut done1 = false;
+    let mut done2 = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !(done1 && done2) {
+        let ev = tokio::time::timeout_at(deadline, rx.recv())
+            .await
+            .expect("multi analyze timeout")
+            .expect("recv ok");
+        assert_ne!(ev.stage, JobStage::Failed, "unexpected failure: {ev:?}");
+        if ev.job_id == job1 && ev.stage == JobStage::Completed {
+            done1 = true;
+        }
+        if ev.job_id == job2 && ev.stage == JobStage::Completed {
+            done2 = true;
+        }
+    }
+
+    assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
+    let rounds1 = state.repo.list_rounds("multi-1").await.unwrap();
+    let rounds2 = state.repo.list_rounds("multi-2").await.unwrap();
+    assert_eq!(rounds1.len(), 1);
+    assert_eq!(rounds2.len(), 1);
+    assert_ne!(rounds1[0].id, rounds2[0].id);
+    assert!(rounds1[0].id.starts_with("multi-1-round-"));
+    assert!(rounds2[0].id.starts_with("multi-2-round-"));
+
+    let m1_profiles: Vec<String> =
+        sqlx::query_scalar("SELECT profile_id FROM training_missions WHERE session_id = 'multi-1'")
+            .fetch_all(state.repo.pool())
+            .await
+            .unwrap();
+    assert_eq!(m1_profiles, vec!["kim".to_string()]);
+
+    let m2_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM training_missions WHERE session_id = 'multi-2'")
+            .fetch_one(state.repo.pool())
+            .await
+            .unwrap();
+    assert_eq!(m2_count, 0);
+}
+
+#[tokio::test]
+async fn cancel_inflight_job_and_recoach_does_not_clobber_completed_status() {
+    let entered = Arc::new(Notify::new());
+    let (router, state, tmp, _create, _detect, _drop, _drops_seen, _max_conc) =
+        setup_scheduler_app(Duration::from_secs(5), Some(entered.clone())).await;
+    create_dummy_session(&state, &tmp, "inflight-1").await;
+
+    let mut rx = state.scheduler.subscribe();
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/sessions/inflight-1/analyze")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let job_id = json_body(resp).await["job_id"].as_str().unwrap().to_string();
+
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("entered GeneratingCoach");
+
+    let cancel_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/jobs/{job_id}/cancel"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancel_resp.status(), StatusCode::OK);
+    assert_eq!(json_body(cancel_resp).await["cancelled"], true);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let ev = tokio::time::timeout_at(deadline, rx.recv())
+            .await
+            .expect("inflight cancel timeout")
+            .expect("recv ok");
+        if ev.job_id == job_id && ev.stage == JobStage::Cancelled {
+            break;
+        }
+    }
+
+    assert_eq!(
+        state
+            .repo
+            .get_session("inflight-1")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "cancelled"
+    );
+    assert!(
+        state
+            .repo
+            .get_active_coaching_report("inflight-1")
+            .await
+            .unwrap()
+            .is_none(),
+        "cancelled in-flight job must not persist coaching report"
+    );
+
+    // Mark session as completed and verify cancelling an in-flight recoach preserves "completed".
+    sqlx::query("UPDATE sparring_sessions SET status = 'completed' WHERE id = 'inflight-1'")
+        .execute(state.repo.pool())
+        .await
+        .unwrap();
+    let rec_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/sessions/inflight-1/recoach")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rec_resp.status(), StatusCode::ACCEPTED);
+    let rec_job_id = json_body(rec_resp).await["job_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("recoach entered GeneratingCoach");
+
+    let rec_cancel = router
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/jobs/{rec_job_id}/cancel"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rec_cancel.status(), StatusCode::OK);
+    assert_eq!(json_body(rec_cancel).await["cancelled"], true);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let ev = tokio::time::timeout_at(deadline, rx.recv())
+            .await
+            .expect("recoach cancel timeout")
+            .expect("recv ok");
+        if ev.job_id == rec_job_id && ev.stage == JobStage::Cancelled {
+            break;
+        }
+    }
+
+    assert_eq!(
+        state
+            .repo
+            .get_session("inflight-1")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "completed",
+        "cancelled recoach must not clobber completed session status"
+    );
+}
+
+#[tokio::test]
+async fn analyze_and_recoach_accept_empty_post_body_and_reject_bad_json() {
+    let (router, state, tmp, _create, _detect, _drop, _drops_seen, _max_conc) =
+        setup_scheduler_app(Duration::ZERO, None).await;
+    create_dummy_session(&state, &tmp, "empty-body-1").await;
+
+    let bad_json = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/sessions/empty-body-1/analyze")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{not-json"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_json.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(bad_json).await["code"], "INVALID_JSON");
+
+    let bad_ct = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/sessions/empty-body-1/recoach")
+                .header(header::CONTENT_TYPE, "text/plain")
+                .body(Body::from("hello"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_ct.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert_eq!(json_body(bad_ct).await["code"], "UNSUPPORTED_MEDIA_TYPE");
+
+    let mut rx = state.scheduler.subscribe();
+    let empty_analyze = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/sessions/empty-body-1/analyze")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_analyze.status(), StatusCode::ACCEPTED);
+    let job_id = json_body(empty_analyze).await["job_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let ev = tokio::time::timeout_at(deadline, rx.recv())
+            .await
+            .expect("empty analyze timeout")
+            .expect("recv ok");
+        if ev.job_id == job_id && ev.stage == JobStage::Completed {
+            break;
+        }
+    }
+
+    let empty_recoach = router
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/sessions/empty-body-1/recoach")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_recoach.status(), StatusCode::ACCEPTED);
 }

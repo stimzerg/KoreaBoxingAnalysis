@@ -8,10 +8,10 @@ pub use bpose::{
 };
 pub use db::{
     AiProviderConfigRow, BoxerProfileRow, CalendarDaySummary, CalendarSessionSummary,
-    CoachingReportRow, MissionRow, NewAiProviderConfig, NewBoxerProfile, NewCoachingReport,
-    NewMission, NewRingPreset, NewSession, RingPresetRow, SessionRow, StorageRepo,
-    DEFAULT_BLUE_NAME, DEFAULT_BLUE_PROFILE_ID, DEFAULT_RED_NAME, DEFAULT_RED_PROFILE_ID,
-    DEFAULT_TENANT_ID, DEFAULT_USER_ID,
+    CoachingReportRow, MissionEvalUpdate, MissionRow, NewAiProviderConfig, NewBoxerProfile,
+    NewCoachingReport, NewMission, NewRingPreset, NewSession, RingPresetRow, SessionPoseUpdate,
+    SessionRow, StorageRepo, DEFAULT_BLUE_NAME, DEFAULT_BLUE_PROFILE_ID, DEFAULT_RED_NAME,
+    DEFAULT_RED_PROFILE_ID, DEFAULT_TENANT_ID, DEFAULT_USER_ID,
 };
 pub use secrets::{KeyringSecretStore, MemorySecretStore, SecretStore};
 
