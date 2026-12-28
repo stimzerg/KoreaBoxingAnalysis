@@ -118,9 +118,106 @@ jobs:
           cargo test -p boxing-server --features "onnx-dynamic,cuda,directml"
           cargo test -p boxing-app --features "onnx-dynamic,cuda,directml"
 
+      - name: Validate Windows PowerShell scripts
+        shell: pwsh
+        run: |
+          $scripts = @("scripts/build-windows-portable.ps1", "scripts/sign-windows-binary.ps1")
+          foreach ($s in $scripts) {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $s).Path, [ref]$tokens, [ref]$errors)
+            if ($errors.Count -gt 0) {
+              $msg = ($errors | ForEach-Object { $_.ToString() }) -join "; "
+              throw "PowerShell syntax error in ${s}: ${msg}"
+            }
+            Write-Host "Syntax OK: $s"
+          }
+
       - name: Build portable Windows executable (<= 40 MB)
         shell: pwsh
         run: ./scripts/build-windows-portable.ps1 -Target x86_64-pc-windows-msvc -OutDir dist
+
+      - name: Sign Windows executable (when credentials configured)
+        shell: pwsh
+        env:
+          WINDOWS_SIGN_CERT_BASE64: ${{ secrets.WINDOWS_SIGN_CERT_BASE64 }}
+          WINDOWS_SIGN_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGN_CERT_PASSWORD }}
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_CERT_PROFILE: ${{ secrets.AZURE_SIGNING_CERT_PROFILE }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          REQUIRE_WINDOWS_SIGNING: ${{ vars.REQUIRE_WINDOWS_SIGNING }}
+        run: |
+          $exe = "dist/KoreaBoxingAnalysis.exe"
+          $statusOut = "dist/signing-status.txt"
+          $requireSigned = ($env:REQUIRE_WINDOWS_SIGNING -eq "true") -and ($env:GITHUB_REF -like "refs/tags/v*")
+
+          # Dry-run smoke check of skip mode (isolated temp file)
+          $skipStatus = [System.IO.Path]::GetTempFileName()
+          try {
+            ./scripts/sign-windows-binary.ps1 -BinaryPath $exe -Mode skip -StatusOutPath $skipStatus
+            if ($LASTEXITCODE -ne 0) { throw "Skip dry-run failed with exit code $LASTEXITCODE" }
+            $skipContent = Get-Content -LiteralPath $skipStatus -Raw
+            if ($skipContent -notmatch "status=unsigned") {
+              throw "Expected status=unsigned from skip dry-run, got: $skipContent"
+            }
+          }
+          finally {
+            Remove-Item -LiteralPath $skipStatus -Force -ErrorAction SilentlyContinue
+          }
+
+          $hasPfx = -not [string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_CERT_BASE64)
+          $hasAzure = (
+            -not [string]::IsNullOrWhiteSpace($env:AZURE_SIGNING_ENDPOINT) -and
+            -not [string]::IsNullOrWhiteSpace($env:AZURE_SIGNING_ACCOUNT) -and
+            -not [string]::IsNullOrWhiteSpace($env:AZURE_SIGNING_CERT_PROFILE) -and
+            -not [string]::IsNullOrWhiteSpace($env:AZURE_TENANT_ID) -and
+            -not [string]::IsNullOrWhiteSpace($env:AZURE_CLIENT_ID) -and
+            -not [string]::IsNullOrWhiteSpace($env:AZURE_CLIENT_SECRET)
+          )
+
+          if ($hasPfx) {
+            ./scripts/sign-windows-binary.ps1 -BinaryPath $exe -Mode pfx -StatusOutPath $statusOut -RequireSigned:$requireSigned
+          }
+          elseif ($hasAzure) {
+            $atsDir = Join-Path $env:RUNNER_TEMP "azure-artifact-signing"
+            $metaPath = [System.IO.Path]::GetTempFileName()
+            try {
+              New-Item -ItemType Directory -Force -Path $atsDir | Out-Null
+              nuget install Microsoft.Trusted.Signing.Client -ExcludeVersion -OutputDirectory $atsDir
+              if ($LASTEXITCODE -ne 0) { throw "Failed to install Microsoft.Trusted.Signing.Client" }
+              $dlib = Get-ChildItem -Path $atsDir -Recurse -Filter "Azure.CodeSigning.Dlib.dll" | Select-Object -First 1
+              if ($null -eq $dlib) { throw "Azure.CodeSigning.Dlib.dll not found under $atsDir" }
+              @{
+                Endpoint = $env:AZURE_SIGNING_ENDPOINT
+                CodeSigningAccountName = $env:AZURE_SIGNING_ACCOUNT
+                CertificateProfileName = $env:AZURE_SIGNING_CERT_PROFILE
+              } | ConvertTo-Json | Set-Content -LiteralPath $metaPath -Encoding utf8
+
+              $kitsBin = Join-Path ${env:ProgramFiles(x86)} "Windows Kits\10\bin"
+              $signtool = (Get-ChildItem -LiteralPath $kitsBin -Directory | Sort-Object Name -Descending | ForEach-Object { Join-Path $_.FullName "x64\signtool.exe" } | Where-Object { Test-Path $_ } | Select-Object -First 1)
+              if (-not $signtool) { throw "signtool.exe not found under $kitsBin" }
+              & $signtool sign /v /fd SHA256 /tr "http://timestamp.acs.microsoft.com" /td SHA256 /dlib $dlib.FullName /dmdf $metaPath $exe
+              if ($LASTEXITCODE -ne 0) { throw "Azure Artifact Signing failed with exit code $LASTEXITCODE" }
+              ./scripts/sign-windows-binary.ps1 -BinaryPath $exe -VerifyOnly -StatusOutPath $statusOut
+            }
+            finally {
+              Remove-Item -LiteralPath $metaPath -Force -ErrorAction SilentlyContinue
+            }
+          }
+          else {
+            ./scripts/sign-windows-binary.ps1 -BinaryPath $exe -Mode auto -StatusOutPath $statusOut -RequireSigned:$requireSigned
+          }
+
+          $maxBytes = 41943040 # 40 MB
+          $size = (Get-Item $exe).Length
+          if ($size -gt $maxBytes) {
+            throw "Signed executable exceeds 40 MB budget: $size bytes > $maxBytes bytes"
+          }
+          Write-Host "Post-sign size bytes: $size"
+          Get-Content -LiteralPath $statusOut
 
       - name: Write SHA-256 file and smoke-test executable
         shell: pwsh
@@ -151,6 +248,7 @@ jobs:
           path: |
             dist/KoreaBoxingAnalysis.exe
             dist/KoreaBoxingAnalysis.exe.sha256
+            dist/signing-status.txt
           retention-days: 30
           if-no-files-found: error
 
@@ -176,5 +274,6 @@ jobs:
           gh release create "$GITHUB_REF_NAME" \
             release-assets/KoreaBoxingAnalysis.exe \
             release-assets/KoreaBoxingAnalysis.exe.sha256 \
+            release-assets/signing-status.txt \
             --generate-notes \
             --title "KoreaBoxingAnalysis $GITHUB_REF_NAME"

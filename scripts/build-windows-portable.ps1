@@ -12,7 +12,13 @@
 #>
 param(
     [string]$Target = "x86_64-pc-windows-msvc",
-    [string]$OutDir = "dist"
+    [string]$OutDir = "dist",
+    [switch]$Sign,
+    [ValidateSet("auto", "pfx", "thumbprint", "skip")]
+    [string]$SignMode = "auto",
+    [string]$CertPath = "",
+    [string]$Thumbprint = "",
+    [switch]$RequireSigned
 )
 
 Set-StrictMode -Version Latest
@@ -61,6 +67,30 @@ try {
     $DestExe = Join-Path $ResolvedOutDir "KoreaBoxingAnalysis.exe"
     Copy-Item -Force -Path $SourceExe -Destination $DestExe
 
+    if ($Sign) {
+        Write-Host "Running Windows code signing (mode: $SignMode)..."
+        $SignScript = Join-Path $PSScriptRoot "sign-windows-binary.ps1"
+        $StatusPath = Join-Path $ResolvedOutDir "signing-status.txt"
+        $signParams = @{
+            BinaryPath = $DestExe
+            Mode = $SignMode
+            StatusOutPath = $StatusPath
+        }
+        if (-not [string]::IsNullOrWhiteSpace($CertPath)) {
+            $signParams.CertPath = $CertPath
+        }
+        if (-not [string]::IsNullOrWhiteSpace($Thumbprint)) {
+            $signParams.Thumbprint = $Thumbprint
+        }
+        if ($RequireSigned) {
+            $signParams.RequireSigned = $true
+        }
+        & $SignScript @signParams
+        if ($LASTEXITCODE -ne 0) {
+            throw "sign-windows-binary.ps1 failed with exit code $LASTEXITCODE"
+        }
+    }
+
     $Item = Get-Item $DestExe
     $SizeBytes = [int64]$Item.Length
     $SizeMB = [math]::Round($SizeBytes / 1MB, 2)
@@ -78,7 +108,7 @@ try {
     Write-Host "Portable runtime layout (place alongside KoreaBoxingAnalysis.exe and run with --portable):"
     Write-Host "  data/runtime/ffmpeg/ffmpeg.exe & ffprobe.exe        (external LGPL/GPL binaries, or install on PATH)"
     Write-Host "  data/runtime/onnxruntime/onnxruntime*.dll           (ONNX Runtime CPU / DirectML / optional CUDA DLLs)"
-    Write-Host "  data/models/pose/<model>.onnx                       (e.g., yolo26n-pose.onnx exported via tools/export_onnx.py)"
+    Write-Host "  data/models/pose/<model>.onnx                       (yolo26n-pose.onnx, or Apache-2.0 rtmpose-m.onnx + rtmdet-m-person.onnx)"
     Write-Host "  data/runtime/llama/llama-server-*.exe               (optional managed sidecar when Ollama is absent)"
     Write-Host "  data/models/llm/<model>.gguf & mmproj.gguf          (optional Gemma 4 E4B/12B local weights)"
     Write-Host ""
