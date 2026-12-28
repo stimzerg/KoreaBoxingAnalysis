@@ -73,6 +73,7 @@ fn probe_flags_hevc_mkv_and_vfr_for_proxy() {
             }
         ],
         "format": {
+            "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
             "duration": "120.500"
         }
     }"#;
@@ -85,6 +86,47 @@ fn probe_flags_hevc_mkv_and_vfr_for_proxy() {
     assert_eq!(info.video_codec, "h264");
     assert_eq!(info.audio_codec.as_deref(), Some("aac"));
     assert!(!info.needs_proxy);
+
+    let h264_aac_mkv = r#"{
+        "streams": [
+            {
+                "codec_type": "video",
+                "codec_name": "h264",
+                "width": 1920,
+                "height": 1080,
+                "r_frame_rate": "60/1",
+                "avg_frame_rate": "60/1"
+            },
+            { "codec_type": "audio", "codec_name": "aac" }
+        ],
+        "format": {
+            "format_name": "matroska,webm",
+            "duration": "120.0"
+        }
+    }"#;
+    let info_mkv = parse_ffprobe_json(h264_aac_mkv).expect("valid h264/aac mkv probe");
+    assert!(!info_mkv.is_vfr);
+    assert!(info_mkv.needs_proxy);
+
+    let h264_aac_avi = r#"{
+        "streams": [
+            {
+                "codec_type": "video",
+                "codec_name": "h264",
+                "width": 1280,
+                "height": 720,
+                "r_frame_rate": "30/1",
+                "avg_frame_rate": "30/1"
+            },
+            { "codec_type": "audio", "codec_name": "aac" }
+        ],
+        "format": {
+            "format_name": "avi",
+            "duration": "30.0"
+        }
+    }"#;
+    let info_avi = parse_ffprobe_json(h264_aac_avi).expect("valid avi probe");
+    assert!(info_avi.needs_proxy);
 
     let hevc_aac = r#"{
         "streams": [
@@ -266,4 +308,61 @@ fn keyframe_renderer_resizes_to_640px_jpeg() {
     assert!(decoded.width() <= 640);
     assert_eq!(decoded.width(), 640);
     assert_eq!(decoded.height(), 360);
+}
+
+#[test]
+fn keyframe_renderer_clamps_extreme_finite_coords() {
+    let width = 320_u32;
+    let height = 240_u32;
+    let rgb = vec![32_u8; (width * height * 3) as usize];
+    let mut kpts = [Keypoint {
+        x: 0.0,
+        y: 0.0,
+        conf: 0.0,
+    }; 17];
+    kpts[0] = Keypoint {
+        x: 1e12,
+        y: -1e12,
+        conf: 0.99,
+    };
+    kpts[5] = Keypoint {
+        x: -1e12,
+        y: 1e12,
+        conf: 0.99,
+    };
+    kpts[6] = Keypoint {
+        x: f32::MAX,
+        y: -f32::MAX,
+        conf: 0.99,
+    };
+    kpts[7] = Keypoint {
+        x: 160.0,
+        y: 120.0,
+        conf: 0.99,
+    };
+
+    let pose = PoseFrame {
+        frame_idx: 1,
+        pts_ms: 16,
+        persons: vec![DetectedPerson {
+            corner: Some(Corner::Red),
+            track_id: 99,
+            bbox: [-1e12, -1e12, 1e12, 1e12],
+            conf: 0.95,
+            kpts,
+            smooth_kpts: kpts,
+        }],
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let out_path = tmp.path().join("extreme.jpg");
+    render_skeleton_keyframe_jpeg(&rgb, width, height, &pose, 640, &out_path)
+        .expect("extreme coordinates must clamp cleanly");
+
+    let bytes = std::fs::read(&out_path).expect("read extreme jpeg");
+    assert_eq!(bytes[0], 0xFF);
+    assert_eq!(bytes[1], 0xD8);
+    let decoded = image::open(&out_path).expect("decode extreme jpeg");
+    assert_eq!(decoded.width(), 320);
+    assert_eq!(decoded.height(), 240);
 }

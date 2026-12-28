@@ -40,6 +40,7 @@ struct FfprobeStream {
 
 #[derive(Debug, Deserialize)]
 struct FfprobeFormat {
+    format_name: Option<String>,
     duration: Option<String>,
     #[serde(default)]
     tags: BTreeMap<String, String>,
@@ -81,6 +82,17 @@ fn find_creation_time(tags: &BTreeMap<String, String>) -> Option<String> {
         .find(|(k, _)| k.eq_ignore_ascii_case("creation_time"))
         .map(|(_, v)| v.trim().to_string())
         .filter(|v| !v.is_empty())
+}
+
+fn container_needs_proxy(format_name: Option<&str>) -> bool {
+    let Some(raw) = format_name else {
+        return false;
+    };
+    const NON_NATIVE: &[&str] = &["matroska", "mkv", "avi", "flv", "asf", "mpegts", "mpeg"];
+    raw.split(',').any(|token| {
+        let trimmed = token.trim();
+        NON_NATIVE.iter().any(|&bad| trimmed.eq_ignore_ascii_case(bad))
+    })
 }
 
 pub fn parse_ffprobe_json(raw: &str) -> Result<VideoProbeInfo> {
@@ -135,9 +147,14 @@ pub fn parse_ffprobe_json(raw: &str) -> Result<VideoProbeInfo> {
         .and_then(|f| find_creation_time(&f.tags))
         .or_else(|| find_creation_time(&video.tags));
 
+    let format_name = parsed
+        .format
+        .as_ref()
+        .and_then(|f| f.format_name.as_deref());
     let needs_proxy = video_codec != "h264"
         || !matches!(audio_codec.as_deref(), None | Some("aac"))
-        || is_vfr;
+        || is_vfr
+        || container_needs_proxy(format_name);
 
     Ok(VideoProbeInfo {
         width,

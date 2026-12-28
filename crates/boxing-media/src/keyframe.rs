@@ -168,7 +168,14 @@ fn draw_badge(img: &mut RgbImage, x: i32, y: i32, text: &str, bg: Rgb<u8>) {
     }
 }
 
-fn estimate_chin_y(kpts: &[Keypoint; 17], bbox_y1: f32, bbox_y2: f32, sy: f32) -> Option<i32> {
+fn estimate_chin_y(
+    kpts: &[Keypoint; 17],
+    bbox_y1: f32,
+    bbox_y2: f32,
+    sy: f32,
+    out_h: u32,
+    margin: f32,
+) -> Option<i32> {
     let nose = kpts[0];
     let ls = kpts[5];
     let rs = kpts[6];
@@ -189,11 +196,17 @@ fn estimate_chin_y(kpts: &[Keypoint; 17], bbox_y1: f32, bbox_y2: f32, sy: f32) -
         None
     };
 
-    y_orig.filter(|y| y.is_finite()).map(|y| (y * sy).round() as i32)
+    y_orig.and_then(|y| scale_coord(y, sy, out_h, margin))
 }
 
-fn scale_coord(v: f32, factor: f32) -> Option<i32> {
-    v.is_finite().then(|| (v * factor).round() as i32)
+fn scale_coord(v: f32, factor: f32, dim: u32, margin: f32) -> Option<i32> {
+    if !v.is_finite() || !factor.is_finite() {
+        return None;
+    }
+    let lo = -(margin as f64);
+    let hi = dim as f64 + margin as f64;
+    let scaled = (v as f64 * factor as f64).clamp(lo, hi);
+    Some(scaled.round() as i32)
 }
 
 pub fn render_skeleton_keyframe_jpeg(
@@ -250,6 +263,7 @@ pub fn render_skeleton_keyframe_jpeg(
 
     let sx = out_w as f32 / width as f32;
     let sy = out_h as f32 / height as f32;
+    let margin = out_w.max(out_h) as f32;
     let guide_color = Rgb([250, 204, 21]);
     let joint_core = Rgb([255, 255, 255]);
 
@@ -259,14 +273,16 @@ pub fn render_skeleton_keyframe_jpeg(
 
         if person.bbox[2] > person.bbox[0] && person.bbox[3] > person.bbox[1] {
             if let (Some(x0), Some(y0), Some(x1), Some(y1)) = (
-                scale_coord(person.bbox[0], sx),
-                scale_coord(person.bbox[1], sy),
-                scale_coord(person.bbox[2], sx),
-                scale_coord(person.bbox[3], sy),
+                scale_coord(person.bbox[0], sx, out_w, margin),
+                scale_coord(person.bbox[1], sy, out_h, margin),
+                scale_coord(person.bbox[2], sx, out_w, margin),
+                scale_coord(person.bbox[3], sy, out_h, margin),
             ) {
                 draw_rect_outline(&mut canvas, x0, y0, x1, y1, color);
                 draw_badge(&mut canvas, x0, y0, corner_label(person.corner), color);
-                if let Some(chin_y) = estimate_chin_y(kpts, person.bbox[1], person.bbox[3], sy) {
+                if let Some(chin_y) =
+                    estimate_chin_y(kpts, person.bbox[1], person.bbox[3], sy, out_h, margin)
+                {
                     draw_dashed_hline(&mut canvas, x0, x1, chin_y, guide_color);
                 }
             }
@@ -277,10 +293,10 @@ pub fn render_skeleton_keyframe_jpeg(
             let kb = kpts[b];
             if ka.conf >= KEYPOINT_CONF_MIN && kb.conf >= KEYPOINT_CONF_MIN {
                 if let (Some(ax), Some(ay), Some(bx), Some(by)) = (
-                    scale_coord(ka.x, sx),
-                    scale_coord(ka.y, sy),
-                    scale_coord(kb.x, sx),
-                    scale_coord(kb.y, sy),
+                    scale_coord(ka.x, sx, out_w, margin),
+                    scale_coord(ka.y, sy, out_h, margin),
+                    scale_coord(kb.x, sx, out_w, margin),
+                    scale_coord(kb.y, sy, out_h, margin),
                 ) {
                     draw_line(&mut canvas, ax, ay, bx, by, 1, color);
                 }
@@ -289,7 +305,10 @@ pub fn render_skeleton_keyframe_jpeg(
 
         for kp in kpts {
             if kp.conf >= KEYPOINT_CONF_MIN {
-                if let (Some(x), Some(y)) = (scale_coord(kp.x, sx), scale_coord(kp.y, sy)) {
+                if let (Some(x), Some(y)) = (
+                    scale_coord(kp.x, sx, out_w, margin),
+                    scale_coord(kp.y, sy, out_h, margin),
+                ) {
                     fill_circle(&mut canvas, x, y, 3, color);
                     fill_circle(&mut canvas, x, y, 1, joint_core);
                 }

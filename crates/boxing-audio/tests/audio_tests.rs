@@ -1,17 +1,17 @@
 use boxing_audio::{detect_buzzers, segment_rounds, BuzzerCandidate, TimerFingerprint};
-use std::f32::consts::PI;
+use std::f64::consts::PI;
 
 fn synthesize_signal(sr: u32, duration_s: usize, buzzer_starts_s: &[usize]) -> Vec<f32> {
     let total_samples = sr as usize * duration_s;
     let mut pcm = vec![0.0_f32; total_samples];
-    let buzzer_len = (sr as f32 * 0.8) as usize;
+    let buzzer_len = (sr as f64 * 0.8) as usize;
 
     for (i, sample) in pcm.iter_mut().enumerate() {
-        let t = i as f32 / sr as f32;
+        let t = i as f64 / sr as f64;
         // Background music below 1.8 kHz: 120 Hz + 800 Hz + 1400 Hz
-        *sample = 0.25 * (2.0 * PI * 120.0 * t).sin()
+        *sample = (0.25 * (2.0 * PI * 120.0 * t).sin()
             + 0.20 * (2.0 * PI * 800.0 * t).sin()
-            + 0.15 * (2.0 * PI * 1400.0 * t).sin();
+            + 0.15 * (2.0 * PI * 1400.0 * t).sin()) as f32;
     }
 
     for &start_s in buzzer_starts_s {
@@ -21,8 +21,8 @@ fn synthesize_signal(sr: u32, duration_s: usize, buzzer_starts_s: &[usize]) -> V
             if idx >= total_samples {
                 break;
             }
-            let t = idx as f32 / sr as f32;
-            pcm[idx] += 0.45 * (2.0 * PI * 2250.0 * t).sin();
+            let t = idx as f64 / sr as f64;
+            pcm[idx] += (0.45 * (2.0 * PI * 2250.0 * t).sin()) as f32;
         }
     }
 
@@ -114,6 +114,45 @@ fn buzzer_detector_applies_refractory_window_and_fingerprint() {
     );
     assert_eq!(fp_hits.len(), 1, "expected fingerprint match: {fp_hits:?}");
     assert!((fp_hits[0].start_ms as i64 - 2000).abs() <= 200);
+}
+
+#[test]
+fn buzzer_detector_catches_quiet_2250_and_3359hz_under_loud_bass() {
+    let sr = 16_000_u32;
+    let duration_s = 40_usize;
+    let mut pcm = vec![0.0_f32; sr as usize * duration_s];
+    for (i, sample) in pcm.iter_mut().enumerate() {
+        let t = i as f64 / sr as f64;
+        *sample = (0.8 * (2.0 * PI * 100.0 * t).sin()) as f32;
+    }
+
+    let buzzer_len = (sr as f64 * 0.8) as usize;
+    let events = [(5_usize, 2250.0_f64), (30_usize, 3359.0_f64)];
+    for &(start_s, freq_hz) in &events {
+        let start_idx = start_s * sr as usize;
+        for offset in 0..buzzer_len {
+            let idx = start_idx + offset;
+            let t = idx as f64 / sr as f64;
+            // Amplitude 0.02 is 2.5% of the 0.8 bass amplitude (-32 dB relative to bass).
+            pcm[idx] += (0.02 * (2.0 * PI * freq_hz * t).sin()) as f32;
+        }
+    }
+
+    let hits = detect_buzzers(&pcm, sr, None);
+    assert_eq!(hits.len(), 2, "expected 2 quiet buzzers, got: {hits:?}");
+
+    for (hit, &(exp_s, exp_hz)) in hits.iter().zip(events.iter()) {
+        assert!(
+            (hit.start_ms as i64 - (exp_s * 1000) as i64).abs() <= 200,
+            "expected hit near {exp_s}s, got {}ms",
+            hit.start_ms
+        );
+        assert!(
+            (hit.peak_freq_hz - exp_hz as f32).abs() <= 50.0,
+            "expected peak near {exp_hz}Hz, got {}Hz",
+            hit.peak_freq_hz
+        );
+    }
 }
 
 #[test]

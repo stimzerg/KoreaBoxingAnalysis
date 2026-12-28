@@ -36,9 +36,19 @@ pub fn bin_to_freq(bin: usize, sr: u32, fft_size: usize) -> f32 {
     bin as f32 * sr as f32 / fft_size as f32
 }
 
-pub fn compute_stft(pcm: &[f32], sr: u32, fft_size: usize, hop_size: usize) -> Vec<StftFrame> {
+/// Streams STFT frames over `pcm`, reusing a single FFT scratch buffer and
+/// magnitude slice to keep peak memory O(`fft_size`) regardless of audio length.
+pub fn for_each_stft_frame<F>(
+    pcm: &[f32],
+    sr: u32,
+    fft_size: usize,
+    hop_size: usize,
+    mut on_frame: F,
+) where
+    F: FnMut(u64, &[f32]),
+{
     if sr == 0 || fft_size < 2 || hop_size == 0 || pcm.len() < fft_size {
-        return Vec::new();
+        return;
     }
 
     let window = hann_window(fft_size);
@@ -46,8 +56,7 @@ pub fn compute_stft(pcm: &[f32], sr: u32, fft_size: usize, hop_size: usize) -> V
     let fft = planner.plan_fft_forward(fft_size);
     let mut buffer = vec![Complex::new(0.0_f32, 0.0_f32); fft_size];
     let half_bins = fft_size / 2 + 1;
-    let frame_count = (pcm.len() - fft_size) / hop_size + 1;
-    let mut frames = Vec::with_capacity(frame_count);
+    let mut magnitudes = vec![0.0_f32; half_bins];
 
     let mut pos = 0_usize;
     while pos + fft_size <= pcm.len() {
@@ -58,17 +67,30 @@ pub fn compute_stft(pcm: &[f32], sr: u32, fft_size: usize, hop_size: usize) -> V
         }
         fft.process(&mut buffer);
 
-        let magnitudes = buffer[..half_bins].iter().map(|c| c.norm()).collect();
+        for (mag, c) in magnitudes.iter_mut().zip(buffer[..half_bins].iter()) {
+            *mag = c.norm();
+        }
         let center_sample = (pos + fft_size / 2) as u64;
         let time_ms = center_sample * 1000 / sr as u64;
-        frames.push(StftFrame {
-            time_ms,
-            magnitudes,
-        });
+        on_frame(time_ms, &magnitudes);
 
         pos += hop_size;
     }
+}
 
+pub fn compute_stft(pcm: &[f32], sr: u32, fft_size: usize, hop_size: usize) -> Vec<StftFrame> {
+    if sr == 0 || fft_size < 2 || hop_size == 0 || pcm.len() < fft_size {
+        return Vec::new();
+    }
+
+    let frame_count = (pcm.len() - fft_size) / hop_size + 1;
+    let mut frames = Vec::with_capacity(frame_count);
+    for_each_stft_frame(pcm, sr, fft_size, hop_size, |time_ms, magnitudes| {
+        frames.push(StftFrame {
+            time_ms,
+            magnitudes: magnitudes.to_vec(),
+        });
+    });
     frames
 }
 

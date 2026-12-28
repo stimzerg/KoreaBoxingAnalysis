@@ -1,5 +1,5 @@
 use crate::stft::{
-    bin_to_freq, compute_stft, cosine_similarity, freq_to_bin, mel_band_energies, FFT_SIZE,
+    bin_to_freq, cosine_similarity, for_each_stft_frame, freq_to_bin, mel_band_energies, FFT_SIZE,
     HOP_SIZE,
 };
 use serde::{Deserialize, Serialize};
@@ -15,8 +15,6 @@ const MAX_GAP_MS: u64 = 50;
 const SIDEBAND_GUARD_BINS: usize = 2;
 const SIDEBAND_WIDTH_BINS: usize = 10;
 const MIN_NOISE_FLOOR: f32 = 1e-3;
-const MIN_PEAK_MAG: f32 = 0.05;
-const MIN_REL_PEAK_RATIO: f32 = 0.05;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BuzzerCandidate {
@@ -64,22 +62,28 @@ fn compute_sideband_snr(magnitudes: &[f32], bin_lo: usize, bin_hi: usize) -> (us
 
     // Inspect both left and right sidebands (excluding +/-2 bins around peak)
     // without clamping to bin_lo so decaying leakage tails from <1.8 kHz music are rejected.
-    let mut left_vals = Vec::with_capacity(SIDEBAND_WIDTH_BINS);
+    let mut left_vals = [0.0_f32; SIDEBAND_WIDTH_BINS];
+    let mut left_len = 0_usize;
     if peak_bin > SIDEBAND_GUARD_BINS {
         let l_end = peak_bin - SIDEBAND_GUARD_BINS - 1;
         let l_start = l_end.saturating_sub(SIDEBAND_WIDTH_BINS - 1);
-        left_vals.extend_from_slice(&magnitudes[l_start..=l_end]);
+        let slice = &magnitudes[l_start..=l_end];
+        left_len = slice.len();
+        left_vals[..left_len].copy_from_slice(slice);
     }
 
-    let mut right_vals = Vec::with_capacity(SIDEBAND_WIDTH_BINS);
+    let mut right_vals = [0.0_f32; SIDEBAND_WIDTH_BINS];
+    let mut right_len = 0_usize;
     let r_start = peak_bin + SIDEBAND_GUARD_BINS + 1;
     if r_start < magnitudes.len() {
         let r_end = (r_start + SIDEBAND_WIDTH_BINS - 1).min(magnitudes.len() - 1);
-        right_vals.extend_from_slice(&magnitudes[r_start..=r_end]);
+        let slice = &magnitudes[r_start..=r_end];
+        right_len = slice.len();
+        right_vals[..right_len].copy_from_slice(slice);
     }
 
-    let left_med = median(&mut left_vals);
-    let right_med = median(&mut right_vals);
+    let left_med = median(&mut left_vals[..left_len]);
+    let right_med = median(&mut right_vals[..right_len]);
     let sideband_ref = left_med.max(right_med).max(MIN_NOISE_FLOOR);
     let snr = if peak_mag.is_finite() {
         peak_mag / sideband_ref
@@ -98,19 +102,14 @@ struct ActiveRun {
     best_snr: f32,
 }
 
-/// Detects round timer buzzers using STFT (N=1024, hop=256, Hann) narrowband
-/// sideband SNR in `1800..=4500 Hz` or optional mel-band fingerprint matching.
+/// Detects round timer buzzers using streaming STFT (N=1024, hop=256, Hann)
+/// narrowband sideband SNR in `1800..=4500 Hz` or optional mel-band fingerprint matching.
 pub fn detect_buzzers(
     pcm_16k: &[f32],
     sr: u32,
     fingerprint: Option<&TimerFingerprint>,
 ) -> Vec<BuzzerCandidate> {
     if sr == 0 || pcm_16k.len() < FFT_SIZE {
-        return Vec::new();
-    }
-
-    let frames = compute_stft(pcm_16k, sr, FFT_SIZE, HOP_SIZE);
-    if frames.is_empty() {
         return Vec::new();
     }
 
@@ -124,25 +123,15 @@ pub fn detect_buzzers(
     let mut runs: Vec<ActiveRun> = Vec::new();
     let mut current: Option<ActiveRun> = None;
 
-    for frame in &frames {
-        let (peak_bin, snr, is_local_peak) = compute_sideband_snr(&frame.magnitudes, bin_lo, bin_hi);
+    for_each_stft_frame(pcm_16k, sr, FFT_SIZE, HOP_SIZE, |time_ms, magnitudes| {
+        let (peak_bin, snr, is_local_peak) = compute_sideband_snr(magnitudes, bin_lo, bin_hi);
         let peak_freq_hz = bin_to_freq(peak_bin, sr, FFT_SIZE);
-        let peak_mag = frame.magnitudes.get(peak_bin).copied().unwrap_or(0.0);
-        let frame_max = frame
-            .magnitudes
-            .iter()
-            .skip(1)
-            .copied()
-            .fold(0.0_f32, f32::max);
-        let snr_hit = is_local_peak
-            && snr >= SNR_THRESHOLD
-            && peak_mag >= MIN_PEAK_MAG
-            && peak_mag >= frame_max * MIN_REL_PEAK_RATIO;
+        let snr_hit = is_local_peak && snr >= SNR_THRESHOLD;
 
         let fp_hit = if let Some(template) = fp_template {
-            let energy: f32 = frame.magnitudes.iter().map(|m| m * m).sum::<f32>().sqrt();
+            let energy: f32 = magnitudes.iter().map(|m| m * m).sum::<f32>().sqrt();
             if energy > MIN_NOISE_FLOOR {
-                let mel = mel_band_energies(&frame.magnitudes, sr, FFT_SIZE, template.len());
+                let mel = mel_band_energies(magnitudes, sr, FFT_SIZE, template.len());
                 cosine_similarity(&mel, template) >= FINGERPRINT_COSINE_THRESHOLD
             } else {
                 false
@@ -153,30 +142,30 @@ pub fn detect_buzzers(
 
         if snr_hit || fp_hit {
             if let Some(ref mut run) = current {
-                if frame.time_ms.saturating_sub(run.last_ms) <= MAX_GAP_MS {
-                    run.last_ms = frame.time_ms;
+                if time_ms.saturating_sub(run.last_ms) <= MAX_GAP_MS {
+                    run.last_ms = time_ms;
                     if snr > run.best_snr {
                         run.best_snr = snr;
                         run.best_freq_hz = peak_freq_hz;
                     }
-                    continue;
+                    return;
                 }
                 runs.push(run.clone());
             }
             current = Some(ActiveRun {
-                start_ms: frame.time_ms,
-                last_ms: frame.time_ms,
+                start_ms: time_ms,
+                last_ms: time_ms,
                 best_freq_hz: peak_freq_hz,
                 best_snr: snr,
             });
         } else if let Some(run) = current.take() {
-            if frame.time_ms.saturating_sub(run.last_ms) <= MAX_GAP_MS {
+            if time_ms.saturating_sub(run.last_ms) <= MAX_GAP_MS {
                 current = Some(run);
             } else {
                 runs.push(run);
             }
         }
-    }
+    });
     if let Some(run) = current {
         runs.push(run);
     }
