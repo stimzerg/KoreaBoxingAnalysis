@@ -112,6 +112,77 @@ fn canonical_provider_id(provider_type: AiProviderType) -> Option<&'static str> 
     }
 }
 
+fn resolve_optional_string_update(
+    incoming: Option<String>,
+    existing: Option<&str>,
+) -> Option<String> {
+    match incoming {
+        None => existing.map(str::to_string),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+    }
+}
+
+fn cli_discovery_name(provider_id: &str) -> Option<&'static str> {
+    match provider_id.to_ascii_lowercase().as_str() {
+        "claude" => Some("Claude CLI"),
+        "codex" => Some("Codex CLI"),
+        "gemini-cli" | "gemini_cli" | "gemini" => Some("Gemini CLI"),
+        _ => None,
+    }
+}
+
+fn evaluate_cli_test(
+    provider_id: Option<&str>,
+    discovered: &[DiscoveredProvider],
+) -> (bool, String, String) {
+    if let Some(pid) = provider_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if !pid.eq_ignore_ascii_case("cli") {
+            let Some(target_name) = cli_discovery_name(pid) else {
+                return (
+                    false,
+                    "not_installed".to_string(),
+                    format!("Unsupported CLI provider id '{pid}'"),
+                );
+            };
+            let entry = discovered
+                .iter()
+                .find(|d| d.provider_type == AiProviderType::Cli && d.name == target_name);
+            return match entry {
+                Some(d) if d.status == "installed" => (
+                    true,
+                    "installed".to_string(),
+                    format!("{target_name} found on PATH"),
+                ),
+                _ => (
+                    false,
+                    "not_installed".to_string(),
+                    format!("{target_name} not found on PATH"),
+                ),
+            };
+        }
+    }
+
+    let any_installed = discovered
+        .iter()
+        .any(|d| d.provider_type == AiProviderType::Cli && d.status == "installed");
+    if any_installed {
+        (true, "installed".to_string(), "CLI tool found on PATH".to_string())
+    } else {
+        (
+            false,
+            "not_installed".to_string(),
+            "No supported CLI tool found on PATH".to_string(),
+        )
+    }
+}
+
 async fn restore_ai_provider_config(
     state: &AppState,
     id: &str,
@@ -365,18 +436,22 @@ pub async fn upsert_ai_provider(
     };
 
     // Persist metadata in SQLite first so failed DB writes never mutate SecretStore.
+    let next_base_url = resolve_optional_string_update(
+        req.base_url,
+        existing.as_ref().and_then(|e| e.base_url.as_deref()),
+    );
+    let next_default_model = resolve_optional_string_update(
+        req.default_model,
+        existing.as_ref().and_then(|e| e.default_model.as_deref()),
+    );
     let saved = state
         .repo
         .upsert_ai_provider_config(&NewAiProviderConfig {
             id: id.clone(),
             provider_type,
             display_name,
-            base_url: req
-                .base_url
-                .or_else(|| existing.as_ref().and_then(|e| e.base_url.clone())),
-            default_model: req
-                .default_model
-                .or_else(|| existing.as_ref().and_then(|e| e.default_model.clone())),
+            base_url: next_base_url,
+            default_model: next_default_model,
             supports_vision: req
                 .supports_vision
                 .or_else(|| existing.as_ref().map(|e| e.supports_vision))
@@ -571,18 +646,7 @@ pub async fn test_ai_provider(
                 state.custom_dory_llama_bin.as_deref(),
             )
             .await;
-            let any_installed = discovered
-                .iter()
-                .any(|d| d.provider_type == AiProviderType::Cli && d.status == "installed");
-            if any_installed {
-                (true, "installed".to_string(), "CLI tool found on PATH".to_string())
-            } else {
-                (
-                    false,
-                    "not_installed".to_string(),
-                    "No supported CLI tool found on PATH".to_string(),
-                )
-            }
+            evaluate_cli_test(req.provider_id.as_deref(), &discovered)
         }
         AiProviderType::OpenAiCompat => {
             let has_url = req
@@ -626,6 +690,82 @@ mod tests {
         assert_eq!(infer_provider_type("gemini_cli"), AiProviderType::Cli);
         assert_eq!(infer_provider_type("gemini"), AiProviderType::Gemini);
         assert_eq!(infer_provider_type("claude"), AiProviderType::Cli);
+    }
+
+    #[test]
+    fn resolve_optional_string_update_clears_on_empty_and_preserves_on_none() {
+        assert_eq!(
+            resolve_optional_string_update(None, Some("http://127.0.0.1:8080")),
+            Some("http://127.0.0.1:8080".to_string())
+        );
+        assert_eq!(
+            resolve_optional_string_update(Some("".to_string()), Some("http://127.0.0.1:8080")),
+            None
+        );
+        assert_eq!(
+            resolve_optional_string_update(Some("   ".to_string()), Some("http://127.0.0.1:8080")),
+            None
+        );
+        assert_eq!(
+            resolve_optional_string_update(
+                Some(" http://127.0.0.1:9090 ".to_string()),
+                Some("http://127.0.0.1:8080")
+            ),
+            Some("http://127.0.0.1:9090".to_string())
+        );
+    }
+
+    #[test]
+    fn evaluate_cli_test_matches_requested_provider_id() {
+        let discovered = vec![
+            DiscoveredProvider {
+                provider_type: AiProviderType::Cli,
+                name: "Claude CLI".to_string(),
+                status: "installed".to_string(),
+                supports_vision: false,
+                models: vec!["claude".to_string()],
+                experimental: false,
+            },
+            DiscoveredProvider {
+                provider_type: AiProviderType::Cli,
+                name: "Codex CLI".to_string(),
+                status: "not_installed".to_string(),
+                supports_vision: false,
+                models: Vec::new(),
+                experimental: false,
+            },
+            DiscoveredProvider {
+                provider_type: AiProviderType::Cli,
+                name: "Gemini CLI".to_string(),
+                status: "not_installed".to_string(),
+                supports_vision: false,
+                models: Vec::new(),
+                experimental: false,
+            },
+        ];
+
+        let (ok_claude, st_claude, _) = evaluate_cli_test(Some("claude"), &discovered);
+        assert!(ok_claude);
+        assert_eq!(st_claude, "installed");
+
+        let (ok_codex, st_codex, _) = evaluate_cli_test(Some("codex"), &discovered);
+        assert!(!ok_codex);
+        assert_eq!(st_codex, "not_installed");
+
+        let (ok_gem, st_gem, _) = evaluate_cli_test(Some("gemini-cli"), &discovered);
+        assert!(!ok_gem);
+        assert_eq!(st_gem, "not_installed");
+
+        let (ok_gem2, st_gem2, _) = evaluate_cli_test(Some("gemini_cli"), &discovered);
+        assert!(!ok_gem2);
+        assert_eq!(st_gem2, "not_installed");
+
+        let (ok_unknown, st_unknown, _) = evaluate_cli_test(Some("other-cli"), &discovered);
+        assert!(!ok_unknown);
+        assert_eq!(st_unknown, "not_installed");
+
+        let (ok_generic, _, _) = evaluate_cli_test(None, &discovered);
+        assert!(ok_generic);
     }
 }
 

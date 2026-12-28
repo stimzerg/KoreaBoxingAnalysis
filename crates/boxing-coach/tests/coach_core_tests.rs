@@ -696,3 +696,101 @@ fn prompt_prioritizes_boxing_metrics_severities_over_30_events() {
     assert_eq!(report.blue.strengths[0].event_ids, vec!["ev-info-slip"]);
 }
 
+#[test]
+fn rule_coach_uses_pct_near_exchange_neutral_zero_round_and_no_polarity_fallback() {
+    let valid_catalog: HashSet<String> = sample_catalog_entries()
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+
+    // 1. near_exchange_rate = 0.8 must be treated as 0.8% (target 8.8), not fraction capped at 1.0.
+    let mut pct_metrics = sample_metrics(Corner::Red, 85.0, 0, 200.0, 60.0, 6, None);
+    pct_metrics.near_exchange_rate = 0.8;
+    let red_pct = sample_request(Corner::Red, "홍프로", "청프로", vec![], pct_metrics.clone(), false);
+    let blue_pct = sample_request(Corner::Blue, "청프로", "홍프로", vec![], pct_metrics, false);
+    let report_pct = DeterministicRuleCoach.generate_report(&red_pct, &blue_pct);
+    let near_mission = report_pct
+        .red
+        .missions
+        .iter()
+        .find(|m| m.metric_key == "near_exchange_rate")
+        .expect("expected near_exchange_rate mission");
+    assert!((near_mission.baseline_value - 0.8).abs() < 1e-3);
+    assert!(
+        (near_mission.target_value - 8.8).abs() < 1e-3,
+        "expected target 8.8, got {}",
+        near_mission.target_value
+    );
+
+    // 2. round_count == 0 must return neutral Korean copy (no "0.0회 ... 무난" / "0.0% ... 안정적").
+    let mut red_empty = sample_request(
+        Corner::Red,
+        "홍프로",
+        "청프로",
+        vec![],
+        sample_metrics(Corner::Red, 80.0, 0, 200.0, 50.0, 2, None),
+        false,
+    );
+    red_empty.metrics.clear();
+    let mut blue_empty = sample_request(
+        Corner::Blue,
+        "청프로",
+        "홍프로",
+        vec![],
+        sample_metrics(Corner::Blue, 80.0, 0, 200.0, 50.0, 2, None),
+        false,
+    );
+    blue_empty.metrics.clear();
+    let report_empty = DeterministicRuleCoach.generate_report(&red_empty, &blue_empty);
+    assert!(report_empty.red.offense_review_ko.contains("라운드 데이터가 아직 없어"));
+    assert!(report_empty.red.defense_review_ko.contains("라운드 데이터가 아직 없어"));
+    assert!(!report_empty.red.offense_review_ko.contains("무난"));
+    assert!(!report_empty.red.defense_review_ko.contains("안정적"));
+
+    // 3. No opposite-polarity fallback: only weakness events -> empty strengths; only strength events -> empty weaknesses.
+    let only_weak = vec![sample_event(
+        "ev-weak-only",
+        Corner::Red,
+        "guard_drop",
+        "high",
+        "가드 드롭",
+    )];
+    let only_strong = vec![sample_event(
+        "ev-strong-only",
+        Corner::Blue,
+        "slip_weave",
+        "strength",
+        "슬립 회피",
+    )];
+    let red_w = sample_request(
+        Corner::Red,
+        "홍프로",
+        "청프로",
+        only_weak,
+        sample_metrics(Corner::Red, 70.0, 2, 220.0, 50.0, 2, None),
+        false,
+    );
+    let blue_s = sample_request(
+        Corner::Blue,
+        "청프로",
+        "홍프로",
+        only_strong,
+        sample_metrics(Corner::Blue, 90.0, 0, 200.0, 60.0, 5, None),
+        false,
+    );
+    let report_pol = DeterministicRuleCoach.generate_report(&red_w, &blue_s);
+    assert!(report_pol.red.strengths.is_empty());
+    assert_eq!(report_pol.red.weaknesses.len(), 1);
+    assert_eq!(report_pol.red.weaknesses[0].event_ids, vec!["ev-weak-only"]);
+    assert_eq!(report_pol.blue.strengths.len(), 1);
+    assert_eq!(report_pol.blue.strengths[0].event_ids, vec!["ev-strong-only"]);
+    assert!(report_pol.blue.weaknesses.is_empty());
+
+    let valid_events: HashSet<String> = ["ev-weak-only", "ev-strong-only"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    validate_report_refs(&report_pol, &valid_events, &valid_catalog)
+        .expect("single-polarity report must pass validate_report_refs");
+}
+

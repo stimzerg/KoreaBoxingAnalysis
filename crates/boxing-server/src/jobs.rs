@@ -6,10 +6,10 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use boxing_audio::{detect_buzzers, segment_rounds};
 use boxing_coach::{
-    CliCoachProvider, CliTool, CloudApiProvider, CoachOrchestrator, CoachProvider,
-    CornerCoachRequest, DeterministicRuleCoach, ManagedLlamaServerProvider, OllamaProvider,
-    RoleModelCatalog, DEFAULT_OLLAMA_BASE_URL, SECRET_REF_ANTHROPIC, SECRET_REF_GEMINI,
-    SECRET_REF_OPENAI,
+    validate_cli_model_name, CliCoachProvider, CliTool, CloudApiProvider, CoachOrchestrator,
+    CoachProvider, CornerCoachRequest, DeterministicRuleCoach, ManagedLlamaServerProvider,
+    OllamaProvider, RoleModelCatalog, DEFAULT_OLLAMA_BASE_URL, SECRET_REF_ANTHROPIC,
+    SECRET_REF_GEMINI, SECRET_REF_OPENAI,
 };
 use boxing_domain::{
     AiProviderType, Corner, JobStage, KeyEvent, MissionOperator, PoseFrame, RingCalibration,
@@ -134,9 +134,11 @@ pub trait MediaPipeline: Send + Sync {
         video_path: &Path,
     ) -> std::result::Result<Vec<f32>, String>;
 
+    #[allow(clippy::too_many_arguments)]
     async fn stream_frames(
         &self,
         ffmpeg_bin: &Path,
+        ffprobe_bin: &Path,
         video_path: &Path,
         sample_fps: f32,
         cancel_token: CancellationToken,
@@ -146,6 +148,7 @@ pub trait MediaPipeline: Send + Sync {
     async fn decode_single_frame(
         &self,
         ffmpeg_bin: &Path,
+        ffprobe_bin: &Path,
         video_path: &Path,
         pts_ms: u64,
     ) -> std::result::Result<Option<DecodedVideoFrame>, String>;
@@ -374,6 +377,9 @@ impl CoachProviderFactory for DefaultCoachProviderFactory {
                 Ok(Some(Box::new(provider)))
             }
             AiProviderType::Cli => {
+                if let Some(model) = resolved_model.as_deref() {
+                    validate_cli_model_name(model).map_err(|e| e.to_string())?;
+                }
                 let tool = resolve_cli_tool(&id);
                 Ok(Some(Box::new(CliCoachProvider::new(
                     id,
@@ -508,18 +514,6 @@ fn scaled_even_dims(width: u32, height: u32, max_dim: u32) -> (u32, u32) {
     ((tw & !1).max(2), (th & !1).max(2))
 }
 
-fn ffprobe_sibling(ffmpeg_bin: &Path) -> PathBuf {
-    let name = if ffmpeg_bin
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
-    {
-        "ffprobe.exe"
-    } else {
-        "ffprobe"
-    };
-    ffmpeg_bin.with_file_name(name)
-}
-
 #[async_trait]
 impl MediaPipeline for DefaultMediaPipeline {
     async fn probe(
@@ -556,6 +550,7 @@ impl MediaPipeline for DefaultMediaPipeline {
     async fn stream_frames(
         &self,
         ffmpeg_bin: &Path,
+        ffprobe_bin: &Path,
         video_path: &Path,
         sample_fps: f32,
         cancel_token: CancellationToken,
@@ -566,8 +561,7 @@ impl MediaPipeline for DefaultMediaPipeline {
         } else {
             DEFAULT_SAMPLE_FPS
         };
-        let ffprobe_guess = ffprobe_sibling(ffmpeg_bin);
-        let probe = probe_video(&ffprobe_guess, video_path)
+        let probe = probe_video(ffprobe_bin, video_path)
             .await
             .map_err(|e| format!("probe before frame decode failed: {e}"))?;
         let (out_w, out_h) = scaled_even_dims(probe.width, probe.height, MAX_DECODE_DIM);
@@ -681,11 +675,11 @@ impl MediaPipeline for DefaultMediaPipeline {
     async fn decode_single_frame(
         &self,
         ffmpeg_bin: &Path,
+        ffprobe_bin: &Path,
         video_path: &Path,
         pts_ms: u64,
     ) -> std::result::Result<Option<DecodedVideoFrame>, String> {
-        let ffprobe_guess = ffprobe_sibling(ffmpeg_bin);
-        let probe = probe_video(&ffprobe_guess, video_path)
+        let probe = probe_video(ffprobe_bin, video_path)
             .await
             .map_err(|e| format!("probe before keyframe decode failed: {e}"))?;
         let (out_w, out_h) = scaled_even_dims(probe.width, probe.height, KEYFRAME_MAX_DIM);
@@ -1566,12 +1560,14 @@ async fn run_analyze_job(
     let (frame_tx, mut frame_rx) = mpsc::channel::<DecodedVideoFrame>(2);
     let media_pipeline = ctx.media_pipeline.clone();
     let ffmpeg_for_stream = ffmpeg_bin.clone();
+    let ffprobe_for_stream = ffprobe_bin.clone();
     let video_for_stream = video_path.clone();
     let cancel_for_stream = token.clone();
     let stream_task = tokio::spawn(async move {
         media_pipeline
             .stream_frames(
                 &ffmpeg_for_stream,
+                &ffprobe_for_stream,
                 &video_for_stream,
                 sample_fps,
                 cancel_for_stream,
@@ -1909,7 +1905,7 @@ async fn run_analyze_job(
                 finish_job(&ctx, &job_id, &session_id, JobStage::Cancelled, 75.0, "작업이 취소되었습니다.", DbStatusPolicy::ActiveAnalyze).await;
                 return;
             }
-            res = ctx.media_pipeline.decode_single_frame(&ffmpeg_bin, &video_path, peak_ms) => res,
+            res = ctx.media_pipeline.decode_single_frame(&ffmpeg_bin, &ffprobe_bin, &video_path, peak_ms) => res,
         };
         let Ok(Some(frame)) = decoded else {
             continue;
@@ -2216,11 +2212,34 @@ async fn run_recoach_job(
         if !rounds.is_empty() {
             let calib = parse_calibration(&session).ok().flatten();
             let frames = bpose.frames;
+            let rounds_for_compute = rounds.clone();
             if let Ok(computed) = tokio::task::spawn_blocking(move || {
-                compute_session_metrics(&frames, &rounds, calib.as_ref())
+                compute_session_metrics(&frames, &rounds_for_compute, calib.as_ref())
             })
             .await
             {
+                if let Err(e) = ctx
+                    .repo
+                    .replace_rounds_and_metrics_and_events(
+                        &session_id,
+                        &rounds,
+                        &computed.round_metrics,
+                        &computed.key_events,
+                    )
+                    .await
+                {
+                    finish_job(
+                        &ctx,
+                        &job_id,
+                        &session_id,
+                        JobStage::Failed,
+                        25.0,
+                        format!("재계산된 지표/이벤트 저장 실패: {e}"),
+                        DbStatusPolicy::Recoach,
+                    )
+                    .await;
+                    return;
+                }
                 round_metrics = computed.round_metrics;
                 key_events = computed.key_events;
             }
@@ -2497,6 +2516,7 @@ async fn generate_and_persist_coaching(
                 is_active: true,
             },
             &eval_updates,
+            handle_missions,
             &new_missions,
         )
         .await

@@ -2174,3 +2174,360 @@ async fn test_ai_provider_dory_probes_base_url_without_binary() {
     assert_eq!(body_bad["status"], "invalid_url");
 }
 
+#[tokio::test]
+async fn mutating_api_enforces_loopback_origin_guard() {
+    let (app, _state, _secrets, _tmp) = setup_test_app().await;
+
+    // Cross-origin POST -> 403 FORBIDDEN_ORIGIN
+    let resp_evil = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/jobs/test/cancel")
+                .header(header::ORIGIN, "https://evil.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_evil.status(), StatusCode::FORBIDDEN);
+    assert_eq!(json_body(resp_evil).await["code"], "FORBIDDEN_ORIGIN");
+
+    // Loopback origin passes through Origin guard (reaches handler -> 404/200, not 403)
+    let resp_local = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/jobs/test/cancel")
+                .header(header::ORIGIN, "http://127.0.0.1:5173")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(resp_local.status(), StatusCode::FORBIDDEN);
+
+    // Tauri loopback origin also passes through Origin guard
+    let resp_tauri = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/jobs/test/cancel")
+                .header(header::ORIGIN, "tauri://localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(resp_tauri.status(), StatusCode::FORBIDDEN);
+
+    // Missing Origin (native/curl/tests) passes through Origin guard
+    let resp_none = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/jobs/test/cancel")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(resp_none.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn upsert_ai_provider_clears_base_url_and_default_model_on_empty_string() {
+    let (app, _state, _secrets, _tmp) = setup_test_app().await;
+
+    let set_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/ai/providers/dory")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "provider_type": "LocalGguf",
+                        "base_url": "http://127.0.0.1:8080",
+                        "default_model": "dory2.0-4b"
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(set_resp.status(), StatusCode::OK);
+    let set_body = json_body(set_resp).await;
+    assert_eq!(set_body["base_url"], "http://127.0.0.1:8080");
+    assert_eq!(set_body["default_model"], "dory2.0-4b");
+
+    // Omitting base_url and default_model preserves them.
+    let keep_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/ai/providers/dory")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "provider_type": "LocalGguf",
+                        "priority": 42
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(keep_resp.status(), StatusCode::OK);
+    let keep_body = json_body(keep_resp).await;
+    assert_eq!(keep_body["base_url"], "http://127.0.0.1:8080");
+    assert_eq!(keep_body["default_model"], "dory2.0-4b");
+
+    // Sending "" clears both DB columns to null.
+    let clear_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/ai/providers/dory")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "provider_type": "LocalGguf",
+                        "base_url": "",
+                        "default_model": "   "
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(clear_resp.status(), StatusCode::OK);
+    let clear_body = json_body(clear_resp).await;
+    assert!(clear_body["base_url"].is_null());
+    assert!(clear_body["default_model"].is_null());
+}
+
+#[tokio::test]
+async fn mid_round_swap_corners_only_toggles_rounds_starting_at_or_after_from_ms() {
+    let (app, state, _secrets, tmp) = setup_test_app().await;
+    let poses_dir = tmp.path().join("poses");
+    std::fs::create_dir_all(&poses_dir).unwrap();
+    let bpose_path = poses_dir.join("sess-mid-swap.bpose");
+
+    let kpts = [Keypoint {
+        x: 0.3,
+        y: 0.4,
+        conf: 0.9,
+    }; 17];
+    let mk_frame = |idx: u32, pts_ms: u64| PoseFrame {
+        frame_idx: idx,
+        pts_ms,
+        persons: vec![DetectedPerson {
+            corner: Some(Corner::Red),
+            track_id: 1,
+            bbox: [0.2, 0.2, 0.4, 0.8],
+            conf: 0.9,
+            kpts,
+            smooth_kpts: kpts,
+        }],
+    };
+    let calib = RingCalibration::default();
+    let bpose = BposeFile {
+        header: BposeHeader {
+            version: BPOSE_VERSION,
+            fps: 10.0,
+            frame_count: 2,
+            width: 1000,
+            height: 800,
+            model_id: "mock".to_string(),
+            ring_json: serde_json::to_string(&calib).unwrap(),
+        },
+        frames: vec![mk_frame(0, 1_000), mk_frame(1, 5_000)],
+    };
+    write_bpose(&bpose_path, &bpose).unwrap();
+
+    state
+        .repo
+        .create_session(&NewSession {
+            id: "sess-mid-swap".to_string(),
+            video_path: tmp.path().join("videos/v.mp4").to_string_lossy().to_string(),
+            proxy_path: None,
+            video_hash: None,
+            recorded_date: "2026-12-28".to_string(),
+            date_source: DateSource::Manual,
+            duration_ms: 8_000,
+            fps: 10.0,
+            width: 1000,
+            height: 800,
+            red_profile_id: None,
+            blue_profile_id: None,
+            red_display_name: Some("홍".to_string()),
+            blue_display_name: Some("청".to_string()),
+            primary_corner: None,
+            ring_preset_id: None,
+            calibration_json: Some(serde_json::to_string(&calib).unwrap()),
+            pose_cache_path: Some(bpose_path.to_string_lossy().to_string()),
+            pose_model_id: Some("mock".to_string()),
+            status: "completed".to_string(),
+        })
+        .await
+        .unwrap();
+
+    let rounds = vec![
+        RoundSegment {
+            id: "ms-r1".to_string(),
+            round_number: 1,
+            label: "R1".to_string(),
+            start_ms: 0,
+            end_ms: 4_000,
+            is_partial: false,
+            detect_source: "manual".to_string(),
+            confidence: 1.0,
+            corner_swapped: false,
+        },
+        RoundSegment {
+            id: "ms-r2".to_string(),
+            round_number: 2,
+            label: "R2".to_string(),
+            start_ms: 4_000,
+            end_ms: 8_000,
+            is_partial: false,
+            detect_source: "manual".to_string(),
+            confidence: 1.0,
+            corner_swapped: false,
+        },
+    ];
+    state
+        .repo
+        .replace_rounds_and_metrics_and_events("sess-mid-swap", &rounds, &[], &[])
+        .await
+        .unwrap();
+
+    // Swap mid-round at 2000ms: R1 (start 0 < 2000) stays false; R2 (start 4000 >= 2000) toggles true.
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/sessions/sess-mid-swap/swap-corners")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "from_ms": 2_000 }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let saved_rounds = state.repo.list_rounds("sess-mid-swap").await.unwrap();
+    assert!(!saved_rounds[0].corner_swapped, "mid-round R1 flag must not flip");
+    assert!(saved_rounds[1].corner_swapped, "R2 starting >= from_ms must flip");
+}
+
+#[tokio::test]
+async fn export_session_clip_prefers_original_video_over_proxy_unless_requested() {
+    let (_app, state, _secrets, tmp) = setup_test_app().await;
+    let videos_dir = tmp.path().join("videos");
+    std::fs::create_dir_all(&videos_dir).unwrap();
+    let orig_path = videos_dir.join("orig.mp4");
+    let proxy_path = videos_dir.join("proxy.mp4");
+    std::fs::write(&orig_path, b"orig").unwrap();
+    std::fs::write(&proxy_path, b"proxy").unwrap();
+
+    // Record the source path passed after `-i` by using a tiny fake ffmpeg script on Unix.
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        let marker = tmp.path().join("ffmpeg_src.txt");
+        let fake_ffmpeg = tmp.path().join("fake-ffmpeg.sh");
+        {
+            let mut f = std::fs::File::create(&fake_ffmpeg).unwrap();
+            writeln!(
+                f,
+                "#!/bin/sh\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '-i' ]; then printf '%s' \"$arg\" > '{}'; fi\n  prev=\"$arg\"\ndone\nlast=''\nfor arg in \"$@\"; do last=\"$arg\"; done\nprintf 'clip' > \"$last\"\n",
+                marker.display()
+            )
+            .unwrap();
+            f.sync_all().unwrap();
+        }
+        let mut perms = std::fs::metadata(&fake_ffmpeg).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_ffmpeg, perms).unwrap();
+
+        let mut custom_state = state.clone();
+        custom_state.ffmpeg_bin = fake_ffmpeg;
+        let custom_app = build_router(custom_state);
+
+        state
+            .repo
+            .create_session(&NewSession {
+                id: "sess-clip-pref".to_string(),
+                video_path: orig_path.to_string_lossy().to_string(),
+                proxy_path: Some(proxy_path.to_string_lossy().to_string()),
+                video_hash: None,
+                recorded_date: "2026-12-28".to_string(),
+                date_source: DateSource::Manual,
+                duration_ms: 4_000,
+                fps: 30.0,
+                width: 1280,
+                height: 720,
+                red_profile_id: None,
+                blue_profile_id: None,
+                red_display_name: Some("홍".to_string()),
+                blue_display_name: Some("청".to_string()),
+                primary_corner: None,
+                ring_preset_id: None,
+                calibration_json: None,
+                pose_cache_path: None,
+                pose_model_id: None,
+                status: "completed".to_string(),
+            })
+            .await
+            .unwrap();
+
+        // Default prefers original
+        let r1 = custom_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/sessions/sess-clip-pref/clips")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "start_ms": 0, "end_ms": 1000 }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::CREATED);
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap(),
+            orig_path.to_string_lossy()
+        );
+
+        // ?variant=proxy selects proxy
+        let r2 = custom_app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/sessions/sess-clip-pref/clips?variant=proxy")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "start_ms": 0, "end_ms": 1000 }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::CREATED);
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap(),
+            proxy_path.to_string_lossy()
+        );
+    }
+}
+

@@ -262,7 +262,7 @@ export function SettingsPage({
       const saved = await upsertAiProvider("dory", {
         provider_type: "LocalGguf",
         display_name: "NVIDIA Dory2.0 4B (실험/텍스트 전용)",
-        base_url: doryBaseUrl.trim() || undefined,
+        base_url: doryBaseUrl.trim(),
         default_model: "dory2.0-4b",
         supports_vision: false,
         default_params_json: JSON.stringify({
@@ -305,8 +305,8 @@ export function SettingsPage({
       const saved = await upsertAiProvider(id, {
         provider_type: providerType,
         display_name: `${label} API`,
-        base_url: baseUrl || undefined,
-        default_model: defaultModel || undefined,
+        base_url: baseUrl,
+        default_model: defaultModel,
         supports_vision: true,
         api_key: trimmedKey ? trimmedKey : undefined,
         enabled: existing?.enabled ?? false,
@@ -668,14 +668,33 @@ export function SettingsPage({
             <h2 className="panel-title">공식 로그인 CLI (claude / codex / gemini)</h2>
             <div className="provider-chip-row" style={{ marginBottom: "0.85rem" }}>
               {cliProviders.length > 0 ? (
-                cliProviders.map((cli) => (
-                  <div key={cli.name} className="discovered-chip">
-                    <strong>{cli.name}</strong>
-                    <span className="muted-text">
-                      {PROVIDER_STATUS_LABELS[cli.status] ?? cli.status}
-                    </span>
-                  </div>
-                ))
+                cliProviders.map((cli) => {
+                  const lowerName = cli.name.toLowerCase();
+                  const cliId = lowerName.includes("codex")
+                    ? "codex"
+                    : lowerName.includes("gemini")
+                      ? "gemini-cli"
+                      : "claude";
+                  const res = testResult[`cli-${cliId}`];
+                  return (
+                    <div key={cli.name} className="discovered-chip">
+                      <strong>{cli.name}</strong>
+                      <span className="muted-text">
+                        {PROVIDER_STATUS_LABELS[cli.status] ?? cli.status}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={() => void handleTest(`cli-${cliId}`, cliId, "Cli")}
+                      >
+                        {cli.name} 연결 테스트
+                      </button>
+                      {res ? (
+                        <span className={res.ok ? "test-ok" : "test-fail"}>{res.msg}</span>
+                      ) : null}
+                    </div>
+                  );
+                })
               ) : (
                 <span className="muted-text">감지된 CLI 도구가 없습니다.</span>
               )}
@@ -691,21 +710,6 @@ export function SettingsPage({
                 <strong>외부 클라우드 전송 동의</strong> — CLI 및 클라우드 API 실행 시 익명화된 스파링 지표/요약 프롬프트가 외부 서비스로 전송됨을 확인하고 동의합니다.
               </span>
             </label>
-
-            <div className="panel-footer-actions">
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm"
-                onClick={() => void handleTest("cli", "claude", "Cli")}
-              >
-                CLI 연결 테스트
-              </button>
-              {testResult.cli ? (
-                <span className={testResult.cli.ok ? "test-ok" : "test-fail"}>
-                  {testResult.cli.msg}
-                </span>
-              ) : null}
-            </div>
           </section>
 
           {/* 4. Cloud API Keys (OS Keyring only) */}

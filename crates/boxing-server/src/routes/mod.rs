@@ -1,5 +1,7 @@
-use axum::extract::DefaultBodyLimit;
+use axum::extract::{DefaultBodyLimit, Request};
 use axum::http::{header, HeaderValue, Method};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
 use axum::Router;
 use tower_http::cors::CorsLayer;
@@ -21,12 +23,64 @@ async fn api_method_not_allowed() -> ApiError {
     ApiError::method_not_allowed("HTTP method is not allowed for this route")
 }
 
+fn is_allowed_loopback_origin(origin: &str) -> bool {
+    let lower = origin.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "tauri://localhost" | "http://tauri.localhost" | "https://tauri.localhost"
+    ) {
+        return true;
+    }
+
+    for prefix in ["http://127.0.0.1", "http://localhost"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            if rest.is_empty() {
+                return true;
+            }
+            if let Some(port) = rest.strip_prefix(':') {
+                return !port.is_empty()
+                    && port.bytes().all(|b| b.is_ascii_digit())
+                    && port.parse::<u16>().is_ok();
+            }
+            return false;
+        }
+    }
+
+    false
+}
+
+async fn enforce_loopback_origin(req: Request, next: Next) -> Response {
+    let is_mutating = matches!(
+        *req.method(),
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    );
+    if is_mutating && req.uri().path().starts_with("/api/") {
+        if let Some(origin_header) = req.headers().get(header::ORIGIN) {
+            let allowed = origin_header
+                .to_str()
+                .ok()
+                .is_some_and(is_allowed_loopback_origin);
+            if !allowed {
+                return ApiError::forbidden(
+                    "FORBIDDEN_ORIGIN",
+                    "Cross-origin mutating requests are not allowed on this local API",
+                )
+                .into_response();
+            }
+        }
+    }
+    next.run(req).await
+}
+
 fn build_cors_layer() -> CorsLayer {
     let origins = [
         HeaderValue::from_static("http://127.0.0.1:5173"),
         HeaderValue::from_static("http://localhost:5173"),
         HeaderValue::from_static("http://127.0.0.1:1420"),
         HeaderValue::from_static("http://localhost:1420"),
+        HeaderValue::from_static("tauri://localhost"),
+        HeaderValue::from_static("http://tauri.localhost"),
+        HeaderValue::from_static("https://tauri.localhost"),
     ];
     CorsLayer::new()
         .allow_origin(origins)
@@ -101,6 +155,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .fallback(api_fallback)
         .method_not_allowed_fallback(api_method_not_allowed)
+        .layer(middleware::from_fn(enforce_loopback_origin))
         .layer(build_cors_layer())
         .with_state(state)
 }

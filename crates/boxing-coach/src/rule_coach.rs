@@ -106,11 +106,10 @@ fn is_strength_event(ev: &KeyEvent) -> bool {
             ))
 }
 
-fn unique_ids(events: &[&KeyEvent], fallback: &[&KeyEvent], limit: usize) -> Vec<String> {
-    let source = if events.is_empty() { fallback } else { events };
+fn unique_ids(events: &[&KeyEvent], limit: usize) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut ids = Vec::new();
-    for ev in source {
+    for ev in events {
         if seen.insert(ev.id.as_str()) {
             ids.push(ev.id.clone());
             if ids.len() >= limit {
@@ -257,11 +256,7 @@ fn build_missions(agg: &AggregatedMetrics) -> Vec<MissionSpec> {
         }
     } else {
         let baseline = round1(agg.avg_near_exchange);
-        let target = if baseline <= 1.0 && baseline > 0.0 {
-            round1((baseline + 0.1).min(1.0))
-        } else {
-            round1((baseline + 8.0).min(100.0))
-        };
+        let target = round1((baseline + 8.0).min(100.0));
         MissionSpec {
             title_ko: "근접 교전 유효 교환 비율 높이기".to_string(),
             metric_key: "near_exchange_rate".to_string(),
@@ -373,7 +368,9 @@ fn build_corner_report(req: &CornerCoachRequest) -> CornerCoachingReport {
         )
     };
 
-    let offense_review_ko = if agg.avg_recoil_ms >= 260.0 {
+    let offense_review_ko = if agg.round_count == 0 {
+        "분석된 라운드 데이터가 아직 없어 공격 요약을 산정할 수 없습니다.".to_string()
+    } else if agg.avg_recoil_ms >= 260.0 {
         format!(
             "분당 {:.1}회 공격 시도를 유지했지만 평균 회수 속도가 {:.0}ms로 다소 느려 연타 후 빈틈이 생겼습니다. 잽과 스트레이트 마무리 시 팔을 직선으로 빠르게 당겨야 합니다.",
             agg.avg_ppm, agg.avg_recoil_ms
@@ -385,7 +382,9 @@ fn build_corner_report(req: &CornerCoachRequest) -> CornerCoachingReport {
         )
     };
 
-    let defense_review_ko = if agg.total_guard_drops > 0 {
+    let defense_review_ko = if agg.round_count == 0 {
+        "분석된 라운드 데이터가 아직 없어 방어 요약을 산정할 수 없습니다.".to_string()
+    } else if agg.total_guard_drops > 0 {
         format!(
             "평균 가드 유지율은 {:.1}%이나 반대손 가드 드롭이 총 {}회(드롭률 {:.1}%) 감지되었습니다. 근접 교환 직후 턱 높이와 반대손 위치 복귀를 최우선으로 교정해야 합니다.",
             agg.avg_guard_keep, agg.total_guard_drops, agg.guard_drop_rate
@@ -398,13 +397,12 @@ fn build_corner_report(req: &CornerCoachRequest) -> CornerCoachingReport {
     };
 
     // Note: boxing_domain::validate_report_refs rejects any EvidencedPoint with empty event_ids.
-    // When corner_events is empty, omit strengths/weaknesses instead of fabricating invalid IDs.
-    let (strengths, weaknesses) = if corner_events.is_empty() {
-        (Vec::new(), Vec::new())
+    // Omit a polarity list whenever there are no events matching that polarity rather than
+    // citing opposite-polarity events or fabricating IDs.
+    let strengths = if strength_events.is_empty() {
+        Vec::new()
     } else {
-        let strength_ids = unique_ids(&strength_events, &corner_events, 3);
-        let weakness_ids = unique_ids(&weakness_events, &corner_events, 3);
-
+        let strength_ids = unique_ids(&strength_events, 3);
         let strength_title = if strength_events.iter().any(|e| e.event_type == "slip_weave") {
             "상대 공격에 맞춘 회피 반응"
         } else if strength_events.iter().any(|e| e.event_type == "combo") {
@@ -421,13 +419,18 @@ fn build_corner_report(req: &CornerCoachRequest) -> CornerCoachingReport {
             _ => "집계된 핵심 장면에서 기본 거리 유지와 공격 시도가 꾸준히 이어졌습니다.".to_string(),
         };
 
-        let strength_point = EvidencedPoint {
+        vec![EvidencedPoint {
             title_ko: strength_title.to_string(),
             detail_ko: strength_detail,
             solution_ko: "장점이 나온 타이밍을 유지하되 공격 직후 측면 스텝 한 박자를 더해 상대 반격을 차단하세요.".to_string(),
             event_ids: strength_ids,
-        };
+        }]
+    };
 
+    let weaknesses = if weakness_events.is_empty() {
+        Vec::new()
+    } else {
+        let weakness_ids = unique_ids(&weakness_events, 3);
         let weakness_title = if weakness_events.iter().any(|e| e.event_type == "guard_drop") {
             "펀치 직후 반대손 가드 드롭"
         } else if weakness_events.iter().any(|e| e.event_type == "recoil_delay") {
@@ -458,14 +461,12 @@ fn build_corner_report(req: &CornerCoachRequest) -> CornerCoachingReport {
             "초반 페이스 과열을 피하고 2타 단타 위주로 호흡과 가드 높이를 끝까지 유지하세요."
         };
 
-        let weakness_point = EvidencedPoint {
+        vec![EvidencedPoint {
             title_ko: weakness_title.to_string(),
             detail_ko: weakness_detail,
             solution_ko: weakness_solution.to_string(),
             event_ids: weakness_ids,
-        };
-
-        (vec![strength_point], vec![weakness_point])
+        }]
     };
 
     CornerCoachingReport {

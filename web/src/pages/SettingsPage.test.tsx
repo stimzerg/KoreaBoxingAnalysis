@@ -449,4 +449,134 @@ describe("SettingsPage", () => {
     expect(providerGetCalls).toBe(beforeProviders);
     expect(doryBin).toHaveValue("/dirty/unsaved/path");
   });
+
+  it("sends empty base_url when clearing saved Dory URL and tests each CLI card by its own provider_id", async () => {
+    const putBodies: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const testBodies: Array<Record<string, unknown>> = [];
+
+    const mockWithMultiCli = {
+      discovered: [
+        {
+          provider_type: "Cli",
+          name: "Claude CLI",
+          status: "installed",
+          supports_vision: false,
+          models: ["claude"],
+          experimental: false,
+        },
+        {
+          provider_type: "Cli",
+          name: "Codex CLI",
+          status: "not_installed",
+          supports_vision: false,
+          models: [],
+          experimental: false,
+        },
+        {
+          provider_type: "Cli",
+          name: "Gemini CLI",
+          status: "not_installed",
+          supports_vision: false,
+          models: [],
+          experimental: false,
+        },
+      ],
+      configs: [
+        {
+          id: "dory",
+          provider_type: "LocalGguf",
+          display_name: "NVIDIA Dory2.0 4B (실험/텍스트 전용)",
+          base_url: "http://127.0.0.1:8080",
+          default_model: "dory2.0-4b",
+          supports_vision: false,
+          default_params_json: '{"custom_llama_bin":"","loop_count":1}',
+          has_api_key: false,
+          secret_ref: null,
+          enabled: false,
+          priority: 40,
+          updated_at: "2026-12-28T10:00:00Z",
+        },
+      ],
+    };
+
+    fetchMock.mockImplementation((input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/ai/providers") {
+        return Promise.resolve(
+          new Response(JSON.stringify(mockWithMultiCli), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url === "/api/runtime/status") {
+        return Promise.resolve(
+          new Response(JSON.stringify(MOCK_RUNTIME), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.startsWith("/api/sessions")) {
+        return Promise.resolve(
+          new Response(JSON.stringify([]), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url === "/api/ai/providers/dory" && init?.method === "PUT") {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        putBodies.push({ url, body });
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              ...mockWithMultiCli.configs[0],
+              base_url: body.base_url ? String(body.base_url) : null,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url === "/api/ai/providers/test" && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        testBodies.push(body);
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              ok: body.provider_id === "claude",
+              provider_id: body.provider_id,
+              provider_type: "Cli",
+              status: body.provider_id === "claude" ? "installed" : "not_installed",
+              message: body.provider_id === "claude" ? "found" : "missing",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({}), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    });
+
+    const user = userEvent.setup();
+    render(<SettingsPage />);
+
+    const urlInput = (await screen.findByLabelText(/실행 중인 llama-server Base URL/)) as HTMLInputElement;
+    expect(urlInput.value).toBe("http://127.0.0.1:8080");
+    await user.clear(urlInput);
+    await user.click(screen.getByRole("button", { name: "Dory2.0 설정 저장" }));
+    await waitFor(() => expect(putBodies).toHaveLength(1));
+    expect("base_url" in putBodies[0]!.body).toBe(true);
+    expect(putBodies[0]!.body.base_url).toBe("");
+
+    await user.click(screen.getByRole("button", { name: "Codex CLI 연결 테스트" }));
+    await user.click(screen.getByRole("button", { name: "Gemini CLI 연결 테스트" }));
+    await waitFor(() => expect(testBodies).toHaveLength(2));
+    expect(testBodies[0]?.provider_id).toBe("codex");
+    expect(testBodies[1]?.provider_id).toBe("gemini-cli");
+  });
 });

@@ -88,9 +88,24 @@ impl SecretStore for KeyringSecretStore {
 }
 
 /// In-memory `SecretStore` implementation for tests and headless environments.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct MemorySecretStore {
     entries: Mutex<HashMap<String, String>>,
+}
+
+impl std::fmt::Debug for MemorySecretStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut ds = f.debug_struct("MemorySecretStore");
+        match self.entries.lock() {
+            Ok(guard) => {
+                ds.field("entry_count", &guard.len());
+            }
+            Err(_) => {
+                ds.field("entry_count", &"<poisoned>");
+            }
+        }
+        ds.field("entries", &"[REDACTED]").finish()
+    }
 }
 
 impl MemorySecretStore {
@@ -127,5 +142,32 @@ impl SecretStore for MemorySecretStore {
             .map_err(|_| StorageError::SecretStore("memory secret store lock poisoned".into()))?;
         guard.remove(secret_ref);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_secret_store_debug_redacts_keys_and_values() {
+        let store = MemorySecretStore::new();
+        store
+            .set_secret("provider-anthropic-key", "sk-ant-super-secret-value")
+            .unwrap();
+        let dbg = format!("{store:?}");
+        assert!(dbg.contains("[REDACTED]"), "unexpected debug output: {dbg}");
+        assert!(
+            dbg.contains("entry_count: 1"),
+            "unexpected debug output: {dbg}"
+        );
+        assert!(
+            !dbg.contains("provider-anthropic-key"),
+            "debug output leaked key: {dbg}"
+        );
+        assert!(
+            !dbg.contains("sk-ant-super-secret-value"),
+            "debug output leaked value: {dbg}"
+        );
     }
 }

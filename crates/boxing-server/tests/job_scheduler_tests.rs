@@ -420,6 +420,7 @@ impl MediaPipeline for MockMediaPipeline {
     async fn stream_frames(
         &self,
         _ffmpeg_bin: &Path,
+        _ffprobe_bin: &Path,
         _video_path: &Path,
         _sample_fps: f32,
         cancel_token: tokio_util::sync::CancellationToken,
@@ -439,6 +440,7 @@ impl MediaPipeline for MockMediaPipeline {
     async fn decode_single_frame(
         &self,
         _ffmpeg_bin: &Path,
+        _ffprobe_bin: &Path,
         _video_path: &Path,
         pts_ms: u64,
     ) -> Result<Option<DecodedVideoFrame>, String> {
@@ -1546,4 +1548,249 @@ async fn analyze_and_recoach_accept_empty_post_body_and_reject_bad_json() {
         .await
         .unwrap();
     assert_eq!(empty_recoach.status(), StatusCode::ACCEPTED);
+}
+
+#[tokio::test]
+async fn recoach_persists_recomputed_metrics_and_events_when_round_metrics_empty() {
+    let (router, state, tmp, _create, _detect, _drop, _drops_seen, _max_conc) =
+        setup_scheduler_app(Duration::ZERO, None).await;
+    let session = create_dummy_session(&state, &tmp, "recoach-persist-1").await;
+
+    let frames: Vec<PoseFrame> = build_synthetic_detections(24)
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut persons)| {
+            persons[0].corner = Some(Corner::Red);
+            persons[1].corner = Some(Corner::Blue);
+            PoseFrame {
+                frame_idx: i as u32,
+                pts_ms: (i as u64) * 100,
+                persons,
+            }
+        })
+        .collect();
+    let calib = sample_calibration();
+    let poses_dir = tmp.path().join("poses");
+    tokio::fs::create_dir_all(&poses_dir).await.unwrap();
+    let bpose_path = poses_dir.join("recoach-persist-1.bpose");
+    write_bpose(
+        &bpose_path,
+        &BposeFile {
+            header: BposeHeader {
+                version: BPOSE_VERSION,
+                fps: 10.0,
+                width: 1000,
+                height: 800,
+                model_id: "mock".to_string(),
+                frame_count: frames.len() as u32,
+                ring_json: serde_json::to_string(&calib).unwrap(),
+            },
+            frames,
+        },
+    )
+    .unwrap();
+
+    sqlx::query("UPDATE sparring_sessions SET pose_cache_path = ?, status = 'completed' WHERE id = ?")
+        .bind(bpose_path.to_string_lossy().to_string())
+        .bind(&session.id)
+        .execute(state.repo.pool())
+        .await
+        .unwrap();
+
+    let round = RoundSegment {
+        id: "rp-r1".to_string(),
+        round_number: 1,
+        label: "1R".to_string(),
+        start_ms: 0,
+        end_ms: 2_400,
+        is_partial: false,
+        detect_source: "manual".to_string(),
+        confidence: 1.0,
+        corner_swapped: false,
+    };
+    // Insert round WITHOUT round_metrics or key_events in SQLite.
+    state
+        .repo
+        .replace_rounds_and_metrics_and_events(&session.id, &[round], &[], &[])
+        .await
+        .unwrap();
+    assert!(state.repo.list_round_metrics(&session.id).await.unwrap().is_empty());
+
+    let mut rx = state.scheduler.subscribe();
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/sessions/{}/recoach", session.id))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "provider_id": "rule" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let job_id = json_body(resp).await["job_id"].as_str().unwrap().to_string();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let ev = tokio::time::timeout_at(deadline, rx.recv())
+            .await
+            .expect("recoach timeout")
+            .expect("recv ok");
+        if ev.job_id == job_id && matches!(ev.stage, JobStage::Completed | JobStage::Failed) {
+            assert_eq!(ev.stage, JobStage::Completed, "recoach failed: {}", ev.message);
+            break;
+        }
+    }
+
+    let persisted_metrics = state.repo.list_round_metrics(&session.id).await.unwrap();
+    assert!(!persisted_metrics.is_empty(), "recoach must persist recomputed round_metrics");
+    let persisted_events: std::collections::HashSet<String> = state
+        .repo
+        .list_key_events(&session.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| e.id)
+        .collect();
+    let active_report = state
+        .repo
+        .get_active_coaching_report(&session.id)
+        .await
+        .unwrap()
+        .expect("active coaching report must exist");
+    for point in active_report
+        .report
+        .red
+        .strengths
+        .iter()
+        .chain(active_report.report.red.weaknesses.iter())
+        .chain(active_report.report.blue.strengths.iter())
+        .chain(active_report.report.blue.weaknesses.iter())
+    {
+        for eid in &point.event_ids {
+            assert!(
+                persisted_events.contains(eid),
+                "coaching report cites dangling event_id '{eid}'"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn reanalyzing_same_session_replaces_pending_missions_without_duplicates() {
+    let (router, state, tmp, _create, _detect, _drop, _drops_seen, _max_conc) =
+        setup_scheduler_app(Duration::ZERO, None).await;
+
+    state
+        .repo
+        .upsert_boxer_profile(&NewBoxerProfile {
+            id: "dedup-boxer".to_string(),
+            name: "중복검증".to_string(),
+            stance: "orthodox".to_string(),
+            weight_class: None,
+            notes: None,
+            is_anonymous: false,
+        })
+        .await
+        .unwrap();
+
+    let video_dir = tmp.path().join("videos");
+    tokio::fs::create_dir_all(&video_dir).await.unwrap();
+    let vpath = video_dir.join("dedup-1.mp4");
+    tokio::fs::write(&vpath, b"fake-mp4").await.unwrap();
+
+    state
+        .repo
+        .create_session(&NewSession {
+            id: "dedup-1".to_string(),
+            video_path: vpath.to_string_lossy().to_string(),
+            proxy_path: None,
+            video_hash: None,
+            recorded_date: "2026-12-28".to_string(),
+            date_source: DateSource::Manual,
+            duration_ms: 2_400,
+            fps: 10.0,
+            width: 1000,
+            height: 800,
+            red_profile_id: Some("dedup-boxer".to_string()),
+            blue_profile_id: None,
+            red_display_name: Some("중복검증".to_string()),
+            blue_display_name: Some("상대".to_string()),
+            primary_corner: Some(Corner::Red),
+            ring_preset_id: None,
+            calibration_json: Some(serde_json::to_string(&sample_calibration()).unwrap()),
+            pose_cache_path: None,
+            pose_model_id: None,
+            status: "registered".to_string(),
+        })
+        .await
+        .unwrap();
+
+    let mut rx = state.scheduler.subscribe();
+    let mut expected_pending = 0i64;
+    for attempt in 1..=3 {
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/sessions/dedup-1/analyze")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "provider_id": "mock-coach" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        let job_id = json_body(resp).await["job_id"].as_str().unwrap().to_string();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let ev = tokio::time::timeout_at(deadline, rx.recv())
+                .await
+                .expect("analyze timeout")
+                .expect("recv ok");
+            if ev.job_id == job_id && matches!(ev.stage, JobStage::Completed | JobStage::Failed) {
+                assert_eq!(ev.stage, JobStage::Completed, "attempt {attempt} failed: {}", ev.message);
+                break;
+            }
+        }
+
+        if attempt == 1 {
+            expected_pending = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM training_missions WHERE session_id = 'dedup-1' AND status = 'pending'",
+            )
+            .fetch_one(state.repo.pool())
+            .await
+            .unwrap();
+            assert!(expected_pending > 0, "expected at least 1 mission from first analyze");
+            // Mark one mission as already achieved before re-analyzing to ensure non-pending rows stay intact.
+            sqlx::query(
+                "UPDATE training_missions SET status = 'achieved' WHERE id = (SELECT id FROM training_missions WHERE session_id = 'dedup-1' LIMIT 1)",
+            )
+            .execute(state.repo.pool())
+            .await
+            .unwrap();
+        }
+    }
+
+    let pending_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM training_missions WHERE session_id = 'dedup-1' AND status = 'pending'",
+    )
+    .fetch_one(state.repo.pool())
+    .await
+    .unwrap();
+    let achieved_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM training_missions WHERE session_id = 'dedup-1' AND status = 'achieved'",
+    )
+    .fetch_one(state.repo.pool())
+    .await
+    .unwrap();
+
+    assert_eq!(
+        pending_count, expected_pending,
+        "re-analyzing must replace prior pending missions without duplicating"
+    );
+    assert_eq!(achieved_count, 1, "already-evaluated missions must not be deleted");
 }

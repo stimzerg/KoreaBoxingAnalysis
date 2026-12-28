@@ -126,6 +126,8 @@ export const PROVIDER_STATUS_LABELS: Record<string, string> = {
   key_missing: "키 미설정",
   binary_missing: "바이너리 없음",
   not_configured: "미설정",
+  unconfigured: "미설정",
+  invalid_url: "잘못된 URL",
   not_installed: "미설치",
   unavailable: "사용 불가",
 };

@@ -1038,7 +1038,7 @@ pub async fn swap_session_corners(
 
     let mut rounds = state.repo.list_rounds(&id).await?;
     for round in &mut rounds {
-        if round.end_ms > req.from_ms {
+        if round.start_ms >= req.from_ms {
             round.corner_swapped = !round.corner_swapped;
         }
     }
@@ -1096,9 +1096,59 @@ pub async fn swap_session_corners(
     }))
 }
 
+#[derive(Debug, Deserialize, Default)]
+pub struct ExportClipQuery {
+    pub variant: Option<String>,
+}
+
+async fn resolve_clip_source_path(
+    session: &SessionRow,
+    videos_dir: &Path,
+    prefer_proxy: bool,
+) -> ApiResult<PathBuf> {
+    let candidates: Vec<&str> = if prefer_proxy {
+        session
+            .proxy_path
+            .as_deref()
+            .into_iter()
+            .chain(std::iter::once(session.video_path.as_str()))
+            .collect()
+    } else {
+        std::iter::once(session.video_path.as_str())
+            .chain(session.proxy_path.as_deref())
+            .collect()
+    };
+
+    let mut last_missing: Option<ApiError> = None;
+    for raw in candidates {
+        validate_no_parent_traversal(raw, "INVALID_VIDEO_PATH")?;
+        let path = Path::new(raw);
+        match validate_regular_file_not_symlink(
+            path,
+            Some(videos_dir),
+            "INVALID_VIDEO_PATH",
+            "VIDEO_MISSING",
+            "Source video file",
+        )
+        .await
+        {
+            Ok(_) => return Ok(path.to_path_buf()),
+            Err(err) if err.code == "VIDEO_MISSING" => {
+                last_missing = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(last_missing.unwrap_or_else(|| {
+        ApiError::not_found("VIDEO_MISSING", "Source video file not found")
+    }))
+}
+
 pub async fn export_session_clip(
     State(state): State<AppState>,
     AppPath(id): AppPath<String>,
+    AppQuery(query): AppQuery<ExportClipQuery>,
     AppJson(req): AppJson<ExportClipRequest>,
 ) -> ApiResult<(StatusCode, Json<ExportClipResponse>)> {
     if req.end_ms <= req.start_ms {
@@ -1111,27 +1161,25 @@ pub async fn export_session_clip(
         ));
     }
 
+    let prefer_proxy = match query.variant.as_deref() {
+        None | Some("original") => false,
+        Some("proxy") => true,
+        Some(other) => {
+            return Err(ApiError::bad_request(
+                "INVALID_CLIP_VARIANT",
+                format!("Unsupported clip variant '{other}'; expected 'original' or 'proxy'"),
+            ));
+        }
+    };
+
     let session = state
         .repo
         .get_session(&id)
         .await?
         .ok_or_else(|| ApiError::not_found("SESSION_NOT_FOUND", format!("Session '{id}' not found")))?;
 
-    let src_raw = session
-        .proxy_path
-        .as_deref()
-        .unwrap_or(session.video_path.as_str());
-    validate_no_parent_traversal(src_raw, "INVALID_VIDEO_PATH")?;
-    let src_path = Path::new(src_raw);
     let videos_dir = state.data_dir.join("videos");
-    validate_regular_file_not_symlink(
-        src_path,
-        Some(&videos_dir),
-        "INVALID_VIDEO_PATH",
-        "VIDEO_MISSING",
-        "Source video file",
-    )
-    .await?;
+    let src_path = resolve_clip_source_path(&session, &videos_dir, prefer_proxy).await?;
 
     let clips_dir = state.data_dir.join("clips");
     tokio::fs::create_dir_all(&clips_dir)
@@ -1153,7 +1201,7 @@ pub async fn export_session_clip(
 
     export_highlight_clip_mp4(
         &state.ffmpeg_bin,
-        src_path,
+        &src_path,
         req.start_ms,
         req.end_ms,
         &out_path,

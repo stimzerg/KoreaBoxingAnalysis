@@ -6,8 +6,35 @@ use async_trait::async_trait;
 use boxing_domain::AiProviderType;
 use tokio::process::Command;
 
-use crate::provider::{prepare_prompts, CoachProvider, CornerCoachRequest, DEFAULT_PROVIDER_TIMEOUT};
+use crate::provider::{
+    prepare_prompts, truncate_error_body, CoachProvider, CornerCoachRequest,
+    DEFAULT_PROVIDER_TIMEOUT,
+};
 use crate::{CoachError, Result};
+
+/// Rejects CLI model names that could be parsed as flags or contain shell/control characters.
+pub fn validate_cli_model_name(model: &str) -> Result<()> {
+    if model.trim().is_empty() {
+        return Err(CoachError::Provider(
+            "CLI model name must not be empty or whitespace".to_string(),
+        ));
+    }
+    if model.starts_with('-') {
+        return Err(CoachError::Provider(format!(
+            "CLI model name {model:?} must not start with '-'"
+        )));
+    }
+    if model.chars().any(|c| {
+        c.is_whitespace()
+            || c.is_ascii_control()
+            || matches!(c, '&' | '|' | ';' | '<' | '>' | '`' | '$' | '^' | '%' | '\r' | '\n')
+    }) {
+        return Err(CoachError::Provider(format!(
+            "CLI model name {model:?} contains disallowed whitespace, control, or shell metacharacters"
+        )));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CliTool {
@@ -118,6 +145,9 @@ impl CoachProvider for CliCoachProvider {
         if !self.cloud_consent_granted {
             return Err(CoachError::ConsentRequired(self.id.clone()));
         }
+        if let Some(model) = self.model.as_deref() {
+            validate_cli_model_name(model)?;
+        }
 
         // Phase 1 official CLI path is strictly text-only JSON telemetry.
         // Pipe the multiline prompt via stdin so Windows `.cmd` shims (CVE-2024-24576)
@@ -140,25 +170,53 @@ impl CoachProvider for CliCoachProvider {
                 ))
             })?;
 
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+
         let output_fut = async {
-            if let Some(mut stdin) = child.stdin.take() {
-                use tokio::io::AsyncWriteExt;
-                match stdin.write_all(combined_prompt.as_bytes()).await {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
-                    Err(e) => return Err(e),
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let write_fut = async move {
+                if let Some(mut stdin) = stdin {
+                    match stdin.write_all(combined_prompt.as_bytes()).await {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+                        Err(e) => return Err(e),
+                    }
+                    match stdin.shutdown().await {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+                        Err(e) => return Err(e),
+                    }
+                    drop(stdin);
                 }
-                match stdin.shutdown().await {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
-                    Err(e) => return Err(e),
+                Ok::<(), std::io::Error>(())
+            };
+
+            let stdout_fut = async move {
+                let mut buf = Vec::new();
+                if let Some(mut stdout) = stdout {
+                    stdout.read_to_end(&mut buf).await?;
                 }
-                drop(stdin);
-            }
-            child.wait_with_output().await
+                Ok::<Vec<u8>, std::io::Error>(buf)
+            };
+
+            let stderr_fut = async move {
+                let mut buf = Vec::new();
+                if let Some(mut stderr) = stderr {
+                    stderr.read_to_end(&mut buf).await?;
+                }
+                Ok::<Vec<u8>, std::io::Error>(buf)
+            };
+
+            let ((), stdout_buf, stderr_buf) =
+                tokio::try_join!(write_fut, stdout_fut, stderr_fut)?;
+            let status = child.wait().await?;
+            Ok::<_, std::io::Error>((status, stdout_buf, stderr_buf))
         };
 
-        let output = tokio::time::timeout(self.timeout, output_fut)
+        let (status, stdout_buf, stderr_buf) = tokio::time::timeout(self.timeout, output_fut)
             .await
             .map_err(|_| {
                 CoachError::Provider(format!(
@@ -174,17 +232,17 @@ impl CoachProvider for CliCoachProvider {
                 ))
             })?;
 
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+        if !status.success() {
+            let stderr = String::from_utf8_lossy(&stderr_buf);
             return Err(CoachError::Provider(format!(
                 "CLI '{}' exited with {}: {}",
                 self.tool.binary_name(),
-                output.status,
-                stderr.trim()
+                status,
+                truncate_error_body(stderr.trim())
             )));
         }
 
-        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let stdout = String::from_utf8_lossy(&stdout_buf).to_string();
         if stdout.trim().is_empty() {
             return Err(CoachError::Provider(format!(
                 "CLI '{}' returned empty stdout",

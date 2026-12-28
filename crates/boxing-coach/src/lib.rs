@@ -13,7 +13,7 @@ pub mod rule_coach;
 use boxing_domain::Corner;
 
 pub use catalog::{RoleModelCatalog, RoleModelEntry};
-pub use cli::{CliCoachProvider, CliTool};
+pub use cli::{validate_cli_model_name, CliCoachProvider, CliTool};
 pub use cloud::CloudApiProvider;
 pub use discovery::{
     discover_providers, discover_providers_with_endpoints, recommend_default_local_model,

@@ -712,6 +712,7 @@ impl StorageRepo {
         &self,
         report: &NewCoachingReport,
         eval_updates: &[MissionEvalUpdate],
+        replace_pending_missions: bool,
         new_missions: &[NewMission],
     ) -> Result<CoachingReportRow> {
         let mut tx = self.pool.begin().await?;
@@ -725,6 +726,14 @@ impl StorageRepo {
                 &upd.status,
                 true,
             )
+            .await?;
+        }
+        if replace_pending_missions {
+            sqlx::query(
+                "DELETE FROM training_missions WHERE session_id = ? AND status = 'pending'",
+            )
+            .bind(&report.session_id)
+            .execute(&mut *tx)
             .await?;
         }
         if !new_missions.is_empty() {

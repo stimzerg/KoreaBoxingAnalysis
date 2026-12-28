@@ -996,3 +996,83 @@ async fn cli_args_have_no_newlines_and_pipe_prompt_via_stdin() {
     }
 }
 
+#[tokio::test]
+async fn cli_rejects_malicious_model_names_and_handles_large_stdout_without_deadlock() {
+    let req = sample_request(Corner::Red, "ev-red-1", false);
+    for bad in ["", "   ", "--dangerously-skip-permissions", "-m", "foo;rm -rf /", "a b", "bad\narg", "a&b", "a|b", "$(id)"] {
+        let cli = CliCoachProvider::new(
+            "cli-bad",
+            CliTool::Claude,
+            Some(std::path::PathBuf::from("nonexistent-cli-bin")),
+            Some(bad.to_string()),
+            true,
+        );
+        let err = cli.generate_corner(&req, 0.3).await.unwrap_err();
+        assert!(
+            err.to_string().contains("CLI model name"),
+            "expected model validation error for {bad:?}, got: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().unwrap();
+
+        // 1. Child writes >128KB to stdout while also reading stdin (would deadlock if stdin wait precedes stdout drain).
+        let big_script = dir.path().join("big-stdout.sh");
+        {
+            let mut file = std::fs::File::create(&big_script).unwrap();
+            writeln!(
+                file,
+                "#!/bin/sh\nawk 'BEGIN{{for(i=0;i<20000;i++) printf \"0123456789\"}}'\ncat >/dev/null\n"
+            )
+            .unwrap();
+            file.sync_all().unwrap();
+        }
+        let mut perms = std::fs::metadata(&big_script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&big_script, perms).unwrap();
+
+        let cli_big = CliCoachProvider::new(
+            "cli-big",
+            CliTool::Claude,
+            Some(big_script),
+            Some("claude-sonnet-4".to_string()),
+            true,
+        )
+        .with_timeout(std::time::Duration::from_secs(5));
+        let out = cli_big.generate_corner(&req, 0.3).await.unwrap();
+        assert_eq!(out.len(), 200_000);
+
+        // 2. Large stderr is truncated in the returned error message.
+        let err_script = dir.path().join("big-stderr.sh");
+        {
+            let mut file = std::fs::File::create(&err_script).unwrap();
+            writeln!(
+                file,
+                "#!/bin/sh\nawk 'BEGIN{{for(i=0;i<100;i++) printf \"ERR-123456\"}}' >&2\nexit 1\n"
+            )
+            .unwrap();
+            file.sync_all().unwrap();
+        }
+        let mut perms2 = std::fs::metadata(&err_script).unwrap().permissions();
+        perms2.set_mode(0o755);
+        std::fs::set_permissions(&err_script, perms2).unwrap();
+
+        let cli_err = CliCoachProvider::new(
+            "cli-err",
+            CliTool::Claude,
+            Some(err_script),
+            None,
+            true,
+        );
+        let err = cli_err.generate_corner(&req, 0.3).await.unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.ends_with("..."), "expected truncated stderr error, got len={}: {msg}", msg.len());
+        assert!(msg.len() < 400, "expected bounded stderr error, got len={}", msg.len());
+    }
+}
+
