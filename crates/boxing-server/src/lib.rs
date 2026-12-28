@@ -1,10 +1,12 @@
 pub mod jobs;
 pub mod routes;
+pub mod runtime_mgr;
 pub mod state;
 
 pub use jobs::{
     evaluate_mission, grade_previous_missions_for_session, JobEvent, JobScheduler,
 };
+pub use runtime_mgr::{RuntimeArtifact, RuntimeManager, RuntimeManifest};
 pub use state::AppState;
 
 use std::path::{Component, Path};
@@ -57,6 +59,15 @@ impl ApiError {
     pub fn not_found(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::NOT_FOUND,
+            code,
+            message: message.into(),
+            content_range: None,
+        }
+    }
+
+    pub fn conflict(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
             code,
             message: message.into(),
             content_range: None,

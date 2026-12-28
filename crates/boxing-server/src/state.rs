@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use crate::jobs::{JobRuntimeOverrides, JobScheduler};
+use crate::runtime_mgr::{default_manifest, RuntimeManager, RuntimeManifest};
 use boxing_coach::RoleModelCatalog;
 use boxing_storage::{SecretStore, StorageRepo};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
@@ -17,6 +18,7 @@ pub struct AppState {
     pub ffprobe_bin: PathBuf,
     pub custom_dory_llama_bin: Option<PathBuf>,
     pub scheduler: JobScheduler,
+    pub runtime: RuntimeManager,
     session_locks: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
 }
 
@@ -35,6 +37,7 @@ impl AppState {
             catalog.clone(),
             session_locks.clone(),
         );
+        let runtime = RuntimeManager::new(data_dir.clone(), default_manifest(), scheduler.clone());
         Self {
             repo,
             secrets,
@@ -44,13 +47,26 @@ impl AppState {
             ffprobe_bin: PathBuf::from("ffprobe"),
             custom_dory_llama_bin: None,
             scheduler,
+            runtime,
             session_locks,
         }
     }
 
     pub fn with_scheduler(mut self, mut scheduler: JobScheduler) -> Self {
         scheduler.share_session_locks(self.session_locks.clone());
+        self.runtime.set_scheduler(scheduler.clone());
         self.scheduler = scheduler;
+        self
+    }
+
+    pub fn with_runtime_manifest(mut self, manifest: RuntimeManifest) -> Self {
+        self.runtime =
+            RuntimeManager::new(self.data_dir.clone(), manifest, self.scheduler.clone());
+        self
+    }
+
+    pub fn with_runtime_client(mut self, client: reqwest::Client) -> Self {
+        self.runtime = self.runtime.with_client(client);
         self
     }
 

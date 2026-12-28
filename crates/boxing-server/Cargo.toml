@@ -14,8 +14,10 @@ boxing-media = { path = "../boxing-media" }
 boxing-metrics = { path = "../boxing-metrics" }
 boxing-storage = { path = "../boxing-storage" }
 boxing-vision = { path = "../boxing-vision" }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
 tokio = { version = "1", features = ["fs", "io-util", "net", "sync", "time", "rt"] }
 tokio-util = { version = "0.7", features = ["io"] }

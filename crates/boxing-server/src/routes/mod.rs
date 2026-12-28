@@ -9,6 +9,7 @@ use crate::{ApiError, AppState};
 pub mod ai;
 pub mod calendar;
 pub mod presets;
+pub mod runtime;
 pub mod sessions;
 pub mod ws;
 
@@ -93,6 +94,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/ai/providers", get(ai::list_ai_providers))
         .route("/api/ai/providers/test", post(ai::test_ai_provider))
         .route("/api/ai/providers/{id}", put(ai::upsert_ai_provider))
+        .route("/api/runtime/status", get(runtime::get_runtime_status))
+        .route(
+            "/api/runtime/download",
+            post(runtime::download_runtime_artifact),
+        )
         .fallback(api_fallback)
         .method_not_allowed_fallback(api_method_not_allowed)
         .layer(build_cors_layer())

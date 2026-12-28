@@ -679,6 +679,10 @@ impl JobScheduler {
         self.inner.tx.subscribe()
     }
 
+    pub fn emit_external_event(&self, event: JobEvent) {
+        let _ = self.inner.tx.send(event);
+    }
+
     pub fn get_job(&self, job_id: &str) -> Option<JobStatus> {
         self.inner
             .jobs
