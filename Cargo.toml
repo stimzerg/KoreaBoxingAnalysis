@@ -6,6 +6,7 @@ members = [
     "crates/boxing-media",
     "crates/boxing-audio",
     "crates/boxing-vision",
+    "crates/boxing-metrics",
 ]
 
 [workspace.package]

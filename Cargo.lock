@@ -104,6 +104,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "boxing-metrics"
+version = "0.1.0"
+dependencies = [
+ "boxing-domain",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "boxing-storage"
 version = "0.1.0"
 dependencies = [
