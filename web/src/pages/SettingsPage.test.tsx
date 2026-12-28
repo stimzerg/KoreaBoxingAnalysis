@@ -374,21 +374,27 @@ describe("SettingsPage", () => {
       loop_count: 4,
     });
 
-    // LmStudio recoach disabled with clear notice
+    // LmStudio recoach is enabled without cloud consent and sends provider_id="lmstudio"
     await user.selectOptions(screen.getByLabelText("재코칭 제공자"), "lmstudio");
-    expect(screen.getByRole("button", { name: "재코칭 실행" })).toBeDisabled();
-    expect(screen.getByText(/LM Studio 재코칭은 현재 직접 지원되지 않습니다/)).toBeInTheDocument();
+    const recoachBtn = screen.getByRole("button", { name: "재코칭 실행" });
+    expect(recoachBtn).toBeEnabled();
+    expect(
+      screen.queryByText(/LM Studio 재코칭은 현재 직접 지원되지 않습니다/),
+    ).not.toBeInTheDocument();
+    await user.click(recoachBtn);
+    await waitFor(() => expect(recoachBodies).toHaveLength(1));
+    expect(recoachBodies[0]?.provider_id).toBe("lmstudio");
+    expect(recoachBodies[0]?.cloud_consent_granted).toBe(false);
 
     // gemini-cli gated by consent and sends provider_id="gemini-cli"
     await user.selectOptions(screen.getByLabelText("재코칭 제공자"), "gemini-cli");
-    const recoachBtn = screen.getByRole("button", { name: "재코칭 실행" });
     expect(recoachBtn).toBeDisabled();
     await user.click(screen.getByLabelText(/외부 클라우드 전송 동의/));
     expect(recoachBtn).toBeEnabled();
     await user.click(recoachBtn);
-    await waitFor(() => expect(recoachBodies).toHaveLength(1));
-    expect(recoachBodies[0]?.provider_id).toBe("gemini-cli");
-    expect(recoachBodies[0]?.cloud_consent_granted).toBe(true);
+    await waitFor(() => expect(recoachBodies).toHaveLength(2));
+    expect(recoachBodies[1]?.provider_id).toBe("gemini-cli");
+    expect(recoachBodies[1]?.cloud_consent_granted).toBe(true);
 
     // API key input sends top-level api_key, preserves enabled=true/priority=25, clears input, never touches storage
     const keyInput = screen.getByLabelText("Anthropic API 키") as HTMLInputElement;
@@ -489,7 +495,7 @@ describe("SettingsPage", () => {
           base_url: "http://127.0.0.1:8080",
           default_model: "dory2.0-4b",
           supports_vision: false,
-          default_params_json: '{"custom_llama_bin":"","loop_count":1}',
+          default_params_json: '{"custom_dory_llama_bin":"/legacy/dory-llama-server","loop_count":2}',
           has_api_key: false,
           secret_ref: null,
           enabled: false,
@@ -565,13 +571,22 @@ describe("SettingsPage", () => {
     const user = userEvent.setup();
     render(<SettingsPage />);
 
-    const urlInput = (await screen.findByLabelText(/실행 중인 llama-server Base URL/)) as HTMLInputElement;
+    const doryBin = (await screen.findByLabelText(/llama\.cpp#32766/)) as HTMLInputElement;
+    expect(doryBin.value).toBe("/legacy/dory-llama-server");
+    const loopSelect = screen.getByLabelText(/Loop 횟수/) as HTMLSelectElement;
+    expect(loopSelect.value).toBe("2");
+
+    const urlInput = screen.getByLabelText(/실행 중인 llama-server Base URL/) as HTMLInputElement;
     expect(urlInput.value).toBe("http://127.0.0.1:8080");
     await user.clear(urlInput);
     await user.click(screen.getByRole("button", { name: "Dory2.0 설정 저장" }));
     await waitFor(() => expect(putBodies).toHaveLength(1));
     expect("base_url" in putBodies[0]!.body).toBe(true);
     expect(putBodies[0]!.body.base_url).toBe("");
+    expect(JSON.parse(String(putBodies[0]!.body.default_params_json))).toEqual({
+      custom_llama_bin: "/legacy/dory-llama-server",
+      loop_count: 2,
+    });
 
     await user.click(screen.getByRole("button", { name: "Codex CLI 연결 테스트" }));
     await user.click(screen.getByRole("button", { name: "Gemini CLI 연결 테스트" }));

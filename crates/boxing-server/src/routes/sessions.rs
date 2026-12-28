@@ -993,10 +993,12 @@ pub async fn patch_session_rounds(
     let rounds_for_compute = req.rounds.clone();
     let metrics = tokio::task::spawn_blocking(move || {
         let bpose = read_bpose(&pose_path)?;
+        let scaled_calib = calib
+            .map(|c| c.to_pixel_space(u32::from(bpose.header.width), u32::from(bpose.header.height)));
         Ok::<_, boxing_storage::StorageError>(compute_session_metrics(
             &bpose.frames,
             &rounds_for_compute,
-            calib.as_ref(),
+            scaled_calib.as_ref(),
         ))
     })
     .await
@@ -1050,7 +1052,13 @@ pub async fn swap_session_corners(
         let original_bytes = std::fs::read(&pose_path_rw)?;
         let mut bpose = read_bpose(&pose_path_rw)?;
         swap_corners_in_frames(&mut bpose.frames, from_ms);
-        let metrics = compute_session_metrics(&bpose.frames, &rounds_for_compute, calib.as_ref());
+        let scaled_calib = calib
+            .map(|c| c.to_pixel_space(u32::from(bpose.header.width), u32::from(bpose.header.height)));
+        let metrics = compute_session_metrics(
+            &bpose.frames,
+            &rounds_for_compute,
+            scaled_calib.as_ref(),
+        );
         write_bpose(&pose_path_rw, &bpose)?;
         Ok::<_, boxing_storage::StorageError>((original_bytes, metrics))
     })

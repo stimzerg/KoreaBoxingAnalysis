@@ -3,6 +3,7 @@ pub mod cli;
 pub mod cloud;
 pub mod discovery;
 pub mod llama_server;
+pub mod lm_studio;
 pub mod ollama;
 pub mod orchestrator;
 pub mod parser;
@@ -24,6 +25,7 @@ pub use llama_server::{
     build_llama_server_args, validate_dory_loop_count, LlamaServerSpawnConfig,
     ManagedLlamaServerProvider, DEFAULT_LLAMA_CTX_SIZE, DORY_INITIAL_TEMPERATURE, DORY_TOP_P,
 };
+pub use lm_studio::LmStudioProvider;
 pub use ollama::OllamaProvider;
 pub use orchestrator::{CoachOrchestrator, OrchestratedReport};
 pub use parser::{
@@ -31,8 +33,8 @@ pub use parser::{
 };
 pub use prompt::{build_corner_prompt, BOXING_GLOSSARY_KO};
 pub use provider::{
-    corner_report_json_schema, CoachProvider, CornerCoachRequest, DEFAULT_INITIAL_TEMPERATURE,
-    DEFAULT_PROVIDER_TIMEOUT,
+    corner_report_json_schema, is_loopback_http_url, CoachProvider, CornerCoachRequest,
+    DEFAULT_INITIAL_TEMPERATURE, DEFAULT_PROVIDER_TIMEOUT,
 };
 pub use rule_coach::DeterministicRuleCoach;
 

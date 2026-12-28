@@ -15,6 +15,23 @@ const MAX_GAP_MS: u64 = 50;
 const SIDEBAND_GUARD_BINS: usize = 2;
 const SIDEBAND_WIDTH_BINS: usize = 10;
 const MIN_NOISE_FLOOR: f32 = 1e-3;
+const FREQ_MATCH_HZ: f32 = 60.0;
+const HARMONIC_REL_TOL: f32 = 0.03;
+
+/// Returns `true` when two positive finite frequencies match within `±60 Hz`
+/// or lie within `±3%` of a `3:2` (`1.5`) or `2:1` (`2.0`) harmonic ratio.
+pub(crate) fn same_harmonic_family(a_hz: f32, b_hz: f32) -> bool {
+    if !a_hz.is_finite() || !b_hz.is_finite() || a_hz <= 0.0 || b_hz <= 0.0 {
+        return false;
+    }
+    if (a_hz - b_hz).abs() <= FREQ_MATCH_HZ {
+        return true;
+    }
+    let ratio = a_hz.max(b_hz) / a_hz.min(b_hz);
+    let near_3_2 = (ratio - 1.5).abs() <= 1.5 * HARMONIC_REL_TOL;
+    let near_2_1 = (ratio - 2.0).abs() <= 2.0 * HARMONIC_REL_TOL;
+    near_3_2 || near_2_1
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BuzzerCandidate {
@@ -188,16 +205,20 @@ pub fn detect_buzzers(
         })
         .collect();
 
-    // Refractory window deduplication (15_000 ms), preserving highest SNR peak.
+    // Refractory window deduplication (15_000 ms) per harmonic family, preserving
+    // the highest-SNR peak while keeping `merged` sorted by `start_ms`.
     let mut merged: Vec<BuzzerCandidate> = Vec::new();
     for cand in raw_candidates {
-        if let Some(last) = merged.last_mut() {
-            if cand.start_ms.saturating_sub(last.start_ms) < REFRACTORY_MS {
-                if cand.snr > last.snr {
-                    *last = cand;
-                }
-                continue;
+        if let Some(pos) = merged.iter().rposition(|prev| {
+            cand.start_ms.saturating_sub(prev.start_ms) < REFRACTORY_MS
+                && same_harmonic_family(prev.peak_freq_hz, cand.peak_freq_hz)
+        }) {
+            if cand.snr > merged[pos].snr {
+                merged.remove(pos);
+                let insert_at = merged.partition_point(|c| c.start_ms <= cand.start_ms);
+                merged.insert(insert_at, cand);
             }
+            continue;
         }
         merged.push(cand);
     }

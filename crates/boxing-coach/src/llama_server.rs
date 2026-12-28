@@ -5,12 +5,12 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use boxing_domain::AiProviderType;
-use serde_json::{json, Value};
+use serde_json::json;
 use tokio::process::{Child, Command};
 
 use crate::provider::{
-    build_local_http_client, build_openai_chat_body, extract_openai_chat_content,
-    openai_chat_url, strip_trailing_slash, truncate_error_body, CoachProvider, CornerCoachRequest,
+    build_local_http_client, build_openai_chat_body, openai_chat_url,
+    post_openai_chat_with_schema_fallback, strip_trailing_slash, CoachProvider, CornerCoachRequest,
     DEFAULT_INITIAL_TEMPERATURE, DEFAULT_PROVIDER_TIMEOUT,
 };
 use crate::{CoachError, Result};
@@ -93,7 +93,23 @@ impl ManagedChild {
         if let Ok(mut guard) = self.child.lock() {
             if let Some(mut child) = guard.take() {
                 let _ = child.start_kill();
+                let deadline = Instant::now() + Duration::from_millis(500);
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) | Err(_) => break,
+                        Ok(None) if Instant::now() >= deadline => break,
+                        Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                    }
+                }
             }
+        }
+    }
+
+    async fn kill_async(&self) {
+        let taken = self.child.lock().ok().and_then(|mut guard| guard.take());
+        if let Some(mut child) = taken {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
         }
     }
 
@@ -105,6 +121,16 @@ impl ManagedChild {
             _ => None,
         }
     }
+}
+
+fn is_valid_llama_health_body(body: &str) -> bool {
+    let trimmed = body.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("ok") {
+        return true;
+    }
+    serde_json::from_str::<serde_json::Value>(trimmed)
+        .ok()
+        .is_some_and(|v| v.get("status").is_some())
 }
 
 impl Drop for ManagedChild {
@@ -175,7 +201,12 @@ impl ManagedLlamaServerProvider {
         } else {
             config.host.as_str()
         };
-        let base_url = format!("http://{connect_host}:{}", config.port);
+        let formatted_host = if connect_host.contains(':') && !connect_host.starts_with('[') {
+            format!("[{connect_host}]")
+        } else {
+            connect_host.to_string()
+        };
+        let base_url = format!("http://{formatted_host}:{}", config.port);
         let health_client = build_local_http_client(Duration::from_millis(500))?;
         let health_url = format!("{base_url}/health");
         let deadline = Instant::now() + HEALTH_WAIT_TIMEOUT;
@@ -188,7 +219,22 @@ impl ManagedLlamaServerProvider {
             }
             if let Ok(resp) = health_client.get(&health_url).send().await {
                 if resp.status().is_success() {
-                    break;
+                    let body = resp.text().await.unwrap_or_default();
+                    if let Some(status) = managed.try_exit_status() {
+                        return Err(CoachError::Provider(format!(
+                            "llama-server exited after /health responded (possible port conflict, status: {status})"
+                        )));
+                    }
+                    if is_valid_llama_health_body(&body) {
+                        // Brief re-check catches a bind-failure exit racing with the /health probe.
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        if let Some(status) = managed.try_exit_status() {
+                            return Err(CoachError::Provider(format!(
+                                "llama-server exited after /health responded (possible port conflict, status: {status})"
+                            )));
+                        }
+                        break;
+                    }
                 }
             }
             if Instant::now() >= deadline {
@@ -219,6 +265,12 @@ impl ManagedLlamaServerProvider {
     pub fn shutdown(&self) {
         if let Some(managed) = &self.managed_child {
             managed.kill();
+        }
+    }
+
+    pub async fn shutdown_async(&self) {
+        if let Some(managed) = &self.managed_child {
+            managed.kill_async().await;
         }
     }
 
@@ -275,28 +327,14 @@ impl CoachProvider for ManagedLlamaServerProvider {
         }
 
         let url = openai_chat_url(&self.base_url);
-        let resp = self
-            .client
-            .post(url)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| CoachError::Provider(format!("llama-server request failed: {e}")))?;
-
-        let status = resp.status();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| CoachError::Provider(format!("llama-server response read failed: {e}")))?;
-        if !status.is_success() {
-            return Err(CoachError::Provider(format!(
-                "llama-server returned HTTP {status}: {}",
-                truncate_error_body(&text)
-            )));
-        }
-
-        let json: Value = serde_json::from_str(&text)
-            .map_err(|e| CoachError::Provider(format!("llama-server invalid JSON response: {e}")))?;
-        extract_openai_chat_content(&json, "llama-server")
+        post_openai_chat_with_schema_fallback(
+            &self.client,
+            &url,
+            None,
+            body,
+            "llama-server",
+            true,
+        )
+        .await
     }
 }

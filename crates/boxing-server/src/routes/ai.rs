@@ -618,21 +618,24 @@ pub async fn test_ai_provider(
                             .filter(|s| !s.is_empty())
                             .map(std::path::PathBuf::from)
                     });
-                let candidate = saved_bin
-                    .as_deref()
-                    .or(state.custom_dory_llama_bin.as_deref());
-                match candidate {
-                    Some(path) if path.is_file() => (
-                        true,
-                        "configured".to_string(),
-                        "llama-server binary found".to_string(),
-                    ),
-                    Some(_) => (
-                        false,
-                        "binary_missing".to_string(),
-                        "Configured llama-server binary does not exist".to_string(),
-                    ),
-                    None => (
+                match (saved_bin.as_deref(), state.custom_dory_llama_bin.as_deref()) {
+                    (Some(path), _) => match crate::jobs::validate_config_llama_bin(&state.data_dir, path) {
+                        Ok(_) => (
+                            true,
+                            "configured".to_string(),
+                            "llama-server binary found".to_string(),
+                        ),
+                        Err(msg) => (false, "binary_invalid".to_string(), msg),
+                    },
+                    (None, Some(path)) => match crate::jobs::validate_operator_llama_bin(path) {
+                        Ok(_) => (
+                            true,
+                            "configured".to_string(),
+                            "llama-server binary found".to_string(),
+                        ),
+                        Err(msg) => (false, "binary_invalid".to_string(), msg),
+                    },
+                    (None, None) => (
                         false,
                         "not_configured".to_string(),
                         "llama-server binary is not configured".to_string(),

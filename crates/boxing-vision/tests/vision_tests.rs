@@ -875,3 +875,247 @@ fn clinch_exit_uses_clean_appearance_to_prevent_swap() {
     assert_ne!(f4[0].track_id, fid_blue);
 }
 
+#[test]
+fn yolo26_300_and_yolo11_8400_parse_at_640_letterbox() {
+    // 1280x720 letterboxed to 640x640 -> scale = 0.5, pad = (0.0, 140.0)
+    let scale = 0.5_f32;
+    let pad = (0.0_f32, 140.0_f32);
+
+    // YOLO26n/s/m end-to-end tensor shape: (1, 300, 57)
+    let num_det = 300_usize;
+    let mut yolo26 = vec![0.0_f32; num_det * 57];
+    // Slot 0: Red fighter
+    let set_y26 = |buf: &mut [f32], i: usize, x1: f32, y1: f32, x2: f32, y2: f32, score: f32| {
+        let base = i * 57;
+        buf[base] = x1;
+        buf[base + 1] = y1;
+        buf[base + 2] = x2;
+        buf[base + 3] = y2;
+        buf[base + 4] = score;
+        buf[base + 5] = 0.0;
+        for k in 0..17 {
+            let kb = base + 6 + k * 3;
+            buf[kb] = 0.5 * (x1 + x2);
+            buf[kb + 1] = y2 - 5.0;
+            buf[kb + 2] = 0.9;
+        }
+    };
+    set_y26(&mut yolo26, 0, 120.0, 220.0, 220.0, 440.0, 0.93);
+    set_y26(&mut yolo26, 17, 360.0, 230.0, 460.0, 450.0, 0.89);
+    // Non-person class with high score must be ignored.
+    let base_non_person = 200 * 57;
+    yolo26[base_non_person..base_non_person + 6]
+        .copy_from_slice(&[50.0, 200.0, 150.0, 400.0, 0.99, 1.0]);
+
+    let dets26 = parse_yolo26_output(&yolo26, num_det, scale, pad, 0.25);
+    assert_eq!(dets26.len(), 2);
+    assert!((dets26[0].bbox[0] - 240.0).abs() < 1e-3);
+    assert!((dets26[0].bbox[1] - 160.0).abs() < 1e-3);
+    assert!((dets26[0].bbox[2] - 440.0).abs() < 1e-3);
+    assert!((dets26[0].bbox[3] - 600.0).abs() < 1e-3);
+    assert!((dets26[1].bbox[0] - 720.0).abs() < 1e-3);
+    assert!((dets26[1].bbox[3] - 620.0).abs() < 1e-3);
+
+    // YOLO11n channel-first tensor shape: (1, 56, 8400)
+    let num_anchors = 8400_usize;
+    let mut yolo11 = vec![0.0_f32; 56 * num_anchors];
+    let set_y11 = |buf: &mut [f32], a: usize, cx: f32, cy: f32, w: f32, h: f32, score: f32| {
+        buf[a] = cx;
+        buf[num_anchors + a] = cy;
+        buf[2 * num_anchors + a] = w;
+        buf[3 * num_anchors + a] = h;
+        buf[4 * num_anchors + a] = score;
+        for k in 0..17 {
+            let c = 5 + k * 3;
+            buf[c * num_anchors + a] = cx;
+            buf[(c + 1) * num_anchors + a] = cy + h * 0.45;
+            buf[(c + 2) * num_anchors + a] = 0.85;
+        }
+    };
+    set_y11(&mut yolo11, 5, 170.0, 330.0, 100.0, 220.0, 0.91);
+    set_y11(&mut yolo11, 6, 172.0, 332.0, 100.0, 220.0, 0.65); // suppressed by NMS
+    set_y11(&mut yolo11, 7000, 410.0, 340.0, 100.0, 220.0, 0.84);
+
+    let dets11 = parse_yolo11_output_with_nms(&yolo11, num_anchors, scale, pad, 0.25, 0.45);
+    assert_eq!(dets11.len(), 2);
+    assert!((dets11[0].bbox[0] - 240.0).abs() < 1e-3);
+    assert!((dets11[0].bbox[1] - 160.0).abs() < 1e-3);
+    assert!((dets11[1].bbox[0] - 720.0).abs() < 1e-3);
+    assert!((dets11[1].bbox[1] - 180.0).abs() < 1e-3);
+}
+
+#[test]
+fn filter_inside_ring_drops_foreground_offscreen_spectator() {
+    let calib = RingCalibration {
+        corners: [
+            Point2D { x: 0.12, y: 0.18 },
+            Point2D { x: 0.88, y: 0.18 },
+            Point2D { x: 0.92, y: 0.88 },
+            Point2D { x: 0.08, y: 0.88 },
+        ],
+        width_m: 5.5,
+        height_m: 5.5,
+        red_post: Point2D { x: 0.14, y: 0.82 },
+        blue_post: Point2D { x: 0.86, y: 0.82 },
+    }
+    .to_pixel_space(1280, 720);
+
+    let fighter_a = make_person(
+        1,
+        [260.0, 180.0, 360.0, 560.0],
+        0.92,
+        (295.0, 555.0, 0.9),
+        (325.0, 555.0, 0.9),
+    );
+    let fighter_b = make_person(
+        2,
+        [760.0, 190.0, 860.0, 570.0],
+        0.90,
+        (795.0, 565.0, 0.9),
+        (825.0, 565.0, 0.9),
+    );
+    // Foreground spectator standing close to camera: ankles occluded off-screen below y=720.
+    let fg_spectator = make_person(
+        3,
+        [520.0, 120.0, 690.0, 745.0],
+        0.96,
+        (0.0, 0.0, 0.05),
+        (0.0, 0.0, 0.05),
+    );
+
+    let kept = filter_inside_ring(vec![fighter_a, fg_spectator, fighter_b], &calib.corners);
+    let ids: Vec<u32> = kept.iter().map(|p| p.track_id).collect();
+    assert_eq!(ids, vec![1, 2]);
+}
+
+#[test]
+fn identical_all_black_pair_tracks_and_assigns_corners_across_five_rounds() {
+    let calib = RingCalibration {
+        corners: [
+            Point2D { x: 0.05, y: 0.10 },
+            Point2D { x: 0.95, y: 0.10 },
+            Point2D { x: 0.95, y: 0.92 },
+            Point2D { x: 0.05, y: 0.92 },
+        ],
+        width_m: 5.5,
+        height_m: 5.5,
+        red_post: Point2D { x: 0.12, y: 0.85 },
+        blue_post: Point2D { x: 0.88, y: 0.85 },
+    }
+    .to_pixel_space(1280, 720);
+
+    // Identical all-black outfit embeddings.
+    let black = make_embed(
+        vec![0.05, 0.05, 0.05],
+        vec![0.05, 0.05, 0.05],
+        vec![0.05, 0.05, 0.05],
+        vec![0.05, 0.05, 0.05],
+        0.55,
+    );
+
+    let mut tracker = FighterTracker::new();
+    let mut frames = Vec::new();
+    let mut rounds = Vec::new();
+    let mut frame_idx = 0u32;
+
+    // 5 rounds of 180s with 30s rest gaps (starting at 47.5s like 2026-12-09).
+    let round_starts_ms = [47_540u64, 258_160, 468_240, 678_830, 888_960];
+    let round_ends_ms = [227_540u64, 437_900, 649_140, 858_830, 1_067_100];
+
+    let push_pair = |tracker: &mut FighterTracker,
+                     frames: &mut Vec<PoseFrame>,
+                     frame_idx: &mut u32,
+                     pts_ms: u64,
+                     left_x: f32,
+                     right_x: f32| {
+        let dets = vec![
+            make_person(
+                0,
+                [left_x, 260.0, left_x + 100.0, 620.0],
+                0.94,
+                (left_x + 30.0, 615.0, 0.9),
+                (left_x + 60.0, 615.0, 0.9),
+            ),
+            make_person(
+                0,
+                [right_x, 260.0, right_x + 100.0, 620.0],
+                0.94,
+                (right_x + 30.0, 615.0, 0.9),
+                (right_x + 60.0, 615.0, 0.9),
+            ),
+        ];
+        let tracked = tracker.step(*frame_idx, pts_ms, dets, &[black.clone(), black.clone()]);
+        frames.push(PoseFrame {
+            frame_idx: *frame_idx,
+            pts_ms,
+            persons: tracked,
+        });
+        *frame_idx += 1;
+    };
+
+    for r in 0..5 {
+        rounds.push(RoundSegment {
+            id: format!("round-{}", r + 1),
+            round_number: (r + 1) as u32,
+            label: format!("{}라운드", r + 1),
+            start_ms: round_starts_ms[r],
+            end_ms: round_ends_ms[r],
+            is_partial: r == 4,
+            detect_source: "audio".to_string(),
+            confidence: 0.95,
+            corner_swapped: false,
+        });
+
+        let rest_pts = if r == 0 {
+            10_000u64
+        } else {
+            round_ends_ms[r - 1] + 15_000
+        };
+        let mid_pts = (round_starts_ms[r] + round_ends_ms[r]) / 2;
+
+        // Smooth walk from corners (110, 1060) to center (480, 700) and back with IoU overlap.
+        const STEPS: usize = 8;
+        for s in 0..=STEPS {
+            let t = s as f32 / STEPS as f32;
+            let pts = rest_pts + ((mid_pts - rest_pts) as f32 * t) as u64;
+            push_pair(
+                &mut tracker,
+                &mut frames,
+                &mut frame_idx,
+                pts,
+                110.0 + (480.0 - 110.0) * t,
+                1060.0 + (700.0 - 1060.0) * t,
+            );
+        }
+        let return_pts = if r < 4 {
+            round_ends_ms[r] + 14_000
+        } else {
+            round_ends_ms[r] - 1_000
+        };
+        for s in 1..=STEPS {
+            let t = s as f32 / STEPS as f32;
+            let pts = mid_pts + ((return_pts - mid_pts) as f32 * t) as u64;
+            push_pair(
+                &mut tracker,
+                &mut frames,
+                &mut frame_idx,
+                pts,
+                480.0 + (110.0 - 480.0) * t,
+                700.0 + (1060.0 - 700.0) * t,
+            );
+        }
+    }
+
+    let warnings = assign_corners_and_backpropagate(&mut frames, &rounds, &calib);
+    assert!(warnings.is_empty(), "expected consistent corner assignments across all 5 rounds, got swaps: {warnings:?}");
+    assert_eq!(frames.len(), 5 * 17);
+    for frame in &frames {
+        assert_eq!(frame.persons.len(), 2);
+        let mut by_x = frame.persons.clone();
+        by_x.sort_by(|a, b| a.bbox[0].total_cmp(&b.bbox[0]));
+        assert_eq!(by_x[0].corner, Some(Corner::Red), "frame {}", frame.pts_ms);
+        assert_eq!(by_x[1].corner, Some(Corner::Blue), "frame {}", frame.pts_ms);
+    }
+}
+
+

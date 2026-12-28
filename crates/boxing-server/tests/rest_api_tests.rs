@@ -314,7 +314,8 @@ async fn swap_corners_endpoint_flips_metrics_without_pose_reinference() {
     };
     write_bpose(&bpose_path, &bpose).expect("write bpose");
 
-    let initial = compute_session_metrics(&frames, std::slice::from_ref(&round), Some(&calib));
+    let scaled_calib = calib.to_pixel_space(1280, 720);
+    let initial = compute_session_metrics(&frames, std::slice::from_ref(&round), Some(&scaled_calib));
     let before_red = initial
         .round_metrics
         .iter()
@@ -2530,4 +2531,155 @@ async fn export_session_clip_prefers_original_video_over_proxy_unless_requested(
         );
     }
 }
+
+#[tokio::test]
+async fn normalized_calibration_scales_on_patch_rounds_and_swap_corners() {
+    let (app, state, _secrets, tmp) = setup_test_app().await;
+    let bpose_path = tmp.path().join("poses").join("sess-norm-rest.bpose");
+
+    let norm_calib = RingCalibration {
+        corners: [
+            Point2D { x: 0.05, y: 0.10 },
+            Point2D { x: 0.95, y: 0.10 },
+            Point2D { x: 0.95, y: 0.95 },
+            Point2D { x: 0.05, y: 0.95 },
+        ],
+        width_m: 5.5,
+        height_m: 5.5,
+        red_post: Point2D { x: 0.10, y: 0.85 },
+        blue_post: Point2D { x: 0.90, y: 0.85 },
+    };
+
+    // Moving boxers inside 1280x720 pixel coordinates so homography yields non-zero distance.
+    let mut frames = Vec::new();
+    let foot_y = 600.0;
+    let sh_y = foot_y - 310.0;
+    for i in 0..20u32 {
+        let shift = (i as f32) * 8.0;
+        let red_x = 260.0 + shift;
+        let blue_x = 980.0 - shift * 0.5;
+        let red = make_boxer(
+            Corner::Red,
+            1,
+            red_x,
+            foot_y,
+            (red_x + 30.0, sh_y),
+            (red_x - 20.0, sh_y - 20.0),
+        );
+        let blue = make_boxer(
+            Corner::Blue,
+            2,
+            blue_x,
+            foot_y,
+            (blue_x - 30.0, sh_y),
+            (blue_x + 20.0, sh_y - 20.0),
+        );
+        frames.push(PoseFrame {
+            frame_idx: i,
+            pts_ms: u64::from(i) * 100,
+            persons: vec![red, blue],
+        });
+    }
+
+    write_bpose(
+        &bpose_path,
+        &BposeFile {
+            header: BposeHeader {
+                version: BPOSE_VERSION,
+                fps: 10.0,
+                width: 1280,
+                height: 720,
+                model_id: "test-mock".to_string(),
+                frame_count: frames.len() as u32,
+                ring_json: serde_json::to_string(&norm_calib).unwrap(),
+            },
+            frames: frames.clone(),
+        },
+    )
+    .unwrap();
+
+    state
+        .repo
+        .create_session(&NewSession {
+            id: "sess-norm-rest".to_string(),
+            video_path: tmp.path().join("norm.mp4").to_string_lossy().to_string(),
+            proxy_path: None,
+            video_hash: None,
+            recorded_date: "2026-12-28".to_string(),
+            date_source: DateSource::Manual,
+            duration_ms: 2_000,
+            fps: 10.0,
+            width: 1920, // Deliberately differs from bpose header 1280x720.
+            height: 1080,
+            red_profile_id: None,
+            blue_profile_id: None,
+            red_display_name: Some("홍".to_string()),
+            blue_display_name: Some("청".to_string()),
+            primary_corner: None,
+            ring_preset_id: None,
+            calibration_json: Some(serde_json::to_string(&norm_calib).unwrap()),
+            pose_cache_path: Some(bpose_path.to_string_lossy().to_string()),
+            pose_model_id: Some("test-mock".to_string()),
+            status: "completed".to_string(),
+        })
+        .await
+        .unwrap();
+
+    let round = RoundSegment {
+        id: "nr1".to_string(),
+        round_number: 1,
+        label: "1R".to_string(),
+        start_ms: 0,
+        end_ms: 1_900,
+        is_partial: false,
+        detect_source: "manual".to_string(),
+        confidence: 1.0,
+        corner_swapped: false,
+    };
+    let expected_scaled = norm_calib.to_pixel_space(1280, 720);
+    let expected = compute_session_metrics(&frames, std::slice::from_ref(&round), Some(&expected_scaled));
+    let exp_red = expected.round_metrics.iter().find(|m| m.corner == Corner::Red).unwrap();
+    let exp_blue = expected.round_metrics.iter().find(|m| m.corner == Corner::Blue).unwrap();
+    assert!(exp_red.distance_moved_m > exp_blue.distance_moved_m + 0.1);
+
+    // 1. PATCH /rounds must match 1280x720-scaled calibration (not unscaled [0,1] or 1920x1080).
+    let patch_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri("/api/sessions/sess-norm-rest/rounds")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "rounds": [round] }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patch_resp.status(), StatusCode::OK);
+    let patch_metrics = state.repo.list_round_metrics("sess-norm-rest").await.unwrap();
+    let p_red = patch_metrics.iter().find(|m| m.corner == Corner::Red).unwrap();
+    let p_blue = patch_metrics.iter().find(|m| m.corner == Corner::Blue).unwrap();
+    assert!((p_red.distance_moved_m - exp_red.distance_moved_m).abs() < 1e-4);
+    assert!((p_blue.distance_moved_m - exp_blue.distance_moved_m).abs() < 1e-4);
+
+    // 2. POST /swap-corners must also use 1280x720-scaled calibration and flip distances cleanly.
+    let swap_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/sessions/sess-norm-rest/swap-corners")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "from_ms": 0 }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(swap_resp.status(), StatusCode::OK);
+    let swap_metrics = state.repo.list_round_metrics("sess-norm-rest").await.unwrap();
+    let s_red = swap_metrics.iter().find(|m| m.corner == Corner::Red).unwrap();
+    let s_blue = swap_metrics.iter().find(|m| m.corner == Corner::Blue).unwrap();
+    assert!((s_red.distance_moved_m - exp_blue.distance_moved_m).abs() < 1e-4);
+    assert!((s_blue.distance_moved_m - exp_red.distance_moved_m).abs() < 1e-4);
+}
+
 
