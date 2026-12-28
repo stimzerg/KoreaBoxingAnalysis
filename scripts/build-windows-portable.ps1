@@ -45,7 +45,7 @@ try {
     }
 
     Write-Host "[2/4] Building boxing-app release binary ($Target)..."
-    cargo build --release --target $Target -p boxing-app --features "boxing-vision/onnx-dynamic,boxing-vision/cuda,boxing-vision/directml"
+    cargo build --release --target $Target -p boxing-app --features "onnx-dynamic,cuda,directml"
     if ($LASTEXITCODE -ne 0) {
         throw "cargo build failed with exit code $LASTEXITCODE"
     }

@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+onnx-dynamic = ["boxing-vision/onnx-dynamic"]
+cuda = ["onnx-dynamic", "boxing-vision/cuda"]
+directml = ["onnx-dynamic", "boxing-vision/directml"]
+
 [dependencies]
 async-trait = "0.1"
 axum = { version = "0.8", features = ["multipart", "ws"] }

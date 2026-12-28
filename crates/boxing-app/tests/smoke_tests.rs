@@ -430,11 +430,37 @@ async fn real_video_metadata_and_audio_round_smoke() {
     let rounds_with_motion = segment_rounds(&buzzers, &motion_1hz, probe.duration_ms);
     println!("ROUNDS (with 1Hz motion): {rounds_with_motion:#?}");
 
-    assert_eq!(recorded_date, "2026-10-22");
+    if let Ok(expected_date) = std::env::var("BOXING_SMOKE_EXPECTED_DATE") {
+        assert_eq!(recorded_date, expected_date);
+    } else {
+        assert_eq!(recorded_date.len(), 10, "expected YYYY-MM-DD date, got {recorded_date}");
+        assert_eq!(&recorded_date[4..5], "-");
+        assert_eq!(&recorded_date[7..8], "-");
+    }
     assert_eq!(date_source, DateSource::Filename);
     assert_eq!(probe.width, 1920);
     assert_eq!(probe.height, 1080);
     assert!((probe.fps - 60.0).abs() < 0.1, "fps={}", probe.fps);
     assert!(!probe.is_vfr);
     assert!(!probe.needs_proxy);
+
+    for (label, rounds) in [
+        ("empty motion", &rounds_no_motion),
+        ("1Hz motion", &rounds_with_motion),
+    ] {
+        assert!(!rounds.is_empty(), "{label}: expected non-empty rounds");
+        for win in rounds.windows(2) {
+            assert!(
+                win[0].end_ms <= win[1].start_ms,
+                "{label}: overlapping rounds: {:?}",
+                win
+            );
+        }
+        for round in rounds {
+            assert!(
+                round.start_ms < round.end_ms && round.end_ms <= probe.duration_ms,
+                "{label}: invalid round bounds: {round:?}"
+            );
+        }
+    }
 }

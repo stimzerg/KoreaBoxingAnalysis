@@ -212,3 +212,132 @@ fn segment_rounds_supports_partial_r1_and_rejects_warning_beep() {
     assert_eq!(rounds[1].end_ms, 370_000);
     assert!(!rounds[1].is_partial);
 }
+
+#[test]
+fn segment_rounds_handles_partial_r1_with_midround_nonharmonic_spike() {
+    let candidates = vec![
+        BuzzerCandidate {
+            start_ms: 160_080,
+            end_ms: 161_790,
+            peak_freq_hz: 2250.0,
+            snr: 52.0,
+        },
+        BuzzerCandidate {
+            start_ms: 190_480,
+            end_ms: 191_360,
+            peak_freq_hz: 2250.0,
+            snr: 57.0,
+        },
+        BuzzerCandidate {
+            start_ms: 280_580,
+            end_ms: 281_020,
+            peak_freq_hz: 3125.0,
+            snr: 19.0,
+        },
+        BuzzerCandidate {
+            start_ms: 370_540,
+            end_ms: 372_000,
+            peak_freq_hz: 2250.0,
+            snr: 77.0,
+        },
+    ];
+    let duration_ms = 383_900_u64;
+
+    // Noisy low-contrast motion mimicking inverted post-round walking at 370s.
+    let mut noisy_motion = vec![0.025_f32; 384];
+    for (s, m) in noisy_motion.iter_mut().enumerate() {
+        *m += if s % 2 == 0 { 0.002 } else { -0.002 };
+    }
+    for m in &mut noisy_motion[155..160] {
+        *m = 0.045;
+    }
+    for m in &mut noisy_motion[162..170] {
+        *m = 0.029;
+    }
+    for m in &mut noisy_motion[192..200] {
+        *m = 0.036;
+    }
+    for m in &mut noisy_motion[365..370] {
+        *m = 0.024;
+    }
+    for m in &mut noisy_motion[372..380] {
+        *m = 0.040;
+    }
+
+    for (label, motion) in [("empty", &[][..]), ("noisy", &noisy_motion[..])] {
+        let rounds = segment_rounds(&candidates, motion, duration_ms);
+        assert_eq!(rounds.len(), 2, "{label}: expected 2 rounds, got {rounds:?}");
+
+        assert_eq!(rounds[0].round_number, 1, "{label}");
+        assert_eq!(rounds[0].label, "1라운드", "{label}");
+        assert_eq!(rounds[0].start_ms, 0, "{label}");
+        assert_eq!(rounds[0].end_ms, 160_080, "{label}");
+        assert!(rounds[0].is_partial, "{label}");
+
+        assert_eq!(rounds[1].round_number, 2, "{label}");
+        assert_eq!(rounds[1].label, "2라운드", "{label}");
+        assert_eq!(rounds[1].start_ms, 190_480, "{label}");
+        assert_eq!(rounds[1].end_ms, 370_540, "{label}");
+        assert!(!rounds[1].is_partial, "{label}");
+    }
+}
+
+#[test]
+fn segment_rounds_preserves_3_2_harmonic_end_buzzer_and_two_full_rounds() {
+    let candidates = vec![
+        BuzzerCandidate {
+            start_ms: 28_240,
+            end_ms: 29_100,
+            peak_freq_hz: 2250.0,
+            snr: 56.0,
+        },
+        BuzzerCandidate {
+            start_ms: 208_180,
+            end_ms: 209_200,
+            peak_freq_hz: 2250.0,
+            snr: 69.0,
+        },
+        BuzzerCandidate {
+            start_ms: 238_690,
+            end_ms: 239_600,
+            peak_freq_hz: 2250.0,
+            snr: 42.0,
+        },
+        BuzzerCandidate {
+            start_ms: 418_740,
+            end_ms: 419_900,
+            peak_freq_hz: 3359.4,
+            snr: 70.0,
+        },
+    ];
+    let duration_ms = 427_820_u64;
+
+    let mut noisy_motion = vec![0.028_f32; 428];
+    for (s, m) in noisy_motion.iter_mut().enumerate() {
+        *m += if s % 3 == 0 { 0.004 } else { -0.002 };
+    }
+    for m in &mut noisy_motion[413..418] {
+        *m = 0.024;
+    }
+    for m in &mut noisy_motion[420..428] {
+        *m = 0.044;
+    }
+
+    for (label, motion) in [("empty", &[][..]), ("noisy", &noisy_motion[..])] {
+        let rounds = segment_rounds(&candidates, motion, duration_ms);
+        assert_eq!(rounds.len(), 2, "{label}: expected 2 rounds, got {rounds:?}");
+
+        assert_eq!(rounds[0].round_number, 1, "{label}");
+        assert_eq!(rounds[0].label, "1라운드", "{label}");
+        assert_eq!(rounds[0].start_ms, 28_240, "{label}");
+        assert_eq!(rounds[0].end_ms, 208_180, "{label}");
+        assert!(!rounds[0].is_partial, "{label}");
+
+        assert_eq!(rounds[1].round_number, 2, "{label}");
+        assert_eq!(rounds[1].label, "2라운드", "{label}");
+        assert_eq!(rounds[1].start_ms, 238_690, "{label}");
+        assert_eq!(rounds[1].end_ms, 418_740, "{label}");
+        assert!(!rounds[1].is_partial, "{label}");
+    }
+}
+

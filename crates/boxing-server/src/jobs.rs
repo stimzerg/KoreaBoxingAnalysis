@@ -151,15 +151,115 @@ pub trait MediaPipeline: Send + Sync {
     ) -> std::result::Result<Option<DecodedVideoFrame>, String>;
 }
 
-struct DefaultPoseDetectorFactory;
+#[cfg(any(feature = "onnx-dynamic", test))]
+const DEFAULT_POSE_MODEL_ID: &str = "yolo26n-pose";
+#[cfg(feature = "onnx-dynamic")]
+const DEFAULT_POSE_INPUT_SIZE: u32 = 640;
+#[cfg(feature = "onnx-dynamic")]
+const DEFAULT_POSE_CONF_THRESH: f32 = 0.25;
+
+struct DefaultPoseDetectorFactory {
+    data_dir: PathBuf,
+}
+
+#[cfg(any(feature = "onnx-dynamic", test))]
+fn is_safe_regular_file_within(base_dir: &Path, candidate: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(candidate) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    let (Ok(canon_base), Ok(canon_cand)) = (
+        std::fs::canonicalize(base_dir),
+        std::fs::canonicalize(candidate),
+    ) else {
+        return false;
+    };
+    canon_cand.starts_with(&canon_base)
+}
+
+#[cfg(any(feature = "onnx-dynamic", test))]
+fn resolve_pose_model_path(
+    data_dir: &Path,
+    raw_model_id: Option<&str>,
+) -> std::result::Result<(String, PathBuf), String> {
+    let model_id = raw_model_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_POSE_MODEL_ID);
+    crate::runtime_mgr::validate_artifact_id(model_id)
+        .map_err(|e| format!("Invalid pose_model_id '{model_id}': {e}"))?;
+
+    let models_root = data_dir.join("models");
+    let mut candidates = Vec::new();
+    if !model_id.ends_with(".onnx") {
+        candidates.push(models_root.join(format!("{model_id}.onnx")));
+    }
+    candidates.push(models_root.join(model_id));
+    if !model_id.ends_with(".onnx") {
+        candidates.push(models_root.join("pose").join(format!("{model_id}.onnx")));
+    }
+    candidates.push(models_root.join("pose").join(model_id));
+
+    for candidate in &candidates {
+        if is_safe_regular_file_within(&models_root, candidate) {
+            return Ok((model_id.to_string(), candidate.clone()));
+        }
+    }
+
+    Err(format!(
+        "ONNX pose model '{model_id}' not found under {} (checked models/{model_id}.onnx, models/{model_id}, models/pose/{model_id}.onnx)",
+        models_root.display()
+    ))
+}
+
+#[cfg(feature = "onnx-dynamic")]
+fn find_bundled_onnx_runtime(data_dir: &Path) -> Option<PathBuf> {
+    let rt_dir = data_dir.join("runtime").join("onnxruntime");
+    for name in ["onnxruntime.dll", "libonnxruntime.so"] {
+        let candidate = rt_dir.join(name);
+        if is_safe_regular_file_within(&rt_dir, &candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
 
 impl PoseDetectorFactory for DefaultPoseDetectorFactory {
     fn create(
         &self,
         _session: &SessionRow,
-        _opts: &AnalyzeOptions,
+        opts: &AnalyzeOptions,
     ) -> std::result::Result<Box<dyn PoseDetector>, String> {
-        Err("ONNX PoseDetector runtime is not enabled in this build; enable feature 'onnx-dynamic' in boxing-vision or inject a PoseDetectorFactory".to_string())
+        #[cfg(feature = "onnx-dynamic")]
+        {
+            let (model_id, model_path) =
+                resolve_pose_model_path(&self.data_dir, opts.pose_model_id.as_deref())?;
+            let detector = if let Some(rt_path) = find_bundled_onnx_runtime(&self.data_dir) {
+                boxing_vision::YoloPoseOnnxDetector::load_with_runtime(
+                    rt_path,
+                    &model_path,
+                    model_id,
+                    DEFAULT_POSE_INPUT_SIZE,
+                    DEFAULT_POSE_CONF_THRESH,
+                )
+            } else {
+                boxing_vision::YoloPoseOnnxDetector::load(
+                    &model_path,
+                    model_id,
+                    DEFAULT_POSE_INPUT_SIZE,
+                    DEFAULT_POSE_CONF_THRESH,
+                )
+            }
+            .map_err(|e| format!("Failed to load ONNX pose model {}: {e}", model_path.display()))?;
+            Ok(Box::new(detector))
+        }
+        #[cfg(not(feature = "onnx-dynamic"))]
+        {
+            let _ = (&self.data_dir, opts);
+            Err("ONNX PoseDetector runtime is not enabled in this build; enable feature 'onnx-dynamic' or inject a PoseDetectorFactory".to_string())
+        }
     }
 }
 
@@ -697,7 +797,7 @@ impl JobScheduler {
             inner: SchedulerInner {
                 repo,
                 secrets,
-                data_dir,
+                data_dir: data_dir.clone(),
                 catalog,
                 ffmpeg_bin: PathBuf::from("ffmpeg"),
                 ffprobe_bin: PathBuf::from("ffprobe"),
@@ -706,7 +806,7 @@ impl JobScheduler {
                 tx,
                 jobs: Arc::new(Mutex::new(HashMap::new())),
                 session_locks,
-                detector_factory: Arc::new(DefaultPoseDetectorFactory),
+                detector_factory: Arc::new(DefaultPoseDetectorFactory { data_dir }),
                 coach_factory: Arc::new(DefaultCoachProviderFactory),
                 media_pipeline: Arc::new(DefaultMediaPipeline),
             },
@@ -2746,6 +2846,107 @@ mod tests {
         assert_eq!(
             resolve_max_keyframes(None, &[], Some("ollama")),
             MAX_KEYFRAMES_TOTAL
+        );
+    }
+
+    #[test]
+    fn resolve_pose_model_path_rejects_traversal_and_finds_safe_models() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let models_dir = dir.path().join("models");
+        let pose_dir = models_dir.join("pose");
+        std::fs::create_dir_all(&pose_dir).expect("create pose dir");
+
+        for bad in ["../evil", "pose/../evil", "a/b", r"a\b", ".hidden"] {
+            assert!(
+                resolve_pose_model_path(dir.path(), Some(bad)).is_err(),
+                "expected rejection for '{bad}'"
+            );
+        }
+
+        let missing_err = resolve_pose_model_path(dir.path(), None)
+            .expect_err("missing default model must error");
+        assert!(missing_err.contains("yolo26n-pose"), "got: {missing_err}");
+
+        let pose_model = pose_dir.join("yolo26n-pose.onnx");
+        std::fs::write(&pose_model, b"fake").expect("write pose model");
+        let (id, found) = resolve_pose_model_path(dir.path(), None).expect("find models/pose/");
+        assert_eq!(id, "yolo26n-pose");
+        assert_eq!(found, pose_model);
+
+        let direct_model = models_dir.join("yolo26n-pose.onnx");
+        std::fs::write(&direct_model, b"fake").expect("write direct model");
+        let (_, found_direct) =
+            resolve_pose_model_path(dir.path(), Some("yolo26n-pose")).expect("find models/");
+        assert_eq!(found_direct, direct_model);
+
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("outside.onnx");
+            std::fs::write(&target, b"outside").expect("write outside");
+            let sym = models_dir.join("sym-model.onnx");
+            std::os::unix::fs::symlink(&target, &sym).expect("create symlink");
+            assert!(
+                resolve_pose_model_path(dir.path(), Some("sym-model")).is_err(),
+                "symlink model must be rejected"
+            );
+        }
+    }
+
+    #[cfg(feature = "onnx-dynamic")]
+    #[test]
+    fn default_pose_detector_factory_rejects_traversal_and_missing_model() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let factory = DefaultPoseDetectorFactory {
+            data_dir: dir.path().to_path_buf(),
+        };
+        let session = SessionRow {
+            id: "s1".to_string(),
+            tenant_id: "local".to_string(),
+            owner_user_id: None,
+            video_path: "v.mp4".to_string(),
+            proxy_path: None,
+            video_hash: None,
+            recorded_date: "2026-12-28".to_string(),
+            date_source: boxing_domain::DateSource::Filename,
+            duration_ms: 1000,
+            fps: 60.0,
+            width: 1920,
+            height: 1080,
+            red_profile_id: None,
+            blue_profile_id: None,
+            red_display_name: "홍프로".to_string(),
+            blue_display_name: "청프로".to_string(),
+            primary_corner: None,
+            ring_preset_id: None,
+            calibration_json: None,
+            pose_cache_path: None,
+            pose_model_id: None,
+            status: "created".to_string(),
+            created_at: "2026-12-28T00:00:00Z".to_string(),
+        };
+
+        let traversal_err = factory
+            .create(
+                &session,
+                &AnalyzeOptions {
+                    pose_model_id: Some("../evil".to_string()),
+                    ..Default::default()
+                },
+            )
+            .err()
+            .expect("traversal must fail");
+        assert!(
+            traversal_err.contains("Invalid pose_model_id"),
+            "got: {traversal_err}"
+        );
+
+        let missing_err = factory
+            .create(&session, &AnalyzeOptions::default())
+            .err()
+            .expect("missing model must fail");
+        assert!(
+            missing_err.contains("not found under"),
+            "got: {missing_err}"
         );
     }
 }
