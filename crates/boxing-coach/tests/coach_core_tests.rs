@@ -429,7 +429,7 @@ fn rule_coach_produces_valid_both_corners() {
 }
 
 #[test]
-fn seed_catalog_parses_with_six_unverified_archetypes() {
+fn seed_catalog_parses_with_six_verified_archetypes() {
     let catalog = RoleModelCatalog::from_json_str(SEED_CATALOG_JSON)
         .expect("seed catalog JSON must parse cleanly");
     let ids = catalog.valid_ids();
@@ -445,8 +445,32 @@ fn seed_catalog_parses_with_six_unverified_archetypes() {
         assert!(ids.contains(expected), "missing seed archetype {expected}");
     }
     for entry in catalog.entries() {
-        assert!(entry.youtube_video_id.is_empty());
-        assert!(!entry.embed_allowed);
+        assert_eq!(
+            entry.youtube_video_id.len(),
+            11,
+            "entry {} must have an 11-char YouTube ID, got {:?}",
+            entry.id,
+            entry.youtube_video_id
+        );
+        assert!(
+            entry
+                .youtube_video_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+            "entry {} has invalid YouTube ID characters: {:?}",
+            entry.id,
+            entry.youtube_video_id
+        );
+        assert!(
+            entry.embed_allowed,
+            "entry {} should be marked embed_allowed=true after oEmbed verification",
+            entry.id
+        );
+        assert!(
+            !entry.boxer_name.contains("검증 대기") && !entry.title.contains("검증 대기"),
+            "entry {} still contains placeholder copy",
+            entry.id
+        );
     }
 
     let matched = catalog.match_tags(&["guard_drop".to_string()], 2);

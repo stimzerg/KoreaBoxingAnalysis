@@ -45,7 +45,7 @@ def validate_http_url(raw_url: str) -> str:
 
 
 def is_valid_youtube_id(video_id: str) -> bool:
-    return bool(VIDEO_ID_RE.match(video_id))
+    return bool(VIDEO_ID_RE.fullmatch(video_id))
 
 
 def check_oembed(
@@ -67,8 +67,13 @@ def check_oembed(
             status = getattr(resp, "status", 200)
             if status != 200:
                 return False, None, f"HTTP {status}"
-            body = resp.read().decode("utf-8", errors="replace")
+            raw = resp.read(1_048_576 + 1)
+            if len(raw) > 1_048_576:
+                return False, None, "oEmbed response exceeded 1 MiB limit"
+            body = raw.decode("utf-8", errors="replace")
             data = json.loads(body)
+            if not isinstance(data, dict):
+                return False, None, "oEmbed response JSON is not an object"
             title = data.get("title") if isinstance(data.get("title"), str) else None
             return True, title, "oEmbed ok"
     except urllib.error.HTTPError as exc:
@@ -128,7 +133,7 @@ def verify_catalog(
         item = dict(entry)
         entry_id = str(item.get("id", "")).strip()
         candidate_id = candidates.get(entry_id)
-        video_id = (candidate_id if candidate_id is not None else str(item.get("youtube_video_id", ""))).strip()
+        video_id = (candidate_id if candidate_id is not None else str(item.get("youtube_video_id") or "")).strip()
 
         if not video_id:
             item["youtube_video_id"] = ""
