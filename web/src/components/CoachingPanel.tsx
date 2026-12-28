@@ -4,6 +4,7 @@ import type {
   CoachingReportRow,
   Corner,
   CornerCoachingReport,
+  DrillPrescription,
   EvidencedPoint,
   KeyEvent,
   MissionRow,
@@ -26,6 +27,7 @@ export interface CoachingPanelProps {
   blueDisplayName: string;
   roleModels: RoleModelEntry[];
   onJumpToScene: (targetMs: number, playbackRate: number) => void;
+  onStartDrillTimer?: (drills: DrillPrescription[], contextLabel?: string) => void;
 }
 
 interface ClipFeedback {
@@ -135,6 +137,7 @@ export function CoachingPanel({
   blueDisplayName,
   roleModels,
   onJumpToScene,
+  onStartDrillTimer,
 }: CoachingPanelProps) {
   const [activeCorner, setActiveCorner] = useState<Corner>("Red");
   const [clipStates, setClipStates] = useState<Record<string, ClipFeedback>>({});
@@ -323,7 +326,23 @@ export function CoachingPanel({
 
             {cornerReport.drills.length > 0 ? (
               <div className="coaching-section">
-                <h3>추천 드릴</h3>
+                <div className="coaching-section-head">
+                  <h3 style={{ margin: 0 }}>추천 드릴</h3>
+                  {onStartDrillTimer ? (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() =>
+                        onStartDrillTimer(
+                          cornerReport.drills,
+                          activeCorner === "Red" ? redDisplayName : blueDisplayName,
+                        )
+                      }
+                    >
+                      전체 드릴 루틴 시작
+                    </button>
+                  ) : null}
+                </div>
                 <div className="drills-grid">
                   {cornerReport.drills.map((d, idx) => (
                     <div key={`d-${idx}`} className="drill-card">
@@ -331,6 +350,20 @@ export function CoachingPanel({
                       <h4>{d.name_ko}</h4>
                       <div className="drill-meta">{d.sets_rounds}</div>
                       <p className="muted-text">{d.focus_ko}</p>
+                      {onStartDrillTimer ? (
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          onClick={() =>
+                            onStartDrillTimer(
+                              [d],
+                              `${activeCorner === "Red" ? redDisplayName : blueDisplayName} · ${d.name_ko}`,
+                            )
+                          }
+                        >
+                          타이머로 훈련
+                        </button>
+                      ) : null}
                     </div>
                   ))}
                 </div>

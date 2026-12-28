@@ -203,4 +203,35 @@ describe("CoachingPanel", () => {
     await user.click(screen.getByRole("button", { name: /장면 재생/ }));
     expect(onJumpToScene).toHaveBeenLastCalledWith(0, 0.5);
   });
+
+  it("invokes onStartDrillTimer for individual drill and full routine", async () => {
+    const user = userEvent.setup();
+    const onStartDrillTimer = vi.fn();
+
+    render(
+      <CoachingPanel
+        sessionId="sess-1"
+        activeReport={SAMPLE_REPORT}
+        keyEvents={SAMPLE_EVENTS}
+        missions={[]}
+        redDisplayName="홍프로"
+        blueDisplayName="청프로"
+        roleModels={SAMPLE_ROLE_MODELS}
+        onJumpToScene={vi.fn()}
+        onStartDrillTimer={onStartDrillTimer}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "타이머로 훈련" }));
+    expect(onStartDrillTimer).toHaveBeenCalledWith(
+      [SAMPLE_REPORT.report.red.drills[0]],
+      expect.stringContaining("홍프로"),
+    );
+
+    await user.click(screen.getByRole("button", { name: "전체 드릴 루틴 시작" }));
+    expect(onStartDrillTimer).toHaveBeenLastCalledWith(
+      SAMPLE_REPORT.report.red.drills,
+      "홍프로",
+    );
+  });
 });

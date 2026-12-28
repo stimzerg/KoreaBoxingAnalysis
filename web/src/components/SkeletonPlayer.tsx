@@ -38,7 +38,7 @@ const KPT_CONF_THRESHOLD = 0.25;
 const TRAIL_WINDOW_MS = 300;
 const TRAIL_MAX_FRAMES = 6;
 
-const CORNER_COLORS: Record<Corner, string> = {
+export const CORNER_COLORS: Record<Corner, string> = {
   Red: "#ef4444",
   Blue: "#3b82f6",
 };
@@ -126,7 +126,7 @@ function findNearestIndex(frames: PoseFrame[], ptsMs: number): number {
   return lo;
 }
 
-function drawSkeletonOverlay(
+export function drawSkeletonOverlay(
   canvas: HTMLCanvasElement,
   activeFrame: PoseFrame | null,
   allFrames: PoseFrame[],

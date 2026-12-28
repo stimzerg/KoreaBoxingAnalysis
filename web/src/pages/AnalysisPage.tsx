@@ -19,6 +19,7 @@ import {
   SkeletonPlayer,
 } from "../components/SkeletonPlayer";
 import type {
+  DrillPrescription,
   PoseFrame,
   RecomputeResponse,
   RingCalibration,
@@ -31,12 +32,16 @@ export interface AnalysisPageProps {
   sessionId: string;
   onBackToCalendar?: () => void;
   onNavigateSettings?: () => void;
+  onCompareWithSession?: (sessionId: string) => void;
+  onStartDrillTimer?: (drills: DrillPrescription[], contextLabel?: string) => void;
 }
 
 export function AnalysisPage({
   sessionId,
   onBackToCalendar,
   onNavigateSettings,
+  onCompareWithSession,
+  onStartDrillTimer,
 }: AnalysisPageProps) {
   const loadSeqRef = useRef(0);
   const mountedRef = useRef(true);
@@ -242,6 +247,15 @@ export function AnalysisPage({
               캘린더
             </button>
           ) : null}
+          {onCompareWithSession ? (
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => onCompareWithSession(sessionId)}
+            >
+              Before/After 비교
+            </button>
+          ) : null}
           {onNavigateSettings ? (
             <button type="button" className="btn btn-secondary btn-sm" onClick={onNavigateSettings}>
               AI·런타임 설정
@@ -326,6 +340,7 @@ export function AnalysisPage({
         blueDisplayName={session.blue_display_name}
         roleModels={roleModels}
         onJumpToScene={handleJumpToScene}
+        onStartDrillTimer={onStartDrillTimer}
       />
     </div>
   );

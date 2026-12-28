@@ -11,6 +11,7 @@ export interface CalendarPageProps {
   initialMonth?: string;
   onOpenSession: (sessionId: string) => void;
   onNavigateUpload?: () => void;
+  onNavigateCompare?: (opts?: { beforeId?: string; afterId?: string }) => void;
   aiStatusLabel?: string;
 }
 
@@ -130,6 +131,7 @@ export function CalendarPage({
   initialMonth,
   onOpenSession,
   onNavigateUpload,
+  onNavigateCompare,
   aiStatusLabel = "Gemma 4 E4B (비전)",
 }: CalendarPageProps) {
   const [month, setMonth] = useState<string>(initialMonth ?? currentYearMonth());
@@ -320,6 +322,15 @@ export function CalendarPage({
           <span className="ai-status-badge" title="현재 활성 AI 코칭 엔진">
             [AI: {aiStatusLabel}]
           </span>
+          {onNavigateCompare ? (
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => onNavigateCompare()}
+            >
+              Before/After 비교
+            </button>
+          ) : null}
           {onNavigateUpload ? (
             <button
               type="button"

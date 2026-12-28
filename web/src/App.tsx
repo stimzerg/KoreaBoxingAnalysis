@@ -1,19 +1,37 @@
 import { useCallback, useEffect, useState } from "react";
 import { listAiProviders } from "./api/client";
-import { CalendarPage } from "./pages/CalendarPage";
-import { UploadCalibratePage } from "./pages/UploadCalibratePage";
+import {
+  drillPrescriptionToConfig,
+  type DrillConfig,
+} from "./components/drillTimerEngine";
 import { AnalysisPage } from "./pages/AnalysisPage";
+import { CalendarPage } from "./pages/CalendarPage";
+import { ComparePage } from "./pages/ComparePage";
+import { DrillTimerPage } from "./pages/DrillTimerPage";
 import { SettingsPage } from "./pages/SettingsPage";
+import { UploadCalibratePage } from "./pages/UploadCalibratePage";
+import type { DrillPrescription } from "./types/api";
 
 type RouteState =
   | { view: "calendar" }
   | { view: "upload" }
   | { view: "analysis"; sessionId: string }
+  | { view: "compare"; beforeId?: string; afterId?: string }
+  | { view: "timer" }
   | { view: "settings" };
 
-function parseLocation(pathname: string): RouteState {
+function parseLocation(pathname: string, search = ""): RouteState {
   if (pathname.startsWith("/upload")) {
     return { view: "upload" };
+  }
+  if (pathname.startsWith("/compare")) {
+    const sp = new URLSearchParams(search);
+    const beforeId = sp.get("before")?.trim() || undefined;
+    const afterId = sp.get("after")?.trim() || undefined;
+    return { view: "compare", beforeId, afterId };
+  }
+  if (pathname.startsWith("/timer")) {
+    return { view: "timer" };
   }
   if (pathname.startsWith("/settings")) {
     return { view: "settings" };
@@ -37,6 +55,15 @@ function routeToPath(route: RouteState): string {
       return "/upload";
     case "analysis":
       return `/sessions/${encodeURIComponent(route.sessionId)}`;
+    case "compare": {
+      const sp = new URLSearchParams();
+      if (route.beforeId) sp.set("before", route.beforeId);
+      if (route.afterId) sp.set("after", route.afterId);
+      const qs = sp.toString();
+      return qs ? `/compare?${qs}` : "/compare";
+    }
+    case "timer":
+      return "/timer";
     case "settings":
       return "/settings";
   }
@@ -61,14 +88,17 @@ function formatAiBadge(
 
 export function App() {
   const [route, setRoute] = useState<RouteState>(() =>
-    parseLocation(window.location.pathname),
+    parseLocation(window.location.pathname, window.location.search),
   );
   const [aiStatusLabel, setAiStatusLabel] = useState<string>("Gemma 4 E4B (비전)");
+  const [timerQueue, setTimerQueue] = useState<DrillConfig[] | undefined>(undefined);
+  const [timerContextLabel, setTimerContextLabel] = useState<string | undefined>(undefined);
 
   const navigate = useCallback((next: RouteState) => {
     setRoute(next);
     const targetPath = routeToPath(next);
-    if (window.location.pathname !== targetPath) {
+    const currentPath = `${window.location.pathname}${window.location.search}`;
+    if (currentPath !== targetPath) {
       window.history.pushState({}, "", targetPath);
     }
   }, []);
@@ -85,7 +115,7 @@ export function App() {
 
   useEffect(() => {
     const handlePop = () => {
-      setRoute(parseLocation(window.location.pathname));
+      setRoute(parseLocation(window.location.pathname, window.location.search));
     };
     window.addEventListener("popstate", handlePop);
     return () => window.removeEventListener("popstate", handlePop);
@@ -98,6 +128,24 @@ export function App() {
   const openSession = useCallback(
     (sessionId: string) => {
       navigate({ view: "analysis", sessionId });
+    },
+    [navigate],
+  );
+
+  const openCompare = useCallback(
+    (opts?: { beforeId?: string; afterId?: string }) => {
+      navigate({ view: "compare", beforeId: opts?.beforeId, afterId: opts?.afterId });
+    },
+    [navigate],
+  );
+
+  const handleStartDrillTimer = useCallback(
+    (drills: DrillPrescription[], contextLabel?: string) => {
+      if (drills.length > 0) {
+        setTimerQueue(drills.map((d, idx) => drillPrescriptionToConfig(d, idx)));
+        setTimerContextLabel(contextLabel);
+      }
+      navigate({ view: "timer" });
     },
     [navigate],
   );
@@ -142,6 +190,20 @@ export function App() {
           </button>
           <button
             type="button"
+            className={`nav-tab ${route.view === "compare" ? "is-active" : ""}`}
+            onClick={() => openCompare()}
+          >
+            Before/After 비교
+          </button>
+          <button
+            type="button"
+            className={`nav-tab ${route.view === "timer" ? "is-active" : ""}`}
+            onClick={() => navigate({ view: "timer" })}
+          >
+            드릴 타이머
+          </button>
+          <button
+            type="button"
             className={`nav-tab ${route.view === "settings" ? "is-active" : ""}`}
             onClick={() => navigate({ view: "settings" })}
           >
@@ -159,6 +221,7 @@ export function App() {
           <CalendarPage
             onOpenSession={openSession}
             onNavigateUpload={() => navigate({ view: "upload" })}
+            onNavigateCompare={openCompare}
             aiStatusLabel={aiStatusLabel}
           />
         ) : route.view === "upload" ? (
@@ -169,6 +232,21 @@ export function App() {
             sessionId={route.sessionId}
             onBackToCalendar={() => navigate({ view: "calendar" })}
             onNavigateSettings={() => navigate({ view: "settings" })}
+            onCompareWithSession={(sid) => openCompare({ afterId: sid })}
+            onStartDrillTimer={handleStartDrillTimer}
+          />
+        ) : route.view === "compare" ? (
+          <ComparePage
+            initialBeforeId={route.beforeId}
+            initialAfterId={route.afterId}
+            onOpenSession={openSession}
+            onBackToCalendar={() => navigate({ view: "calendar" })}
+          />
+        ) : route.view === "timer" ? (
+          <DrillTimerPage
+            initialQueue={timerQueue}
+            contextLabel={timerContextLabel}
+            onBackToCalendar={() => navigate({ view: "calendar" })}
           />
         ) : (
           <SettingsPage
