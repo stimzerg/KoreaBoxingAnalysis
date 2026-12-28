@@ -1,0 +1,180 @@
+name: CI & Windows Portable Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-ci:
+    name: Linux CI (Web + Rust + ONNX Feature)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Test, typecheck, and build web UI
+        run: |
+          pnpm --dir web install --frozen-lockfile
+          pnpm --dir web test -- --run
+          pnpm --dir web exec tsc --noEmit
+          pnpm --dir web build
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check Python helper scripts syntax
+        run: python3 -m py_compile tools/export_onnx.py tools/verify_youtube_catalog.py
+
+      - name: Verify no OpenSSL dependency in Cargo.lock
+        run: |
+          if grep -E '^name = "(openssl|openssl-sys|native-tls)' Cargo.lock; then
+            echo "Unexpected OpenSSL/native-tls dependency found in Cargo.lock"
+            exit 1
+          fi
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+
+      - name: Run boxing-server tests with onnx-dynamic
+        run: cargo test -p boxing-server --features onnx-dynamic
+
+      - name: Run clippy (workspace + boxing-app onnx-dynamic)
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p boxing-app --all-targets --features onnx-dynamic -- -D warnings
+
+  windows-portable:
+    name: Windows Portable EXE (x86_64-pc-windows-msvc)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install and build web UI
+        run: |
+          pnpm --dir web install --frozen-lockfile
+          pnpm --dir web build
+
+      - name: Run Windows clippy
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p boxing-app --all-targets --features "onnx-dynamic,cuda,directml" -- -D warnings
+
+      - name: Run Windows workspace tests
+        run: cargo test --workspace
+
+      - name: Run Windows ONNX/CUDA/DirectML feature tests
+        run: |
+          cargo test -p boxing-vision --features "onnx-dynamic,cuda,directml"
+          cargo test -p boxing-server --features "onnx-dynamic,cuda,directml"
+          cargo test -p boxing-app --features "onnx-dynamic,cuda,directml"
+
+      - name: Build portable Windows executable (<= 40 MB)
+        shell: pwsh
+        run: ./scripts/build-windows-portable.ps1 -Target x86_64-pc-windows-msvc -OutDir dist
+
+      - name: Write SHA-256 file and smoke-test executable
+        shell: pwsh
+        run: |
+          $exe = "dist/KoreaBoxingAnalysis.exe"
+          $item = Get-Item $exe
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $exe).Hash.ToLowerInvariant()
+          "$hash  KoreaBoxingAnalysis.exe" | Set-Content -Encoding ascii "dist/KoreaBoxingAnalysis.exe.sha256"
+          Write-Host "Verified size bytes: $($item.Length)"
+          Write-Host "Verified SHA-256   : $hash"
+
+          & $exe --help
+          if ($LASTEXITCODE -ne 0) {
+            throw "Expected --help to exit 0, got $LASTEXITCODE"
+          }
+
+          & $exe --mode server
+          if ($LASTEXITCODE -eq 0) {
+            throw "Expected --mode server to fail with non-zero exit code in Phase 1"
+          }
+          Write-Host "--mode server rejected as expected (exit code $LASTEXITCODE)"
+          $global:LASTEXITCODE = 0
+
+      - name: Upload Windows portable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: KoreaBoxingAnalysis-win-x64-portable
+          path: |
+            dist/KoreaBoxingAnalysis.exe
+            dist/KoreaBoxingAnalysis.exe.sha256
+          retention-days: 30
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux-ci, windows-portable]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Windows portable artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: KoreaBoxingAnalysis-win-x64-portable
+          path: release-assets
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            release-assets/KoreaBoxingAnalysis.exe \
+            release-assets/KoreaBoxingAnalysis.exe.sha256 \
+            --generate-notes \
+            --title "KoreaBoxingAnalysis $GITHUB_REF_NAME"
