@@ -12,6 +12,7 @@ import {
   ApiClientError,
   createRingPreset,
   createSession,
+  downloadRuntimeArtifact,
   getRuntimeStatus,
   listRingPresets,
   patchRingPresetById,
@@ -19,7 +20,11 @@ import {
   uploadSessionVideo,
 } from "../api/client";
 import { JobProgressBar } from "../components/JobProgressBar";
-import { DATE_SOURCE_LABELS, formatDurationMs } from "../components/labels";
+import { DATE_SOURCE_LABELS, formatBytes, formatDurationMs } from "../components/labels";
+import {
+  getArtifactFriendlyLabel,
+  getMissingEssentialArtifactIds,
+} from "../components/runtimeSetup";
 import {
   DEFAULT_BLUE_NAME,
   DEFAULT_RED_NAME,
@@ -34,12 +39,12 @@ import {
 
 export const POSE_MODEL_STORAGE_KEY = "kba_default_pose_model_id";
 export const POSE_MODEL_OPTIONS: ReadonlyArray<{ id: string; label: string }> = [
-  { id: "", label: "기본값 (yolo26n-pose · 개인용 AGPL-3.0)" },
+  { id: "", label: "자동 선택 (기본: yolo11n-pose · 원클릭 설치)" },
+  { id: "yolo11n-pose", label: "yolo11n-pose (기본 원클릭 설치 · AGPL-3.0)" },
   { id: "yolo26n-pose", label: "yolo26n-pose (경량 CPU · AGPL-3.0)" },
   { id: "yolo26s-pose", label: "yolo26s-pose (균형 · AGPL-3.0)" },
   { id: "yolo26m-pose", label: "yolo26m-pose (고정밀 GPU · AGPL-3.0)" },
-  { id: "yolo11n-pose", label: "yolo11n-pose (레거시 NMS · AGPL-3.0)" },
-  { id: "rtmpose-m", label: "rtmpose-m (상업용 Apache-2.0 · RTMDet 동반 필요)" },
+  { id: "rtmpose-m", label: "rtmpose-m (상업용 Apache-2.0 · 원클릭 설치 지원)" },
 ];
 
 export interface UploadCalibratePageProps {
@@ -203,6 +208,9 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
     null,
   );
   const [runtimeStatus, setRuntimeStatus] = useState<RuntimeStatusResponse | null>(null);
+  const [autoSetupBusy, setAutoSetupBusy] = useState(false);
+  const [autoSetupJobs, setAutoSetupJobs] = useState<Record<string, string>>({});
+  const [autoSetupTargets, setAutoSetupTargets] = useState<string[]>([]);
   const [selectedPoseModelId, setSelectedPoseModelId] = useState<string>(() => {
     try {
       return window.localStorage.getItem(POSE_MODEL_STORAGE_KEY) ?? "";
@@ -214,8 +222,10 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
   const svgRef = useRef<SVGSVGElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const activePreviewUrlRef = useRef<string | null>(null);
+  const isMountedRef = useRef(true);
 
   useEffect(() => {
+    isMountedRef.current = true;
     let active = true;
     listRingPresets()
       .then((list) => {
@@ -235,6 +245,7 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
       });
     return () => {
       active = false;
+      isMountedRef.current = false;
     };
   }, []);
 
@@ -438,16 +449,15 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
     }
   };
 
-  const handleAnalyze = async () => {
-    if (!registeredSession) return;
+  const startAnalyzeNow = async (sessionId: string) => {
     setBusy(true);
     setError(null);
     try {
       const res = selectedPoseModelId
-        ? await analyzeSession(registeredSession.id, {
+        ? await analyzeSession(sessionId, {
             pose_model_id: selectedPoseModelId,
           })
-        : await analyzeSession(registeredSession.id);
+        : await analyzeSession(sessionId);
       setActiveJob({ jobId: res.job_id, stage: res.stage });
     } catch (err) {
       if (err instanceof ApiClientError) {
@@ -458,6 +468,106 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
     } finally {
       setBusy(false);
     }
+  };
+
+  const installEssentials = async (
+    artifactIds: string[],
+    opts?: { thenAnalyzeSessionId?: string },
+  ) => {
+    const targets = Array.from(new Set(artifactIds));
+    if (targets.length === 0) return;
+    setAutoSetupTargets(targets);
+    setAutoSetupBusy(true);
+    setError(null);
+    setNotice(
+      opts?.thenAnalyzeSessionId
+        ? "분석에 필요한 필수 구성을 자동 다운로드·설치 중입니다… 완료되면 분석이 자동으로 시작됩니다."
+        : "필수 분석 구성을 자동 다운로드·설치 중입니다…",
+    );
+
+    try {
+      for (const id of targets) {
+        try {
+          const res = await downloadRuntimeArtifact(id);
+          if (!isMountedRef.current) return;
+          setAutoSetupJobs((prev) => ({ ...prev, [id]: res.job_id }));
+        } catch (err) {
+          if (
+            err instanceof ApiClientError &&
+            (err.status === 409 || err.code === "DOWNLOAD_IN_PROGRESS")
+          ) {
+            continue;
+          }
+          throw err;
+        }
+      }
+
+      const maxPolls = 900;
+      for (let i = 0; i < maxPolls; i++) {
+        if (!isMountedRef.current) return;
+        const rt = await getRuntimeStatus();
+        if (!isMountedRef.current) return;
+        if (rt && Array.isArray(rt.artifacts)) {
+          setRuntimeStatus(rt);
+          const failedArt = targets
+            .map((id) => rt.artifacts.find((a) => a.id === id))
+            .find((a) => a && (a.state === "error" || a.state === "quarantined"));
+          if (failedArt) {
+            setError(
+              `자동 설치 실패 (${getArtifactFriendlyLabel(failedArt.id)}): ${failedArt.last_error ?? failedArt.state}`,
+            );
+            setNotice(null);
+            return;
+          }
+          const activeFromServer: Record<string, string> = {};
+          for (const id of targets) {
+            const found = rt.artifacts.find((a) => a.id === id);
+            if (found?.active_job_id) {
+              activeFromServer[id] = found.active_job_id;
+            }
+          }
+          if (Object.keys(activeFromServer).length > 0) {
+            setAutoSetupJobs((prev) => ({ ...activeFromServer, ...prev }));
+          }
+          const allInstalled = targets.every((id) =>
+            rt.artifacts.some((a) => a.id === id && a.installed),
+          );
+          if (allInstalled) {
+            setNotice("필수 구성 자동 설치가 완료되었습니다.");
+            setAutoSetupTargets([]);
+            if (opts?.thenAnalyzeSessionId) {
+              await startAnalyzeNow(opts.thenAnalyzeSessionId);
+            }
+            return;
+          }
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, 800));
+      }
+      setError("자동 설치 대기 시간이 초과되었습니다. 'AI·런타임 설정'에서 진행 상태를 확인해 주세요.");
+    } catch (err) {
+      if (isMountedRef.current) {
+        setError(
+          err instanceof ApiClientError
+            ? `자동 설치 실패 (${err.code}): ${err.message}`
+            : "필수 구성 자동 설치 중 오류가 발생했습니다.",
+        );
+        setNotice(null);
+      }
+    } finally {
+      if (isMountedRef.current) {
+        setAutoSetupBusy(false);
+      }
+    }
+  };
+
+  const handleAnalyze = async () => {
+    if (!registeredSession) return;
+    const missing = getMissingEssentialArtifactIds(runtimeStatus, selectedPoseModelId);
+    if (missing.length > 0) {
+      await installEssentials(missing, { thenAnalyzeSessionId: registeredSession.id });
+      return;
+    }
+    await startAnalyzeNow(registeredSession.id);
   };
 
   const handleSelectPreset = (presetId: string) => {
@@ -652,6 +762,14 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
     .map((p) => `${p.x * svgW},${p.y * svgH}`)
     .join(" ");
 
+  const missingEssentialIds = getMissingEssentialArtifactIds(
+    runtimeStatus,
+    selectedPoseModelId,
+  );
+  const setupCardIds = autoSetupBusy && autoSetupTargets.length > 0
+    ? autoSetupTargets
+    : missingEssentialIds;
+
   return (
     <div className="page-container">
       <header className="page-header">
@@ -665,6 +783,84 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
 
       {notice ? <div className="notice-banner">{notice}</div> : null}
       {error ? <div className="error-banner">{error}</div> : null}
+
+      {setupCardIds.length > 0 ? (
+        <section
+          className="panel-card"
+          aria-label="필수 분석 구성 자동 준비"
+          data-testid="auto-setup-card"
+          style={{ marginBottom: "1rem", borderColor: "rgba(59, 130, 246, 0.45)" }}
+        >
+          <div className="settings-card-head">
+            <div>
+              <h2 className="panel-title" style={{ marginBottom: "0.2rem" }}>
+                필수 분석 구성 자동 준비
+              </h2>
+              <p className="muted-text" style={{ margin: 0 }}>
+                수동 설치가 필요 없습니다. 아래 버튼을 누르거나 곧바로 &lsquo;분석 시작&rsquo;을 누르면
+                누락된 구성을 SHA-256 검증과 함께 자동 다운로드·설치합니다.
+              </p>
+            </div>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              data-testid="auto-setup-essentials-btn"
+              disabled={autoSetupBusy}
+              onClick={() => void installEssentials(missingEssentialIds)}
+            >
+              {autoSetupBusy ? "자동 설치 중…" : "필수 구성 원클릭 자동 설치"}
+            </button>
+          </div>
+          <div style={{ display: "grid", gap: "0.5rem", marginTop: "0.75rem" }}>
+            {setupCardIds.map((id) => {
+              const art = runtimeStatus?.artifacts.find((a) => a.id === id);
+              const jobId = autoSetupJobs[id] ?? art?.active_job_id ?? null;
+              return (
+                <div
+                  key={id}
+                  style={{
+                    padding: "0.55rem 0.75rem",
+                    borderRadius: "8px",
+                    background: "rgba(15, 23, 42, 0.65)",
+                    border: "1px solid rgba(148, 163, 184, 0.18)",
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: "0.5rem",
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <span>
+                      <strong>{getArtifactFriendlyLabel(id)}</strong>{" "}
+                      <code className="muted-text">{id}</code>
+                    </span>
+                    <span className="muted-text">
+                      {art?.installed
+                        ? "설치 완료"
+                        : art && art.size_bytes > 0
+                          ? formatBytes(art.size_bytes)
+                          : "대기 중"}
+                    </span>
+                  </div>
+                  {jobId ? (
+                    <div style={{ marginTop: "0.4rem" }}>
+                      <JobProgressBar
+                        jobId={jobId}
+                        allowCancel={false}
+                        variant="download"
+                      />
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      ) : null}
 
       <div className="upload-layout">
         <section className="panel-card" aria-label="영상 등록">
@@ -941,7 +1137,7 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
                 {selectedPoseModelId === "rtmpose-m" ? (
                   <p className="pose-model-hint">
                     Apache-2.0 상업용 포즈 파이프라인: <code>models/pose/rtmdet-m-person.onnx</code>{" "}
-                    (또는 <code>yolox-s-person.onnx</code>) 동반 사람 검출 모델이 필요합니다.
+                    (또는 <code>yolox-s-person.onnx</code> · 원클릭 자동 설치 지원) 동반 사람 검출 모델이 필요합니다.
                   </p>
                 ) : null}
               </div>
@@ -950,9 +1146,9 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
                   type="button"
                   className="btn btn-primary"
                   onClick={handleAnalyze}
-                  disabled={busy}
+                  disabled={busy || autoSetupBusy}
                 >
-                  분석 시작
+                  {autoSetupBusy ? "필수 구성 설치 후 자동 분석…" : "분석 시작"}
                 </button>
                 {onOpenSession ? (
                   <button

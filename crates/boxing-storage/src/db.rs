@@ -463,6 +463,35 @@ impl StorageRepo {
         Ok(())
     }
 
+    pub async fn update_session_media_meta(
+        &self,
+        session_id: &str,
+        duration_ms: u64,
+        fps: f32,
+        width: u32,
+        height: u32,
+    ) -> Result<()> {
+        let res = sqlx::query(
+            r#"
+            UPDATE sparring_sessions
+            SET duration_ms = ?, fps = ?, width = ?, height = ?
+            WHERE id = ?
+            "#,
+        )
+        .bind(duration_ms as i64)
+        .bind(fps as f64)
+        .bind(width as i64)
+        .bind(height as i64)
+        .bind(session_id)
+        .execute(&self.pool)
+        .await?;
+
+        if res.rows_affected() == 0 {
+            return Err(StorageError::NotFound(format!("session {session_id}")));
+        }
+        Ok(())
+    }
+
     pub async fn upsert_ring_preset(&self, preset: &NewRingPreset) -> Result<RingPresetRow> {
         let corners_json = serde_json::to_string(&preset.calibration.corners)
             .map_err(|e| StorageError::Serialize(format!("encode ring corners: {e}")))?;

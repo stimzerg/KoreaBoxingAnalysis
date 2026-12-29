@@ -189,6 +189,8 @@ async fn resume_download_appends_part_and_verifies_sha256() {
         license_note: "Apache-2.0".to_string(),
         status: Some("pinned".to_string()),
         notes: None,
+        archive_extract: Vec::new(),
+        extract_root_dlls_to: None,
     };
 
     let progress_calls = Arc::new(Mutex::new(Vec::<(u64, u64)>::new()));
@@ -243,6 +245,8 @@ async fn server_200_fallback_restarts_part_cleanly() {
         license_note: "Apache-2.0".to_string(),
         status: Some("pinned".to_string()),
         notes: None,
+        archive_extract: Vec::new(),
+        extract_root_dlls_to: None,
     };
 
     let client = reqwest::Client::new();
@@ -288,6 +292,8 @@ async fn server_206_mismatched_content_range_start_is_rejected() {
         license_note: "Apache-2.0".to_string(),
         status: Some("pinned".to_string()),
         notes: None,
+        archive_extract: Vec::new(),
+        extract_root_dlls_to: None,
     };
 
     let client = reqwest::Client::new();
@@ -329,6 +335,8 @@ async fn server_416_matching_total_verifies_existing_part() {
         license_note: "Apache-2.0".to_string(),
         status: Some("pinned".to_string()),
         notes: None,
+        archive_extract: Vec::new(),
+        extract_root_dlls_to: None,
     };
 
     let client = reqwest::Client::new();
@@ -363,6 +371,8 @@ async fn sha256_mismatch_quarantines_corrupted_file() {
         license_note: "Apache-2.0".to_string(),
         status: Some("pinned".to_string()),
         notes: None,
+        archive_extract: Vec::new(),
+        extract_root_dlls_to: None,
     };
 
     let client = reqwest::Client::new();
@@ -403,6 +413,8 @@ async fn rejects_unsafe_artifact_id_dest_path_and_url() {
         license_note: "Apache-2.0".to_string(),
         status: Some("pinned".to_string()),
         notes: None,
+        archive_extract: Vec::new(),
+        extract_root_dlls_to: None,
     };
 
     for bad_id in ["", "../evil", "a/b", "a\\b", ".hidden", "foo..bar", "bad id", "a\0b"] {
@@ -505,6 +517,8 @@ async fn routes_status_and_download_end_to_end_and_ws_progress() {
                 license_note: "Apache-2.0".to_string(),
                 status: Some("pinned".to_string()),
                 notes: None,
+                archive_extract: Vec::new(),
+                extract_root_dlls_to: None,
             },
             RuntimeArtifact {
                 id: "test-placeholder".to_string(),
@@ -517,6 +531,8 @@ async fn routes_status_and_download_end_to_end_and_ws_progress() {
                 license_note: "Apache-2.0".to_string(),
                 status: Some("placeholder".to_string()),
                 notes: Some("Unpinned template".to_string()),
+                archive_extract: Vec::new(),
+                extract_root_dlls_to: None,
             },
             RuntimeArtifact {
                 id: "test-manual".to_string(),
@@ -529,6 +545,8 @@ async fn routes_status_and_download_end_to_end_and_ws_progress() {
                 license_note: "OpenMDW-1.1".to_string(),
                 status: Some("manual_only".to_string()),
                 notes: Some("User-supplied binary".to_string()),
+                archive_extract: Vec::new(),
+                extract_root_dlls_to: None,
             },
         ],
     };
@@ -684,6 +702,34 @@ fn checked_in_manifest_is_valid_and_honest() {
                 "unpinned artifact {} must NOT fabricate a live upstream url",
                 art.id
             );
+        } else if st == "pinned" {
+            assert!(
+                art.url.starts_with("https://"),
+                "pinned artifact {} must use https:// URL, got {}",
+                art.id,
+                art.url
+            );
+            assert_eq!(
+                art.sha256.len(),
+                64,
+                "pinned artifact {} must have 64-hex sha256",
+                art.id
+            );
+            assert!(
+                art.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+                "pinned artifact {} sha256 must be hex",
+                art.id
+            );
+            assert!(
+                art.size_bytes > 0,
+                "pinned artifact {} must have positive size_bytes",
+                art.id
+            );
+            assert!(
+                art.is_downloadable(),
+                "pinned artifact {} must report is_downloadable() == true",
+                art.id
+            );
         }
     }
 
@@ -697,6 +743,7 @@ fn checked_in_manifest_is_valid_and_honest() {
         "yolo26m-pose",
         "yolo11n-pose",
         "rtmpose-m",
+        "yolox-s-person",
         "rtmdet-m-person",
         "llama-server-vulkan-cpu",
         "llama-server-cuda",
@@ -707,6 +754,31 @@ fn checked_in_manifest_is_valid_and_honest() {
         "dory2.0-4b",
     ] {
         assert!(ids.contains(required_id), "missing required manifest id: {required_id}");
+    }
+
+    for core_pinned_id in [
+        "ffmpeg-win-x64",
+        "onnxruntime-cpu",
+        "onnxruntime-directml",
+        "yolo11n-pose",
+        "rtmpose-m",
+        "yolox-s-person",
+        "llama-server-vulkan-cpu",
+        "gemma4-e4b",
+        "gemma4-e4b-mmproj",
+        "gemma4-12b",
+        "gemma4-12b-mmproj",
+    ] {
+        let art = parsed
+            .artifacts
+            .iter()
+            .find(|a| a.id == core_pinned_id)
+            .unwrap();
+        assert_eq!(
+            art.manifest_status(),
+            "pinned",
+            "expected core 1-click artifact '{core_pinned_id}' to be pinned"
+        );
     }
 
     let dory = parsed.artifacts.iter().find(|a| a.id == "dory2.0-4b").unwrap();
@@ -754,6 +826,8 @@ async fn concurrent_download_returns_409_conflict() {
             license_note: "Apache-2.0".to_string(),
             status: Some("pinned".to_string()),
             notes: None,
+            archive_extract: Vec::new(),
+            extract_root_dlls_to: None,
         }],
     };
 
@@ -824,6 +898,8 @@ async fn route_sha256_mismatch_updates_status_to_quarantined_and_emits_failed() 
             license_note: "Apache-2.0".to_string(),
             status: Some("pinned".to_string()),
             notes: None,
+            archive_extract: Vec::new(),
+            extract_root_dlls_to: None,
         }],
     };
 
@@ -902,6 +978,8 @@ async fn incomplete_download_preserves_part_file() {
         license_note: "Apache-2.0".to_string(),
         status: Some("pinned".to_string()),
         notes: None,
+        archive_extract: Vec::new(),
+        extract_root_dlls_to: None,
     };
 
     let client = default_http_client().expect("client");
@@ -941,6 +1019,8 @@ async fn overrun_download_quarantines_part_file() {
         license_note: "Apache-2.0".to_string(),
         status: Some("pinned".to_string()),
         notes: None,
+        archive_extract: Vec::new(),
+        extract_root_dlls_to: None,
     };
 
     let client = default_http_client().expect("client");
@@ -1010,6 +1090,8 @@ async fn server_416_mismatched_total_restarts_from_zero() {
         license_note: "Apache-2.0".to_string(),
         status: Some("pinned".to_string()),
         notes: None,
+        archive_extract: Vec::new(),
+        extract_root_dlls_to: None,
     };
 
     let client = default_http_client().expect("client");
@@ -1071,6 +1153,8 @@ async fn server_206_missing_or_malformed_content_range_rejected() {
             license_note: "Apache-2.0".to_string(),
             status: Some("pinned".to_string()),
             notes: None,
+            archive_extract: Vec::new(),
+            extract_root_dlls_to: None,
         };
 
         let err = download_with_resume_and_verify(&client, &artifact, tmp.path(), |_, _| {})
@@ -1124,6 +1208,8 @@ async fn redirect_policy_rejects_downgrade_non_http_credentials_and_excess_hops(
         license_note: "Apache-2.0".to_string(),
         status: Some("pinned".to_string()),
         notes: None,
+        archive_extract: Vec::new(),
+        extract_root_dlls_to: None,
     };
 
     let client = default_http_client().expect("default http client");
@@ -1154,6 +1240,8 @@ async fn rejects_parent_final_and_quarantine_symlinks() {
         license_note: "Apache-2.0".to_string(),
         status: Some("pinned".to_string()),
         notes: None,
+        archive_extract: Vec::new(),
+        extract_root_dlls_to: None,
     };
 
     // Parent directory symlink
@@ -1288,6 +1376,8 @@ async fn load_manifest_from_path_validates_prefix_duplicates_and_schema() {
             license_note: "Apache-2.0".to_string(),
             status: Some("pinned".to_string()),
             notes: None,
+            archive_extract: Vec::new(),
+            extract_root_dlls_to: None,
         }],
     };
     let (_d, state) = make_test_state(manifest).await;
@@ -1301,4 +1391,190 @@ async fn load_manifest_from_path_validates_prefix_duplicates_and_schema() {
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
     assert_eq!(err["code"], "INVALID_DEST_PATH");
+}
+
+fn build_test_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    use std::io::Write;
+    let cursor = std::io::Cursor::new(Vec::new());
+    let mut writer = zip::ZipWriter::new(cursor);
+    let opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    for (name, bytes) in entries {
+        writer.start_file(*name, opts).expect("start zip entry");
+        writer.write_all(bytes).expect("write zip entry");
+    }
+    writer.finish().expect("finish zip").into_inner()
+}
+
+#[tokio::test]
+async fn zip_archive_extracts_verified_entries_and_root_dlls_only() {
+    let zip_bytes = build_test_zip(&[
+        ("bin/app.exe", b"EXE-PAYLOAD"),
+        ("bin/helper.exe", b"HELPER-PAYLOAD"),
+        ("root.dll", b"ROOT-DLL-1"),
+        ("SECOND.DLL", b"ROOT-DLL-2"),
+        ("nested/skip.dll", b"SHOULD-SKIP"),
+        ("README.txt", b"IGNORE-ME"),
+    ]);
+    let sha = sha256_hex(&zip_bytes);
+    let (url, _seen, srv) = spawn_range_server(zip_bytes.clone(), true, None, false).await;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let artifact = RuntimeArtifact {
+        id: "test-zip-bundle".to_string(),
+        kind: "llm_runtime".to_string(),
+        version: "1.0.0".to_string(),
+        url,
+        sha256: sha,
+        size_bytes: zip_bytes.len() as u64,
+        dest_rel_path: "runtime/llama/app.exe".to_string(),
+        license_note: "MIT".to_string(),
+        status: Some("pinned".to_string()),
+        notes: None,
+        archive_extract: vec![
+            boxing_server::runtime_mgr::ArchiveExtractEntry {
+                archive_path: "bin/app.exe".to_string(),
+                dest_rel_path: "runtime/llama/app.exe".to_string(),
+            },
+            boxing_server::runtime_mgr::ArchiveExtractEntry {
+                archive_path: "bin/helper.exe".to_string(),
+                dest_rel_path: "runtime/llama/helper.exe".to_string(),
+            },
+        ],
+        extract_root_dlls_to: Some("runtime/llama".to_string()),
+    };
+
+    let client = default_http_client().expect("client");
+    let out = download_with_resume_and_verify(&client, &artifact, tmp.path(), |_, _| {})
+        .await
+        .expect("zip download and extract");
+    srv.await.expect("server join");
+
+    assert_eq!(out, tmp.path().join("runtime/llama/app.exe"));
+    assert_eq!(std::fs::read(&out).unwrap(), b"EXE-PAYLOAD");
+    assert_eq!(
+        std::fs::read(tmp.path().join("runtime/llama/helper.exe")).unwrap(),
+        b"HELPER-PAYLOAD"
+    );
+    assert_eq!(
+        std::fs::read(tmp.path().join("runtime/llama/root.dll")).unwrap(),
+        b"ROOT-DLL-1"
+    );
+    assert_eq!(
+        std::fs::read(tmp.path().join("runtime/llama/SECOND.DLL")).unwrap(),
+        b"ROOT-DLL-2"
+    );
+    assert!(!tmp.path().join("runtime/llama/skip.dll").exists());
+    assert!(!tmp.path().join("runtime/llama/README.txt").exists());
+    assert!(!tmp.path().join("runtime/llama/app.exe.part").exists());
+
+    // status() must mark installed only when ALL archive_extract targets exist
+    let manifest = RuntimeManifest {
+        schema_version: 1,
+        artifacts: vec![artifact],
+    };
+    let repo = StorageRepo::open_sqlite(Path::new(":memory:")).await.unwrap();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let catalog = Arc::new(RoleModelCatalog::from_entries(vec![]));
+    let state = AppState::new(repo, secrets, tmp.path().to_path_buf(), catalog)
+        .with_runtime_manifest(manifest);
+    let st_ok = state
+        .runtime
+        .status(Path::new("ffmpeg"), Path::new("ffprobe"))
+        .await;
+    assert!(st_ok.artifacts[0].installed);
+
+    std::fs::remove_file(tmp.path().join("runtime/llama/helper.exe")).unwrap();
+    let st_partial = state
+        .runtime
+        .status(Path::new("ffmpeg"), Path::new("ffprobe"))
+        .await;
+    assert!(!st_partial.artifacts[0].installed);
+}
+
+#[tokio::test]
+async fn zip_archive_sha256_mismatch_quarantines_without_extracting() {
+    let zip_bytes = build_test_zip(&[("bin/app.exe", b"BAD-PAYLOAD")]);
+    let wrong_sha = sha256_hex(b"expected-something-else");
+    let (url, _seen, srv) = spawn_range_server(zip_bytes.clone(), true, None, false).await;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let artifact = RuntimeArtifact {
+        id: "test-zip-bad".to_string(),
+        kind: "media_tool".to_string(),
+        version: "1.0.0".to_string(),
+        url,
+        sha256: wrong_sha,
+        size_bytes: zip_bytes.len() as u64,
+        dest_rel_path: "runtime/ffmpeg/app.exe".to_string(),
+        license_note: "MIT".to_string(),
+        status: Some("pinned".to_string()),
+        notes: None,
+        archive_extract: vec![boxing_server::runtime_mgr::ArchiveExtractEntry {
+            archive_path: "bin/app.exe".to_string(),
+            dest_rel_path: "runtime/ffmpeg/app.exe".to_string(),
+        }],
+        extract_root_dlls_to: None,
+    };
+
+    let client = default_http_client().expect("client");
+    let err = download_with_resume_and_verify(&client, &artifact, tmp.path(), |_, _| {})
+        .await
+        .expect_err("bad sha256 must fail");
+    srv.await.expect("server join");
+
+    assert!(err.to_string().contains("SHA-256 mismatch"), "got: {err}");
+    assert!(!tmp.path().join("runtime/ffmpeg/app.exe").exists());
+    assert!(tmp.path().join("runtime/ffmpeg/app.exe.quarantine").exists());
+}
+
+#[tokio::test]
+async fn manifest_rejects_unsafe_archive_extract_paths() {
+    let tmp = TempDir::new().expect("tempdir");
+    let manifest_path = tmp.path().join("bad_archive.json");
+    let bad = json!({
+        "schema_version": 1,
+        "artifacts": [{
+            "id": "bad-zip",
+            "kind": "media_tool",
+            "version": "1.0.0",
+            "url": "",
+            "sha256": "",
+            "size_bytes": 0,
+            "dest_rel_path": "runtime/ffmpeg/ffmpeg.exe",
+            "license_note": "MIT",
+            "status": "placeholder",
+            "archive_extract": [{
+                "archive_path": "../escape.exe",
+                "dest_rel_path": "runtime/ffmpeg/ffmpeg.exe"
+            }]
+        }]
+    });
+    tokio::fs::write(&manifest_path, serde_json::to_vec(&bad).unwrap())
+        .await
+        .unwrap();
+    assert!(load_manifest_from_path(&manifest_path).is_err());
+
+    let bad_dest = json!({
+        "schema_version": 1,
+        "artifacts": [{
+            "id": "bad-zip-dest",
+            "kind": "media_tool",
+            "version": "1.0.0",
+            "url": "",
+            "sha256": "",
+            "size_bytes": 0,
+            "dest_rel_path": "runtime/ffmpeg/ffmpeg.exe",
+            "license_note": "MIT",
+            "status": "placeholder",
+            "archive_extract": [{
+                "archive_path": "bin/ffmpeg.exe",
+                "dest_rel_path": "outside/ffmpeg.exe"
+            }]
+        }]
+    });
+    tokio::fs::write(&manifest_path, serde_json::to_vec(&bad_dest).unwrap())
+        .await
+        .unwrap();
+    assert!(load_manifest_from_path(&manifest_path).is_err());
 }

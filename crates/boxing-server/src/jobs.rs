@@ -195,18 +195,7 @@ fn is_safe_regular_file_within(base_dir: &Path, candidate: &Path) -> bool {
 }
 
 #[cfg(any(feature = "onnx-dynamic", test))]
-fn resolve_pose_model_path(
-    data_dir: &Path,
-    raw_model_id: Option<&str>,
-) -> std::result::Result<(String, PathBuf), String> {
-    let model_id = raw_model_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_POSE_MODEL_ID);
-    crate::runtime_mgr::validate_artifact_id(model_id)
-        .map_err(|e| format!("Invalid pose_model_id '{model_id}': {e}"))?;
-
-    let models_root = data_dir.join("models");
+fn find_pose_model_file(models_root: &Path, model_id: &str) -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if !model_id.ends_with(".onnx") {
         candidates.push(models_root.join(format!("{model_id}.onnx")));
@@ -217,14 +206,49 @@ fn resolve_pose_model_path(
     }
     candidates.push(models_root.join("pose").join(model_id));
 
-    for candidate in &candidates {
-        if is_safe_regular_file_within(&models_root, candidate) {
-            return Ok((model_id.to_string(), candidate.clone()));
+    candidates
+        .into_iter()
+        .find(|candidate| is_safe_regular_file_within(models_root, candidate))
+}
+
+#[cfg(any(feature = "onnx-dynamic", test))]
+fn resolve_pose_model_path(
+    data_dir: &Path,
+    raw_model_id: Option<&str>,
+) -> std::result::Result<(String, PathBuf), String> {
+    let models_root = data_dir.join("models");
+    let explicit = raw_model_id.map(str::trim).filter(|s| !s.is_empty());
+
+    if let Some(model_id) = explicit {
+        crate::runtime_mgr::validate_artifact_id(model_id)
+            .map_err(|e| format!("Invalid pose_model_id '{model_id}': {e}"))?;
+        if let Some(found) = find_pose_model_file(&models_root, model_id) {
+            return Ok((model_id.to_string(), found));
+        }
+        return Err(format!(
+            "ONNX 포즈 모델 '{model_id}'을 찾을 수 없습니다 ({}). '필수 구성 자동 설치' 버튼을 누르거나 'AI·런타임 설정'에서 다운로드해 주세요.",
+            models_root.display()
+        ));
+    }
+
+    let auto_priority = [
+        DEFAULT_POSE_MODEL_ID,
+        "yolo11n-pose",
+        "rtmpose-m",
+        "yolo26s-pose",
+        "yolo26m-pose",
+    ];
+    for model_id in auto_priority {
+        if model_id == "rtmpose-m" && resolve_rtmpose_companion_detector_path(data_dir).is_err() {
+            continue;
+        }
+        if let Some(found) = find_pose_model_file(&models_root, model_id) {
+            return Ok((model_id.to_string(), found));
         }
     }
 
     Err(format!(
-        "ONNX pose model '{model_id}' not found under {} (checked models/{model_id}.onnx, models/{model_id}, models/pose/{model_id}.onnx)",
+        "ONNX 포즈 모델을 찾을 수 없습니다 (확인 대상: yolo26n-pose / yolo11n-pose / rtmpose-m, 경로: {}). '필수 구성 자동 설치' 버튼을 누르거나 'AI·런타임 설정'에서 원클릭 설치해 주세요.",
         models_root.display()
     ))
 }
@@ -313,6 +337,7 @@ impl PoseDetectorFactory for DefaultPoseDetectorFactory {
                 .or(session.pose_model_id.as_deref());
             let (model_id, model_path) = resolve_pose_model_path(&self.data_dir, requested)?;
             let rt_opt = find_bundled_onnx_runtime(&self.data_dir);
+            let missing_rt_hint = rt_opt.is_none();
             if is_rtmpose_model_id(&model_id) {
                 let (det_path, det_size, det_preprocess) =
                     resolve_rtmpose_companion_detector_path(&self.data_dir)?;
@@ -337,8 +362,13 @@ impl PoseDetectorFactory for DefaultPoseDetectorFactory {
                     )
                 }
                 .map_err(|e| {
+                    let hint = if missing_rt_hint {
+                        " ('필수 구성 자동 설치'에서 onnxruntime-cpu 또는 onnxruntime-directml을 설치해 주세요.)"
+                    } else {
+                        ""
+                    };
                     format!(
-                        "Failed to load RTMPose ONNX model {} (detector {}): {e}",
+                        "Failed to load RTMPose ONNX model {} (detector {}): {e}{hint}",
                         model_path.display(),
                         det_path.display()
                     )
@@ -361,7 +391,14 @@ impl PoseDetectorFactory for DefaultPoseDetectorFactory {
                     DEFAULT_POSE_CONF_THRESH,
                 )
             }
-            .map_err(|e| format!("Failed to load ONNX pose model {}: {e}", model_path.display()))?;
+            .map_err(|e| {
+                let hint = if missing_rt_hint {
+                    " ('필수 구성 자동 설치'에서 onnxruntime-cpu 또는 onnxruntime-directml을 설치해 주세요.)"
+                } else {
+                    ""
+                };
+                format!("Failed to load ONNX pose model {}: {e}{hint}", model_path.display())
+            })?;
             Ok(Box::new(detector))
         }
         #[cfg(not(feature = "onnx-dynamic"))]
@@ -567,21 +604,30 @@ impl CoachProviderFactory for DefaultCoachProviderFactory {
                     (Some(path), _) => validate_config_llama_bin(&self.data_dir, path)?,
                     (None, Some(path)) => validate_operator_llama_bin(path)?,
                     (None, None) => {
-                        return Err(
-                            "Dory2.0/local GGUF provider requires either a running base_url or a valid custom_llama_bin path"
-                                .to_string(),
-                        );
+                        if provider_type == AiProviderType::ManagedLlama {
+                            find_bundled_llama_bin(&self.data_dir).ok_or_else(|| {
+                                "로컬 AI 코치(llama-server)를 찾을 수 없습니다. 'AI·런타임 설정'에서 '로컬 무료 비전 AI 원클릭 설치'를 눌러 설치해 주세요."
+                                    .to_string()
+                            })?
+                        } else {
+                            return Err(
+                                "Dory2.0/local GGUF provider requires either a running base_url or a valid custom_llama_bin path"
+                                    .to_string(),
+                            );
+                        }
                     }
                 };
 
                 let explicit_model_path = extract_str_param(inference_params, "model_path")
                     .or_else(|| extract_str_param(parsed_cfg_params.as_ref(), "model_path"));
+                let allow_gemma_fallback = provider_type == AiProviderType::ManagedLlama;
                 let model_path = resolve_gguf_model_path(
                     &self.data_dir,
                     &model,
                     explicit_model_path.as_deref(),
                     &bin,
                     effective_loop_count,
+                    allow_gemma_fallback,
                 )?;
 
                 let mmproj_path = if provider_type == AiProviderType::ManagedLlama
@@ -593,7 +639,7 @@ impl CoachProviderFactory for DefaultCoachProviderFactory {
                         Some(raw) => {
                             Some(validate_safe_gguf_file(raw, "mmproj_path", &self.data_dir)?)
                         }
-                        None => None,
+                        None => resolve_bundled_mmproj_path(&self.data_dir, &model, &model_path),
                     }
                 } else {
                     None
@@ -734,6 +780,32 @@ pub(crate) fn validate_config_llama_bin(
     Ok(verified)
 }
 
+pub(crate) fn find_bundled_llama_bin(data_dir: &Path) -> Option<PathBuf> {
+    let llama_dir = data_dir.join("runtime").join("llama");
+    let names: &[&str] = if cfg!(windows) {
+        &[
+            "llama-server.exe",
+            "llama-server-cuda.exe",
+            "llama-server-vulkan.exe",
+            "llama-server",
+        ]
+    } else {
+        &[
+            "llama-server",
+            "llama-server.exe",
+            "llama-server-cuda.exe",
+            "llama-server-vulkan.exe",
+        ]
+    };
+    for name in names {
+        let candidate = llama_dir.join(name);
+        if validate_config_llama_bin(data_dir, &candidate).is_ok() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 fn resolve_cli_tool(id: &str) -> CliTool {
     match id.to_ascii_lowercase().as_str() {
         "codex" => CliTool::Codex,
@@ -819,26 +891,33 @@ fn resolve_gguf_model_path(
     explicit_model_path: Option<&str>,
     llama_bin: &Path,
     effective_loop_count: Option<u8>,
+    allow_gemma_fallback: bool,
 ) -> std::result::Result<PathBuf, String> {
     if let Some(raw_path) = explicit_model_path {
         return validate_safe_gguf_file(raw_path, "model_path", data_dir);
     }
 
     let llm_dir = data_dir.join("models").join("llm");
-    if crate::runtime_mgr::validate_artifact_id(model_name).is_ok() {
-        let mut candidates = Vec::new();
-        if !model_name.to_ascii_lowercase().ends_with(".gguf") {
-            candidates.push(llm_dir.join(format!("{model_name}.gguf")));
+    let normalized = model_name.replace(':', "-");
+    let mut candidates = Vec::new();
+    if crate::runtime_mgr::validate_artifact_id(&normalized).is_ok() {
+        if !normalized.to_ascii_lowercase().ends_with(".gguf") {
+            candidates.push(llm_dir.join(format!("{normalized}.gguf")));
+            candidates.push(llm_dir.join(format!("{normalized}-q4_k_m.gguf")));
         }
-        candidates.push(llm_dir.join(model_name));
-        for candidate in candidates {
-            if candidate
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
-                && is_safe_regular_file_within(&llm_dir, &candidate)
-            {
-                return Ok(candidate);
-            }
+        candidates.push(llm_dir.join(&normalized));
+    }
+    if allow_gemma_fallback {
+        candidates.push(llm_dir.join("gemma4-e4b-q4_k_m.gguf"));
+        candidates.push(llm_dir.join("gemma4-12b-q4_k_m.gguf"));
+    }
+    for candidate in candidates {
+        if candidate
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+            && is_safe_regular_file_within(&llm_dir, &candidate)
+        {
+            return Ok(candidate);
         }
     }
 
@@ -851,6 +930,30 @@ fn resolve_gguf_model_path(
         llama_bin.display(),
         llm_dir.display()
     ))
+}
+
+fn resolve_bundled_mmproj_path(
+    data_dir: &Path,
+    model_name: &str,
+    model_path: &Path,
+) -> Option<PathBuf> {
+    let llm_dir = data_dir.join("models").join("llm");
+    let mut candidates = Vec::new();
+    let normalized = model_name.replace(':', "-");
+    if crate::runtime_mgr::validate_artifact_id(&normalized).is_ok() {
+        candidates.push(llm_dir.join(format!("{normalized}-mmproj.gguf")));
+    }
+    if let Some(fname) = model_path.file_name().and_then(|n| n.to_str()) {
+        let lower = fname.to_ascii_lowercase();
+        if lower.starts_with("gemma4-12b") {
+            candidates.push(llm_dir.join("gemma4-12b-mmproj.gguf"));
+        } else if lower.starts_with("gemma4-e4b") {
+            candidates.push(llm_dir.join("gemma4-e4b-mmproj.gguf"));
+        }
+    }
+    candidates
+        .into_iter()
+        .find(|cand| is_safe_regular_file_within(&llm_dir, cand))
 }
 
 fn extract_u32_param(params: Option<&Value>, key: &str) -> Option<u32> {
@@ -1676,11 +1779,15 @@ async fn run_analyze_job(
     let ffmpeg_bin = runtime
         .as_ref()
         .map(|r| r.ffmpeg_bin.clone())
-        .unwrap_or_else(|| ctx.ffmpeg_bin.clone());
+        .unwrap_or_else(|| {
+            crate::state::resolve_effective_media_bin(&ctx.data_dir, &ctx.ffmpeg_bin, "ffmpeg")
+        });
     let ffprobe_bin = runtime
         .as_ref()
         .map(|r| r.ffprobe_bin.clone())
-        .unwrap_or_else(|| ctx.ffprobe_bin.clone());
+        .unwrap_or_else(|| {
+            crate::state::resolve_effective_media_bin(&ctx.data_dir, &ctx.ffprobe_bin, "ffprobe")
+        });
     let custom_dory = runtime
         .as_ref()
         .and_then(|r| r.custom_dory_llama_bin.clone())
@@ -1814,6 +1921,13 @@ async fn run_analyze_job(
         .filter(|&h| h > 0)
         .unwrap_or(session.height);
 
+    if probe_info.is_some() && (duration_ms > 0 || width > 0) {
+        let _ = ctx
+            .repo
+            .update_session_media_meta(&session_id, duration_ms, fps, width, height)
+            .await;
+    }
+
     let should_proxy = opts.generate_proxy.unwrap_or(false)
         || probe_info.as_ref().is_some_and(|p| p.needs_proxy);
     if should_proxy && session.proxy_path.is_none() {
@@ -1843,13 +1957,23 @@ async fn run_analyze_job(
     } {
         Ok(samples) => samples,
         Err(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            let friendly = if lower.contains("program not found")
+                || lower.contains("cannot find the file")
+                || lower.contains("os error 2")
+                || lower.contains("no such file")
+            {
+                "FFmpeg가 설치되어 있지 않습니다. '필수 구성 자동 설치' 버튼을 누르거나 'AI·런타임 설정'에서 ffmpeg-win-x64를 원클릭 설치해 주세요.".to_string()
+            } else {
+                format!("오디오 추출 실패: {msg}")
+            };
             finish_job(
                 &ctx,
                 &job_id,
                 &session_id,
                 JobStage::Failed,
                 10.0,
-                format!("오디오 추출 실패: {msg}"),
+                friendly,
                 DbStatusPolicy::ActiveAnalyze,
             )
             .await;
@@ -3692,6 +3816,33 @@ http.server.HTTPServer((host, port), H).serve_forever()
         }
     }
 
+    #[test]
+    fn resolve_pose_model_path_auto_selects_installed_fallback() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pose_dir = dir.path().join("models").join("pose");
+        std::fs::create_dir_all(&pose_dir).expect("create pose dir");
+
+        // rtmpose-m alone without companion detector must be skipped
+        let rtmpose = pose_dir.join("rtmpose-m.onnx");
+        std::fs::write(&rtmpose, b"rtm").expect("write rtmpose");
+        assert!(resolve_pose_model_path(dir.path(), None).is_err());
+
+        // Adding yolox-s-person makes rtmpose-m auto-selectable
+        std::fs::write(pose_dir.join("yolox-s-person.onnx"), b"det").expect("write yolox");
+        let (id_rtm, path_rtm) =
+            resolve_pose_model_path(dir.path(), None).expect("auto-select rtmpose-m pair");
+        assert_eq!(id_rtm, "rtmpose-m");
+        assert_eq!(path_rtm, rtmpose);
+
+        // yolo11n-pose takes priority over rtmpose-m in default auto order
+        let y11 = pose_dir.join("yolo11n-pose.onnx");
+        std::fs::write(&y11, b"y11").expect("write yolo11n");
+        let (id_y11, path_y11) =
+            resolve_pose_model_path(dir.path(), None).expect("auto-select yolo11n-pose");
+        assert_eq!(id_y11, "yolo11n-pose");
+        assert_eq!(path_y11, y11);
+    }
+
     #[cfg(feature = "onnx-dynamic")]
     #[test]
     fn default_pose_detector_factory_rejects_traversal_and_missing_model() {
@@ -3745,7 +3896,7 @@ http.server.HTTPServer((host, port), H).serve_forever()
             .err()
             .expect("missing model must fail");
         assert!(
-            missing_err.contains("not found under"),
+            missing_err.contains("찾을 수 없습니다") && missing_err.contains("yolo11n-pose"),
             "got: {missing_err}"
         );
     }
@@ -3849,6 +4000,85 @@ http.server.HTTPServer((host, port), H).serve_forever()
             .expect("missing companion must error");
         assert!(err.contains("companion Apache-2.0 person detector"), "got: {err}");
         assert!(err.contains("rtmdet-m-person.onnx"), "got: {err}");
+    }
+
+    #[test]
+    fn bundled_managed_llama_auto_discovers_bin_gemma_gguf_and_mmproj() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let llama_dir = dir.path().join("runtime").join("llama");
+        let llm_dir = dir.path().join("models").join("llm");
+        std::fs::create_dir_all(&llama_dir).expect("create runtime/llama");
+        std::fs::create_dir_all(&llm_dir).expect("create models/llm");
+
+        assert!(find_bundled_llama_bin(dir.path()).is_none());
+
+        let expected_bin = if cfg!(windows) {
+            llama_dir.join("llama-server.exe")
+        } else {
+            llama_dir.join("llama-server")
+        };
+
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("outside-llama");
+            std::fs::write(&outside, b"bin").expect("write outside");
+            std::os::unix::fs::symlink(&outside, &expected_bin).expect("create symlink");
+            assert!(
+                find_bundled_llama_bin(dir.path()).is_none(),
+                "symlink llama-server must be rejected"
+            );
+            std::fs::remove_file(&expected_bin).expect("remove symlink");
+        }
+
+        std::fs::write(&expected_bin, b"bin").expect("write llama-server");
+        assert_eq!(find_bundled_llama_bin(dir.path()), Some(expected_bin.clone()));
+
+        let e4b_gguf = llm_dir.join("gemma4-e4b-q4_k_m.gguf");
+        let e4b_mmproj = llm_dir.join("gemma4-e4b-mmproj.gguf");
+        let g12b_gguf = llm_dir.join("gemma4-12b-q4_k_m.gguf");
+        let g12b_mmproj = llm_dir.join("gemma4-12b-mmproj.gguf");
+        std::fs::write(&e4b_gguf, b"gguf").expect("write e4b gguf");
+        std::fs::write(&e4b_mmproj, b"mmproj").expect("write e4b mmproj");
+        std::fs::write(&g12b_gguf, b"gguf").expect("write 12b gguf");
+        std::fs::write(&g12b_mmproj, b"mmproj").expect("write 12b mmproj");
+
+        let resolved_dash =
+            resolve_gguf_model_path(dir.path(), "gemma4-e4b", None, &expected_bin, None, true)
+                .expect("resolve gemma4-e4b");
+        assert_eq!(resolved_dash, e4b_gguf);
+
+        let resolved_colon =
+            resolve_gguf_model_path(dir.path(), "gemma4:e4b", None, &expected_bin, None, true)
+                .expect("resolve gemma4:e4b");
+        assert_eq!(resolved_colon, e4b_gguf);
+
+        let resolved_fallback =
+            resolve_gguf_model_path(dir.path(), "unknown-model", None, &expected_bin, None, true)
+                .expect("fallback to gemma4-e4b");
+        assert_eq!(resolved_fallback, e4b_gguf);
+
+        assert!(
+            resolve_gguf_model_path(dir.path(), "unknown-model", None, &expected_bin, None, false)
+                .is_err(),
+            "LocalGguf mode must not fall back to Gemma GGUF"
+        );
+
+        assert_eq!(
+            resolve_bundled_mmproj_path(dir.path(), "gemma4-e4b", &e4b_gguf),
+            Some(e4b_mmproj.clone())
+        );
+        assert_eq!(
+            resolve_bundled_mmproj_path(dir.path(), "gemma4:12b", &g12b_gguf),
+            Some(g12b_mmproj.clone())
+        );
+        assert_eq!(
+            resolve_bundled_mmproj_path(dir.path(), "custom", &g12b_gguf),
+            Some(g12b_mmproj)
+        );
+        assert_eq!(
+            resolve_bundled_mmproj_path(dir.path(), "custom", &e4b_gguf),
+            Some(e4b_mmproj)
+        );
     }
 }
 

@@ -26,6 +26,14 @@ const MAX_HTTP_REDIRECTS: usize = 10;
 const PROGRESS_EMIT_MIN_INTERVAL: Duration = Duration::from_millis(150);
 const PROGRESS_EMIT_MIN_BYTES: u64 = 512 * 1024;
 
+const MAX_EXTRACTED_FILE_BYTES: u64 = 512 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveExtractEntry {
+    pub archive_path: String,
+    pub dest_rel_path: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeArtifact {
     pub id: String,
@@ -40,12 +48,42 @@ pub struct RuntimeArtifact {
     pub status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub archive_extract: Vec<ArchiveExtractEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extract_root_dlls_to: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeManifest {
     pub schema_version: u16,
     pub artifacts: Vec<RuntimeArtifact>,
+}
+
+fn validate_archive_entry_path(raw: &str) -> Result<()> {
+    if raw.trim().is_empty()
+        || raw.contains('\0')
+        || raw.starts_with('/')
+        || raw.starts_with('\\')
+        || raw.contains("..")
+    {
+        return Err(RuntimeError::InvalidDestPath(format!(
+            "unsafe archive entry path '{raw}'"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_archive_spec(art: &RuntimeArtifact) -> Result<()> {
+    for entry in &art.archive_extract {
+        validate_archive_entry_path(&entry.archive_path)?;
+        validate_managed_dest_rel_path(&entry.dest_rel_path)?;
+    }
+    if let Some(dll_dir) = art.extract_root_dlls_to.as_deref() {
+        let trimmed = dll_dir.trim_end_matches('/');
+        validate_managed_dest_rel_path(&format!("{trimmed}/dummy.dll"))?;
+    }
+    Ok(())
 }
 
 impl RuntimeArtifact {
@@ -62,6 +100,10 @@ impl RuntimeArtifact {
         }
     }
 
+    pub fn uses_archive_extract(&self) -> bool {
+        !self.archive_extract.is_empty() || self.extract_root_dlls_to.is_some()
+    }
+
     pub fn is_downloadable(&self) -> bool {
         let st = self.manifest_status();
         st != "placeholder"
@@ -69,6 +111,7 @@ impl RuntimeArtifact {
             && validate_download_url(&self.url).is_ok()
             && normalize_and_validate_sha256(&self.sha256).is_ok()
             && validate_managed_dest_rel_path(&self.dest_rel_path).is_ok()
+            && validate_archive_spec(self).is_ok()
             && validate_artifact_id(&self.id).is_ok()
     }
 }
@@ -261,6 +304,7 @@ pub fn validate_manifest(manifest: &RuntimeManifest) -> Result<()> {
             )));
         }
         validate_managed_dest_rel_path(&art.dest_rel_path)?;
+        validate_archive_spec(art)?;
     }
     Ok(())
 }
@@ -421,11 +465,21 @@ impl RuntimeManager {
                     let part_path = sibling_with_suffix(&final_path, ".part");
                     let quar_path = sibling_with_suffix(&final_path, ".quarantine");
                     let installed_meta = regular_file_len(&final_path).await;
+                    let mut all_extracted_present = installed_meta.is_some();
+                    if all_extracted_present && !art.archive_extract.is_empty() {
+                        for entry in &art.archive_extract {
+                            let target = self.inner.data_dir.join(&entry.dest_rel_path);
+                            if regular_file_len(&target).await.is_none() {
+                                all_extracted_present = false;
+                                break;
+                            }
+                        }
+                    }
                     let part_len = regular_file_len(&part_path).await.unwrap_or(0);
                     let has_quar = regular_file_len(&quar_path).await.is_some();
                     (
                         final_path,
-                        installed_meta.is_some(),
+                        all_extracted_present,
                         installed_meta,
                         part_len,
                         has_quar,
@@ -1123,9 +1177,230 @@ fn constant_time_eq_hex(a: &str, b: &str) -> bool {
     diff == 0
 }
 
+fn prepare_safe_file_path_sync(dest_dir: &Path, dest_rel_path: &str) -> Result<PathBuf> {
+    validate_managed_dest_rel_path(dest_rel_path)?;
+    std::fs::create_dir_all(dest_dir)
+        .map_err(|e| RuntimeError::Io(format!("failed to create {}: {e}", dest_dir.display())))?;
+    let canon_root = std::fs::canonicalize(dest_dir)
+        .map_err(|e| RuntimeError::Io(format!("failed to canonicalize {}: {e}", dest_dir.display())))?;
+
+    let segments: Vec<&str> = dest_rel_path.split('/').collect();
+    let mut current = dest_dir.to_path_buf();
+    for seg in &segments[..segments.len().saturating_sub(1)] {
+        current.push(seg);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(RuntimeError::UnsafePath(format!(
+                        "symlink parent directory is forbidden: {}",
+                        current.display()
+                    )));
+                }
+                if !meta.is_dir() {
+                    return Err(RuntimeError::UnsafePath(format!(
+                        "parent path is not a directory: {}",
+                        current.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&current).map_err(|err| {
+                    RuntimeError::Io(format!(
+                        "failed to create directory {}: {err}",
+                        current.display()
+                    ))
+                })?;
+            }
+            Err(e) => {
+                return Err(RuntimeError::Io(format!(
+                    "failed to inspect directory {}: {e}",
+                    current.display()
+                )));
+            }
+        }
+        let canon_cur = std::fs::canonicalize(&current).map_err(|e| {
+            RuntimeError::Io(format!(
+                "failed to canonicalize {}: {e}",
+                current.display()
+            ))
+        })?;
+        if !canon_cur.starts_with(&canon_root) {
+            return Err(RuntimeError::UnsafePath(format!(
+                "resolved directory escaped root: {}",
+                current.display()
+            )));
+        }
+    }
+
+    let target = current.join(segments[segments.len() - 1]);
+    if let Ok(meta) = std::fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() {
+            return Err(RuntimeError::UnsafePath(format!(
+                "symlink path is forbidden: {}",
+                target.display()
+            )));
+        }
+        if !meta.is_file() {
+            return Err(RuntimeError::UnsafePath(format!(
+                "expected regular file, found non-file: {}",
+                target.display()
+            )));
+        }
+    }
+    Ok(target)
+}
+
+fn extract_reader_to_target_sync<R: Read>(
+    reader: R,
+    target: &Path,
+    dest_rel_path: &str,
+) -> Result<()> {
+    let tmp_path = sibling_with_suffix(target, ".extract.tmp");
+    if let Ok(meta) = std::fs::symlink_metadata(&tmp_path) {
+        if meta.file_type().is_symlink() {
+            return Err(RuntimeError::UnsafePath(format!(
+                "symlink temp path is forbidden: {}",
+                tmp_path.display()
+            )));
+        }
+    }
+    let mut out = std::fs::File::create(&tmp_path)
+        .map_err(|e| RuntimeError::Io(format!("failed to create {}: {e}", tmp_path.display())))?;
+    let copy_res = std::io::copy(&mut reader.take(MAX_EXTRACTED_FILE_BYTES + 1), &mut out);
+    let copied = match copy_res {
+        Ok(n) => n,
+        Err(e) => {
+            drop(out);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(RuntimeError::Io(format!(
+                "failed to extract {dest_rel_path}: {e}"
+            )));
+        }
+    };
+    if copied > MAX_EXTRACTED_FILE_BYTES {
+        drop(out);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(RuntimeError::Io(format!(
+            "extracted archive member '{dest_rel_path}' exceeds {MAX_EXTRACTED_FILE_BYTES} byte limit"
+        )));
+    }
+    if let Err(e) = out.sync_all() {
+        drop(out);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(RuntimeError::Io(format!(
+            "failed to sync {}: {e}",
+            tmp_path.display()
+        )));
+    }
+    drop(out);
+
+    #[cfg(unix)]
+    {
+        let is_runtime_bin = (dest_rel_path.starts_with("runtime/ffmpeg/")
+            || dest_rel_path.starts_with("runtime/llama/"))
+            && !dest_rel_path.to_ascii_lowercase().ends_with(".dll");
+        if is_runtime_bin {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&tmp_path)
+                .map_err(|e| RuntimeError::Io(format!("stat {}: {e}", tmp_path.display())))?
+                .permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&tmp_path, perms)
+                .map_err(|e| RuntimeError::Io(format!("chmod {}: {e}", tmp_path.display())))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dest_rel_path;
+
+    std::fs::rename(&tmp_path, target).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        RuntimeError::Io(format!(
+            "failed to promote extracted {} -> {}: {e}",
+            tmp_path.display(),
+            target.display()
+        ))
+    })?;
+    Ok(())
+}
+
+fn extract_verified_zip_archive_sync(
+    artifact: &RuntimeArtifact,
+    part_path: &Path,
+    dest_dir: &Path,
+    final_path: &Path,
+) -> Result<PathBuf> {
+    let zip_file = std::fs::File::open(part_path)
+        .map_err(|e| RuntimeError::Io(format!("failed to open verified archive {}: {e}", part_path.display())))?;
+    let mut archive = zip::ZipArchive::new(zip_file)
+        .map_err(|e| RuntimeError::Io(format!("failed to read zip archive '{}': {e}", artifact.id)))?;
+
+    let mut name_to_index = HashMap::with_capacity(archive.len());
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| RuntimeError::Io(format!("failed to inspect zip entry {i}: {e}")))?;
+        if entry.is_file() {
+            let entry_name = entry
+                .name()
+                .map_err(|e| RuntimeError::Io(format!("invalid zip entry name at {i}: {e}")))?;
+            name_to_index.insert(entry_name.replace('\\', "/"), i);
+        }
+    }
+
+    for spec in &artifact.archive_extract {
+        validate_archive_entry_path(&spec.archive_path)?;
+        let normalized_src = spec.archive_path.replace('\\', "/");
+        let Some(&idx) = name_to_index.get(&normalized_src) else {
+            return Err(RuntimeError::Io(format!(
+                "archive '{}' is missing expected entry '{}'",
+                artifact.id, spec.archive_path
+            )));
+        };
+        let target = prepare_safe_file_path_sync(dest_dir, &spec.dest_rel_path)?;
+        let entry = archive
+            .by_index(idx)
+            .map_err(|e| RuntimeError::Io(format!("failed to open zip entry '{}': {e}", spec.archive_path)))?;
+        extract_reader_to_target_sync(entry, &target, &spec.dest_rel_path)?;
+    }
+
+    if let Some(dll_dir_rel) = artifact.extract_root_dlls_to.as_deref() {
+        let trimmed_dir = dll_dir_rel.trim_end_matches('/');
+        let mut root_dlls: Vec<(String, usize)> = Vec::new();
+        for (name, &idx) in &name_to_index {
+            if !name.contains('/')
+                && !name.contains('\\')
+                && !name.contains("..")
+                && name.to_ascii_lowercase().ends_with(".dll")
+            {
+                root_dlls.push((name.clone(), idx));
+            }
+        }
+        root_dlls.sort_by(|a, b| a.0.cmp(&b.0));
+        for (dll_name, idx) in root_dlls {
+            let rel = format!("{trimmed_dir}/{dll_name}");
+            let target = prepare_safe_file_path_sync(dest_dir, &rel)?;
+            let entry = archive
+                .by_index(idx)
+                .map_err(|e| RuntimeError::Io(format!("failed to open dll entry '{dll_name}': {e}")))?;
+            extract_reader_to_target_sync(entry, &target, &rel)?;
+        }
+    }
+
+    let _ = std::fs::remove_file(part_path);
+    if !std::fs::symlink_metadata(final_path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file()) {
+        return Err(RuntimeError::Io(format!(
+            "verified archive '{}' did not produce expected target {}",
+            artifact.id,
+            final_path.display()
+        )));
+    }
+    Ok(final_path.to_path_buf())
+}
+
 async fn verify_and_promote(
     artifact: &RuntimeArtifact,
     expected_sha: &str,
+    dest_dir: &Path,
     part_path: &Path,
     final_path: &Path,
     quarantine_path: &Path,
@@ -1148,6 +1423,18 @@ async fn verify_and_promote(
             expected: artifact.size_bytes,
             quarantine_path: quarantine_path.to_path_buf(),
         });
+    }
+
+    if artifact.uses_archive_extract() {
+        let art = artifact.clone();
+        let part = part_path.to_path_buf();
+        let root = dest_dir.to_path_buf();
+        let final_target = final_path.to_path_buf();
+        return tokio::task::spawn_blocking(move || {
+            extract_verified_zip_archive_sync(&art, &part, &root, &final_target)
+        })
+        .await
+        .map_err(|e| RuntimeError::Io(format!("archive extraction task failed: {e}")))?;
     }
 
     ensure_not_symlink_if_exists(part_path).await?;
@@ -1256,6 +1543,7 @@ pub async fn download_with_resume_and_verify(
             return verify_and_promote(
                 artifact,
                 &expected_sha,
+                dest_dir,
                 &part_path,
                 &final_path,
                 &quarantine_path,
@@ -1292,6 +1580,7 @@ pub async fn download_with_resume_and_verify(
                     return verify_and_promote(
                         artifact,
                         &expected_sha,
+                        dest_dir,
                         &part_path,
                         &final_path,
                         &quarantine_path,
@@ -1447,6 +1736,7 @@ pub async fn download_with_resume_and_verify(
     verify_and_promote(
         artifact,
         &expected_sha,
+        dest_dir,
         &part_path,
         &final_path,
         &quarantine_path,

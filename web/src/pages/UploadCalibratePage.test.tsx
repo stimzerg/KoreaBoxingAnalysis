@@ -623,4 +623,179 @@ describe("UploadCalibratePage", () => {
       expect(analyzeBody).toEqual({ pose_model_id: "rtmpose-m" });
     });
   });
+
+  it("renders auto-setup card and auto-installs missing essentials before analyzing", async () => {
+    window.localStorage.clear();
+    const downloadedIds: string[] = [];
+    let analyzeCalls = 0;
+    let statusChecks = 0;
+
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url === "/api/ring-presets" && method === "GET") {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url === "/api/runtime/status" && method === "GET") {
+        statusChecks += 1;
+        const allReady = downloadedIds.length >= 3 && statusChecks >= 2;
+        return new Response(
+          JSON.stringify({
+            schema_version: 1,
+            data_dir: "/data",
+            manifest_path: null,
+            ffmpeg_found: allReady,
+            ffprobe_found: allReady,
+            artifacts: [
+              {
+                id: "ffmpeg-win-x64",
+                kind: "media_tool",
+                version: "9.1",
+                url: "https://example.com/ffmpeg.zip",
+                sha256: "a".repeat(64),
+                size_bytes: 1000,
+                dest_rel_path: "runtime/ffmpeg/ffmpeg.exe",
+                dest_path: "/data/runtime/ffmpeg/ffmpeg.exe",
+                license_note: "LGPL",
+                manifest_status: "pinned",
+                notes: null,
+                downloadable: true,
+                installed: allReady,
+                installed_bytes: allReady ? 1000 : null,
+                partial_bytes: 0,
+                quarantined: false,
+                state: allReady ? "installed" : "not_installed",
+                downloaded_bytes: allReady ? 1000 : 0,
+                total_bytes: 1000,
+                progress_pct: allReady ? 100 : 0,
+                last_error: null,
+                active_job_id: null,
+              },
+              {
+                id: "onnxruntime-cpu",
+                kind: "onnxruntime",
+                version: "1.20.1",
+                url: "https://example.com/ort.zip",
+                sha256: "b".repeat(64),
+                size_bytes: 1000,
+                dest_rel_path: "runtime/onnxruntime/onnxruntime.dll",
+                dest_path: "/data/runtime/onnxruntime/onnxruntime.dll",
+                license_note: "MIT",
+                manifest_status: "pinned",
+                notes: null,
+                downloadable: true,
+                installed: allReady,
+                installed_bytes: allReady ? 1000 : null,
+                partial_bytes: 0,
+                quarantined: false,
+                state: allReady ? "installed" : "not_installed",
+                downloaded_bytes: allReady ? 1000 : 0,
+                total_bytes: 1000,
+                progress_pct: allReady ? 100 : 0,
+                last_error: null,
+                active_job_id: null,
+              },
+              {
+                id: "yolo11n-pose",
+                kind: "pose_model",
+                version: "11n",
+                url: "https://example.com/y11.onnx",
+                sha256: "c".repeat(64),
+                size_bytes: 1000,
+                dest_rel_path: "models/pose/yolo11n-pose.onnx",
+                dest_path: "/data/models/pose/yolo11n-pose.onnx",
+                license_note: "AGPL-3.0",
+                manifest_status: "pinned",
+                notes: null,
+                downloadable: true,
+                installed: allReady,
+                installed_bytes: allReady ? 1000 : null,
+                partial_bytes: 0,
+                quarantined: false,
+                state: allReady ? "installed" : "not_installed",
+                downloaded_bytes: allReady ? 1000 : 0,
+                total_bytes: 1000,
+                progress_pct: allReady ? 100 : 0,
+                last_error: null,
+                active_job_id: null,
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url === "/api/runtime/download" && method === "POST") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { artifact_id: string };
+        downloadedIds.push(body.artifact_id);
+        return new Response(
+          JSON.stringify({
+            job_id: `dl-${body.artifact_id}`,
+            artifact_id: body.artifact_id,
+            status: "downloading",
+            dest_path: `/data/${body.artifact_id}`,
+          }),
+          { status: 202, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url === "/api/sessions" && method === "POST") {
+        return new Response(
+          JSON.stringify({
+            id: "sess-auto",
+            video_path: "/videos/auto.mp4",
+            proxy_path: null,
+            recorded_date: "2026-12-28",
+            date_source: "Filename",
+            duration_ms: 0,
+            fps: 0,
+            width: 0,
+            height: 0,
+            red_display_name: "홍프로",
+            blue_display_name: "청프로",
+            primary_corner: null,
+            ring_preset_id: null,
+            pose_model_id: null,
+            status: "registered",
+          }),
+          { status: 201, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url === "/api/sessions/sess-auto/analyze" && method === "POST") {
+        analyzeCalls += 1;
+        return new Response(
+          JSON.stringify({
+            job_id: "job-auto",
+            session_id: "sess-auto",
+            stage: "Queued",
+          }),
+          { status: 202, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ code: "NOT_FOUND", error: url }), {
+        status: 404,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    const user = userEvent.setup();
+    render(<UploadCalibratePage />);
+
+    expect(await screen.findByTestId("auto-setup-card")).toBeInTheDocument();
+    expect(screen.getByTestId("auto-setup-essentials-btn")).toBeInTheDocument();
+
+    await user.type(screen.getByLabelText("영상 파일 경로"), "/videos/auto.mp4");
+    await user.click(screen.getByRole("button", { name: "경로로 세션 등록" }));
+    await user.click(await screen.findByRole("button", { name: "분석 시작" }));
+
+    await waitFor(() => {
+      expect(downloadedIds).toEqual([
+        "ffmpeg-win-x64",
+        "onnxruntime-cpu",
+        "yolo11n-pose",
+      ]);
+      expect(analyzeCalls).toBe(1);
+    });
+  });
 });

@@ -635,11 +635,23 @@ pub async fn test_ai_provider(
                         ),
                         Err(msg) => (false, "binary_invalid".to_string(), msg),
                     },
-                    (None, None) => (
-                        false,
-                        "not_configured".to_string(),
-                        "llama-server binary is not configured".to_string(),
-                    ),
+                    (None, None) => {
+                        if provider_type == AiProviderType::ManagedLlama
+                            && crate::jobs::find_bundled_llama_bin(&state.data_dir).is_some()
+                        {
+                            (
+                                true,
+                                "configured".to_string(),
+                                "Bundled llama-server binary found".to_string(),
+                            )
+                        } else {
+                            (
+                                false,
+                                "not_configured".to_string(),
+                                "llama-server binary is not configured".to_string(),
+                            )
+                        }
+                    }
                 }
             }
         }

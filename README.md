@@ -14,33 +14,15 @@
 
 ---
 
-## Windows PC 로컬 빠른 실행 (3단계)
+## Windows PC 빠른 실행 (수동 설치 없음)
 
-### 1. 파일 다운로드
-[GitHub Releases](https://github.com/stimzerg/KoreaBoxingAnalysis/releases)에서 최신 릴리스의 아래 두 파일을 같은 폴더에 받습니다.
-- `KoreaBoxingAnalysis.exe`
-- `setup-windows-local.ps1`
+### 1. 실행 파일 다운로드 & 더블클릭
+[GitHub Releases](https://github.com/stimzerg/KoreaBoxingAnalysis/releases)에서 **`KoreaBoxingAnalysis.exe`** 하나만 받아 더블클릭하면 콘솔(검은 창) 없이 **네이티브 데스크톱 창(Microsoft Edge WebView2)**이 바로 열립니다. (창을 닫으면 백그라운드 서버도 함께 종료됩니다.)
 
-### 2. 런타임 자동 준비 (PowerShell)
-해당 폴더에서 PowerShell을 열고 아래 명령을 실행합니다.
-
-```powershell
-pwsh -ExecutionPolicy Bypass -File .\setup-windows-local.ps1 -InstallFfmpeg
-```
-
-- `KoreaBoxingAnalysis.exe`의 SHA-256 무결성 검증
-- `data\runtime\onnxruntime\`에 Microsoft 공식 ONNX Runtime DirectML(v1.20.1, MIT) 자동 배치 (`-OrtProvider cpu` 옵션으로 CPU 버전 선택 가능)
-- `ffmpeg`/`ffprobe` 확인 및 `winget` 설치 지원
-
-### 3. 실행 및 선택적 AI·포즈 모델 연결
-
-1. **포즈 ONNX 모델 배치 (`data\models\pose\`):**
-   - 개인 테스트용(AGPL-3.0): `python tools/export_onnx.py --model yolo26n-pose --output-dir data\models\pose`
-   - 상업/배포용(Apache-2.0): `rtmpose-m.onnx` + `rtmdet-m-person.onnx` 배치 (`python tools/export_onnx.py --model rtmpose-m` 참고)
-2. **로컬 무료 비전 AI 코칭(선택):** [Ollama](https://ollama.com) 설치 후 `ollama pull gemma4:e4b` 실행 (미설치 시에도 내장 오프라인 룰 코치·캘린더·비교 뷰·드릴 타이머가 모두 동작합니다)
-3. **앱 실행:**
-   - 탐색기에서 `KoreaBoxingAnalysis.exe`를 **더블클릭**하면 콘솔(검은 창) 없이 **네이티브 데스크톱 창(Microsoft Edge WebView2)**이 바로 열리며, 창을 닫으면 백그라운드 서버도 함께 종료됩니다.
-   - 포터블 데이터 저장(`./data`)이나 외부 브라우저 실행이 필요할 때만 아래 옵션을 사용합니다:
+### 2. 원클릭 자동 설치
+- 첫 영상 분석 화면에서 **`필수 구성 원클릭 자동 설치`**를 누르거나 곧바로 **`분석 시작`**을 누르면, 누락된 `FFmpeg + FFprobe`, `ONNX Runtime CPU`, `YOLO11n-Pose`(또는 상업용 Apache-2.0 `RTMPose-M + YOLOX-S`)를 SHA-256 검증과 함께 자동 다운로드·압축 해제하고 바로 분석을 시작합니다.
+- 무료 로컬 비전 AI 코칭이 필요하면 **`AI·런타임 설정 → 로컬 무료 비전 AI 원클릭 설치 (Gemma 4 E4B)`** 버튼으로 `llama-server` + `Gemma 4 E4B` + `mmproj`까지 앱 안에서 설치할 수 있습니다. (미설치 시에도 내장 오프라인 룰 코치가 동작합니다.)
+- **참고:** 선택적으로 포터블 폴더(`./data`)나 외부 브라우저가 필요할 때만 아래 옵션을 사용합니다.
 
 ```powershell
 .\KoreaBoxingAnalysis.exe --portable            # exe 옆 data\ 폴더에 데이터 저장
@@ -49,6 +31,8 @@ pwsh -ExecutionPolicy Bypass -File .\setup-windows-local.ps1 -InstallFfmpeg
 ```
 
 (`--port 9000`, `--data-dir <PATH>` 옵션 지원 · 기본 포트 `8765`가 이미 사용 중이면 자동으로 빈 포트를 선택합니다.)
+
+*(CLI 자동화/오프라인 준비용 스크립트 [scripts/setup-windows-local.ps1](scripts/setup-windows-local.ps1)도 계속 제공됩니다.)*
 
 ---
 

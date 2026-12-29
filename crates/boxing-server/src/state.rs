@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::jobs::{JobRuntimeOverrides, JobScheduler};
@@ -7,6 +7,31 @@ use crate::runtime_mgr::{default_manifest, RuntimeManager, RuntimeManifest};
 use boxing_coach::RoleModelCatalog;
 use boxing_storage::{SecretStore, StorageRepo};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+
+pub(crate) fn resolve_effective_media_bin(
+    data_dir: &Path,
+    fallback: &Path,
+    stem: &str,
+) -> PathBuf {
+    let rt_dir = data_dir.join("runtime").join("ffmpeg");
+    let exe_name = if cfg!(windows) {
+        format!("{stem}.exe")
+    } else {
+        stem.to_string()
+    };
+    let mut candidates = vec![rt_dir.join(&exe_name)];
+    if !cfg!(windows) {
+        candidates.push(rt_dir.join(format!("{stem}.exe")));
+    }
+    for candidate in candidates {
+        if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
+            if !meta.file_type().is_symlink() && meta.is_file() {
+                return candidate;
+            }
+        }
+    }
+    fallback.to_path_buf()
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -70,10 +95,18 @@ impl AppState {
         self
     }
 
+    pub fn effective_ffmpeg_bin(&self) -> PathBuf {
+        resolve_effective_media_bin(&self.data_dir, &self.ffmpeg_bin, "ffmpeg")
+    }
+
+    pub fn effective_ffprobe_bin(&self) -> PathBuf {
+        resolve_effective_media_bin(&self.data_dir, &self.ffprobe_bin, "ffprobe")
+    }
+
     pub(crate) fn job_runtime_overrides(&self) -> JobRuntimeOverrides {
         JobRuntimeOverrides {
-            ffmpeg_bin: self.ffmpeg_bin.clone(),
-            ffprobe_bin: self.ffprobe_bin.clone(),
+            ffmpeg_bin: self.effective_ffmpeg_bin(),
+            ffprobe_bin: self.effective_ffprobe_bin(),
             custom_dory_llama_bin: self.custom_dory_llama_bin.clone(),
         }
     }

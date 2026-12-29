@@ -49,10 +49,9 @@ fn map_runtime_error(err: RuntimeError) -> ApiError {
 pub async fn get_runtime_status(
     State(state): State<AppState>,
 ) -> ApiResult<Json<RuntimeStatusResponse>> {
-    let status = state
-        .runtime
-        .status(&state.ffmpeg_bin, &state.ffprobe_bin)
-        .await;
+    let ffmpeg_bin = state.effective_ffmpeg_bin();
+    let ffprobe_bin = state.effective_ffprobe_bin();
+    let status = state.runtime.status(&ffmpeg_bin, &ffprobe_bin).await;
     Ok(Json(status))
 }
 

@@ -4,38 +4,64 @@
     {
       "id": "ffmpeg-win-x64",
       "kind": "media_tool",
-      "version": "unpinned-template",
-      "url": "",
-      "sha256": "",
-      "size_bytes": 0,
+      "version": "9.1-essentials",
+      "url": "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip",
+      "sha256": "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd",
+      "size_bytes": 119467219,
       "dest_rel_path": "runtime/ffmpeg/ffmpeg.exe",
-      "license_note": "LGPL/GPL external subprocess only (never statically linked). Install ffmpeg and ffprobe side-by-side or add them to PATH.",
-      "status": "manual_only",
-      "notes": "Placeholder guide entry. Pin an official release archive URL and verified SHA-256 before enabling automated download, or place ffmpeg/ffprobe in PATH or runtime/ffmpeg/."
+      "archive_extract": [
+        {
+          "archive_path": "ffmpeg-9.1-essentials_build/bin/ffmpeg.exe",
+          "dest_rel_path": "runtime/ffmpeg/ffmpeg.exe"
+        },
+        {
+          "archive_path": "ffmpeg-9.1-essentials_build/bin/ffprobe.exe",
+          "dest_rel_path": "runtime/ffmpeg/ffprobe.exe"
+        }
+      ],
+      "license_note": "LGPL/GPL external subprocess only (GyanD/codexffmpeg essentials build; never statically linked).",
+      "status": "pinned",
+      "notes": "원클릭 자동 설치 지원: ffmpeg.exe + ffprobe.exe를 runtime/ffmpeg/에 자동 압축 해제합니다."
     },
     {
       "id": "onnxruntime-cpu",
       "kind": "onnxruntime",
-      "version": "unpinned-template",
-      "url": "",
-      "sha256": "",
-      "size_bytes": 0,
+      "version": "1.20.1",
+      "url": "https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/onnxruntime-win-x64-1.20.1.zip",
+      "sha256": "78d447051e48bd2e1e778bba378bec4ece11191c9e538cf7b2c4a4565e8f5581",
+      "size_bytes": 65585496,
       "dest_rel_path": "runtime/onnxruntime/onnxruntime.dll",
+      "archive_extract": [
+        {
+          "archive_path": "onnxruntime-win-x64-1.20.1/lib/onnxruntime.dll",
+          "dest_rel_path": "runtime/onnxruntime/onnxruntime.dll"
+        },
+        {
+          "archive_path": "onnxruntime-win-x64-1.20.1/lib/onnxruntime_providers_shared.dll",
+          "dest_rel_path": "runtime/onnxruntime/onnxruntime_providers_shared.dll"
+        }
+      ],
       "license_note": "MIT License (Microsoft ONNX Runtime). Loaded dynamically via ort load-dynamic.",
-      "status": "placeholder",
-      "notes": "Unpinned placeholder. Supply a verified Microsoft ONNX Runtime CPU release URL and real SHA-256 hash before enabling download."
+      "status": "pinned",
+      "notes": "기본 원클릭 CPU 런타임(추가 DirectML DLL 불필요). Microsoft 공식 v1.20.1 릴리스 ZIP에서 DLL만 추출합니다."
     },
     {
       "id": "onnxruntime-directml",
       "kind": "onnxruntime",
-      "version": "unpinned-template",
-      "url": "",
-      "sha256": "",
-      "size_bytes": 0,
+      "version": "1.20.1",
+      "url": "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/1.20.1/microsoft.ml.onnxruntime.directml.1.20.1.nupkg",
+      "sha256": "6763468507b7cfc777b1334b3e174c11a540ddacb7bd4354bc2e0ec89e56eec2",
+      "size_bytes": 15844459,
       "dest_rel_path": "runtime/onnxruntime/onnxruntime-directml.dll",
-      "license_note": "MIT License (Microsoft ONNX Runtime + DirectML Execution Provider). Default GPU acceleration pack on Windows for AMD/Intel/NVIDIA.",
-      "status": "placeholder",
-      "notes": "Unpinned placeholder. Supply a verified ONNX Runtime DirectML EP DLL package URL and real SHA-256 hash before enabling download."
+      "archive_extract": [
+        {
+          "archive_path": "runtimes/win-x64/native/onnxruntime.dll",
+          "dest_rel_path": "runtime/onnxruntime/onnxruntime-directml.dll"
+        }
+      ],
+      "license_note": "MIT License (Microsoft ONNX Runtime + DirectML Execution Provider). Requires Windows DirectML runtime.",
+      "status": "pinned",
+      "notes": "선택형 GPU 가속 런타임(AMD/Intel/NVIDIA). Microsoft 공식 NuGet 1.20.1 패키지에서 추출합니다."
     },
     {
       "id": "onnxruntime-cuda",
@@ -59,7 +85,7 @@
       "dest_rel_path": "models/pose/yolo26n-pose.onnx",
       "license_note": "Ultralytics AGPL-3.0 (Phase 1 personal evaluation only; weights are NOT committed to this Apache-2.0 repository).",
       "status": "placeholder",
-      "notes": "Default CPU-friendly baseline pose model. Export locally with tools/export_onnx.py --model yolo26n-pose, then pin the hosted URL and computed SHA-256."
+      "notes": "Unpinned placeholder. Default 1-click auto-setup uses verified yolo11n-pose (or Apache-2.0 rtmpose-m + yolox-s-person). Export locally with tools/export_onnx.py --model yolo26n-pose if desired."
     },
     {
       "id": "yolo26s-pose",
@@ -88,26 +114,50 @@
     {
       "id": "yolo11n-pose",
       "kind": "pose_model",
-      "version": "unpinned-template",
-      "url": "",
-      "sha256": "",
-      "size_bytes": 0,
+      "version": "11n-640",
+      "url": "https://huggingface.co/MikeLud/ObjectDetectionYOLO11-ONNX/resolve/825c176df32d880305b6acf562f7f3b2071cbc15/yolo11n-pose.onnx",
+      "sha256": "3f170e2b091fb37e4b0c4d36e90cf9d201592387b6210a1f10ad1fa9d1557199",
+      "size_bytes": 11830306,
       "dest_rel_path": "models/pose/yolo11n-pose.onnx",
       "license_note": "Ultralytics AGPL-3.0 (Phase 1 personal evaluation only; weights are NOT committed to this Apache-2.0 repository).",
-      "status": "placeholder",
-      "notes": "Legacy NMS-style pose model option. Export locally with tools/export_onnx.py --model yolo11n-pose, then pin the hosted URL and computed SHA-256."
+      "status": "pinned",
+      "notes": "기본 원클릭 포즈 모델([1,3,640,640] -> [1,56,8400], 픽셀 좌표 검증 완료)."
     },
     {
       "id": "rtmpose-m",
       "kind": "pose_model",
-      "version": "unpinned-template",
-      "url": "",
-      "sha256": "",
-      "size_bytes": 0,
+      "version": "body7-256x192-20230504",
+      "url": "https://huggingface.co/Tau-J/RTMPose/resolve/cd4d7095f5cfc9cfc4f46289bee91ea4a1e1d9fd/rtmposev1/onnx_sdk/rtmpose-m_simcc-body7_pt-body7_420e-256x192-e48f03d0_20230504.zip",
+      "sha256": "f7fbb6c5c11a1bb70f3d445e4ddec5d144ea89ad5649c081ef976f9b24a0b741",
+      "size_bytes": 50799818,
       "dest_rel_path": "models/pose/rtmpose-m.onnx",
+      "archive_extract": [
+        {
+          "archive_path": "20230831/rtmpose_onnx/rtmpose-m_simcc-body7_pt-body7_420e-256x192-e48f03d0_20230504/end2end.onnx",
+          "dest_rel_path": "models/pose/rtmpose-m.onnx"
+        }
+      ],
       "license_note": "Apache-2.0 (OpenMMLab RTMPose-M; commercial-friendly Phase 2 replacement option for AGPL YOLO models).",
-      "status": "placeholder",
-      "notes": "Unpinned placeholder. Pairs with Apache-2.0 companion person detector rtmdet-m-person (models/pose/rtmdet-m-person.onnx). Export via MMPose/MMDeploy SimCC pipeline (see tools/export_onnx.py --model rtmpose-m), then pin URL and real SHA-256."
+      "status": "pinned",
+      "notes": "상업용 Apache-2.0 원클릭 포즈 모델(SimCC 256x192). 동반 사람 검출 모델(yolox-s-person)과 함께 사용합니다."
+    },
+    {
+      "id": "yolox-s-person",
+      "kind": "pose_model",
+      "version": "humanart-640-3ef259a7",
+      "url": "https://huggingface.co/Tau-J/RTMPose/resolve/cd4d7095f5cfc9cfc4f46289bee91ea4a1e1d9fd/rtmposev1/onnx_sdk/yolox_s_8xb8-300e_humanart-3ef259a7.zip",
+      "sha256": "e8e8f51cb9c70ed1c3781ed12f1debf918d78cf94638554f1a467f704f627349",
+      "size_bytes": 33431899,
+      "dest_rel_path": "models/pose/yolox-s-person.onnx",
+      "archive_extract": [
+        {
+          "archive_path": "20230928/yolox_onnx/yolox_s_8xb8-300e_humanart-3ef259a7/end2end.onnx",
+          "dest_rel_path": "models/pose/yolox-s-person.onnx"
+        }
+      ],
+      "license_note": "Apache-2.0 (OpenMMLab/Megvii YOLOX-S HumanArt person detector paired with RTMPose-M).",
+      "status": "pinned",
+      "notes": "rtmpose-m과 짝으로 동작하는 상업용 Apache-2.0 원클릭 사람 검출 모델(640x640)."
     },
     {
       "id": "rtmdet-m-person",
@@ -119,19 +169,26 @@
       "dest_rel_path": "models/pose/rtmdet-m-person.onnx",
       "license_note": "Apache-2.0 (OpenMMLab RTMDet-M person detector paired with RTMPose-M for commercial-friendly top-down pose estimation).",
       "status": "placeholder",
-      "notes": "Unpinned placeholder companion detector for rtmpose-m. Export via MMDeploy or run tools/export_onnx.py --model rtmdet-m-person --hash-only <path>, then pin URL and real SHA-256."
+      "notes": "Unpinned placeholder companion detector option. For 1-click Apache-2.0 setup, use yolox-s-person instead."
     },
     {
       "id": "llama-server-vulkan-cpu",
       "kind": "llm_runtime",
-      "version": "unpinned-template",
-      "url": "",
-      "sha256": "",
-      "size_bytes": 0,
-      "dest_rel_path": "runtime/llama/llama-server-vulkan.exe",
+      "version": "b13791",
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13791/llama-b13791-bin-win-vulkan-x64.zip",
+      "sha256": "8b8e6a763365fbc0a1cbe3d782defa2e6dcc46b00cc744d49846df38b7ef238f",
+      "size_bytes": 31223593,
+      "dest_rel_path": "runtime/llama/llama-server.exe",
+      "archive_extract": [
+        {
+          "archive_path": "llama-server.exe",
+          "dest_rel_path": "runtime/llama/llama-server.exe"
+        }
+      ],
+      "extract_root_dlls_to": "runtime/llama",
       "license_note": "MIT License (ggml-org/llama.cpp standard release). Default managed sidecar when Ollama is not installed.",
-      "status": "placeholder",
-      "notes": "Unpinned placeholder. Pin an official ggml-org/llama.cpp Vulkan/CPU release URL and real SHA-256 before enabling automated download."
+      "status": "pinned",
+      "notes": "로컬 무료 비전 AI(Gemma 4) 원클릭 실행 엔진(Vulkan/CPU). Ollama 미설치 시 앱이 자동 실행·종료합니다."
     },
     {
       "id": "llama-server-cuda",
@@ -148,50 +205,50 @@
     {
       "id": "gemma4-e4b",
       "kind": "llm_model",
-      "version": "unpinned-template",
-      "url": "",
-      "sha256": "",
-      "size_bytes": 0,
+      "version": "Q4_K_M-bfc15c38",
+      "url": "https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF/resolve/bfc15c382204943c3a8fff0c750b94ae2364d7a3/gemma-4-E4B-it-Q4_K_M.gguf",
+      "sha256": "85a896a047553e842f25297ee5b031d64ff30147d9c4af17b1e4b394cd1fab87",
+      "size_bytes": 4977171584,
       "dest_rel_path": "models/llm/gemma4-e4b-q4_k_m.gguf",
       "license_note": "Apache-2.0 (Google Gemma 4 E4B). Default local multimodal coaching model.",
-      "status": "placeholder",
-      "notes": "Unpinned placeholder. Pin a fixed Hugging Face commit resolve URL (Q4_K_M or QAT Q4_0) and verified SHA-256 before enabling download."
+      "status": "pinned",
+      "notes": "기본 무료 로컬 AI 코칭 모델(Q4_K_M). 비전 분석을 쓰려면 gemma4-e4b-mmproj와 함께 설치하세요."
     },
     {
       "id": "gemma4-e4b-mmproj",
       "kind": "llm_model",
-      "version": "unpinned-template",
-      "url": "",
-      "sha256": "",
-      "size_bytes": 0,
+      "version": "BF16-bfc15c38",
+      "url": "https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF/resolve/bfc15c382204943c3a8fff0c750b94ae2364d7a3/mmproj-BF16.gguf",
+      "sha256": "ee01cba03fd9c71ea2ea722225d24a84f72e7197714367e550ef705ef8851bc6",
+      "size_bytes": 991552320,
       "dest_rel_path": "models/llm/gemma4-e4b-mmproj.gguf",
       "license_note": "Apache-2.0 (Google Gemma 4 E4B vision projector companion for llama-server).",
-      "status": "placeholder",
-      "notes": "Unpinned placeholder paired with gemma4-e4b when running llama-server instead of Ollama. Pin a fixed commit URL and verified SHA-256."
+      "status": "pinned",
+      "notes": "gemma4-e4b 비전(키프레임 이미지) 코칭용 프로젝터 가중치입니다."
     },
     {
       "id": "gemma4-12b",
       "kind": "llm_model",
-      "version": "unpinned-template",
-      "url": "",
-      "sha256": "",
-      "size_bytes": 0,
+      "version": "Q4_K_M-fc034cff",
+      "url": "https://huggingface.co/unsloth/gemma-4-12B-it-GGUF/resolve/fc034cfff751157913579611efad8462ac1be606/gemma-4-12b-it-Q4_K_M.gguf",
+      "sha256": "0a270ec9fe6b34f4a0d33992b6135117b484ebc4766ab76b51d4ae8c457e4c42",
+      "size_bytes": 7121861440,
       "dest_rel_path": "models/llm/gemma4-12b-q4_k_m.gguf",
       "license_note": "Apache-2.0 (Google Gemma 4 12B). Recommended upgrade for systems with >= 16GB RAM/VRAM.",
-      "status": "placeholder",
-      "notes": "Unpinned placeholder. Pin a fixed Hugging Face commit resolve URL (Q4_K_M) and verified SHA-256 before enabling download."
+      "status": "pinned",
+      "notes": "고사양 PC용 무료 로컬 AI 코칭 모델(Q4_K_M). 비전 분석을 쓰려면 gemma4-12b-mmproj와 함께 설치하세요."
     },
     {
       "id": "gemma4-12b-mmproj",
       "kind": "llm_model",
-      "version": "unpinned-template",
-      "url": "",
-      "sha256": "",
-      "size_bytes": 0,
+      "version": "BF16-fc034cff",
+      "url": "https://huggingface.co/unsloth/gemma-4-12B-it-GGUF/resolve/fc034cfff751157913579611efad8462ac1be606/mmproj-BF16.gguf",
+      "sha256": "2e269f906eb15169ee9ce880ea649bd6d42d4964c21f8ede10d0d0efc738bcbb",
+      "size_bytes": 175115840,
       "dest_rel_path": "models/llm/gemma4-12b-mmproj.gguf",
       "license_note": "Apache-2.0 (Google Gemma 4 12B vision projector companion for llama-server).",
-      "status": "placeholder",
-      "notes": "Unpinned placeholder paired with gemma4-12b when running llama-server instead of Ollama. Pin a fixed commit URL and verified SHA-256."
+      "status": "pinned",
+      "notes": "gemma4-12b 비전(키프레임 이미지) 코칭용 프로젝터 가중치입니다."
     },
     {
       "id": "dory2.0-4b",

@@ -203,7 +203,8 @@ async fn register_session_internal(
     }
 
     let video_path = Path::new(&req.video_path);
-    let probe = probe_video(&state.ffprobe_bin, video_path).await.ok();
+    let ffprobe_bin = state.effective_ffprobe_bin();
+    let probe = probe_video(&ffprobe_bin, video_path).await.ok();
     let mtime_unix = tokio::fs::metadata(video_path)
         .await
         .ok()
@@ -1207,8 +1208,9 @@ pub async fn export_session_clip(
         ));
     }
 
+    let ffmpeg_bin = state.effective_ffmpeg_bin();
     export_highlight_clip_mp4(
-        &state.ffmpeg_bin,
+        &ffmpeg_bin,
         &src_path,
         req.start_ms,
         req.end_ms,

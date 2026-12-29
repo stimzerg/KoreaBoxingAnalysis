@@ -15,6 +15,11 @@ import {
   PROVIDER_STATUS_LABELS,
   RUNTIME_STATE_LABELS,
 } from "../components/labels";
+import {
+  getArtifactFriendlyLabel,
+  getMissingEssentialArtifactIds,
+  getMissingLocalVisionAiIds,
+} from "../components/runtimeSetup";
 import type {
   AiProviderConfigView,
   AiProviderType,
@@ -71,6 +76,11 @@ const RECOACH_PROVIDER_OPTIONS: ReadonlyArray<{
   unsupportedReason?: string;
 }> = [
   { id: "ollama", label: "Google Gemma 4 (Ollama)", requiresConsent: false },
+  {
+    id: "managed_llama",
+    label: "Google Gemma 4 (앱 내장 원클릭 · 무료 로컬 비전 AI)",
+    requiresConsent: false,
+  },
   { id: "lmstudio", label: "LM Studio (로컬 OpenAI 호환)", requiresConsent: false },
   { id: "dory", label: "Dory2.0 4B (실험/텍스트 전용)", requiresConsent: false },
   { id: "claude", label: "Claude CLI (공식 로그인)", requiresConsent: true },
@@ -143,6 +153,7 @@ export function SettingsPage({
   // Download job tracking
   const [downloadJobByArtifact, setDownloadJobByArtifact] = useState<Record<string, string>>({});
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const [bulkInstallBusy, setBulkInstallBusy] = useState(false);
 
   const refreshRuntimeOnly = useCallback(async () => {
     try {
@@ -443,6 +454,75 @@ export function SettingsPage({
       setDownloadingId(null);
     }
   };
+
+  const handleBulkInstall = async (artifactIds: string[], groupLabel: string) => {
+    const targets = Array.from(new Set(artifactIds));
+    if (targets.length === 0) return;
+    setBulkInstallBusy(true);
+    setError(null);
+    setNotice(`${groupLabel} (${targets.length}종) 자동 다운로드를 시작했습니다.`);
+    try {
+      for (const id of targets) {
+        try {
+          const res = await downloadRuntimeArtifact(id);
+          setDownloadJobByArtifact((prev) => ({
+            ...prev,
+            [id]: res.job_id,
+          }));
+        } catch (err) {
+          if (err instanceof ApiClientError && (err.status === 409 || err.code === "DOWNLOAD_IN_PROGRESS")) {
+            continue;
+          }
+          throw err;
+        }
+      }
+      await refreshRuntimeOnly();
+    } catch (err) {
+      setError(
+        err instanceof ApiClientError
+          ? `일괄 설치 시작 실패 (${err.code}): ${err.message}`
+          : "일괄 설치 시작 중 오류가 발생했습니다.",
+      );
+    } finally {
+      setBulkInstallBusy(false);
+    }
+  };
+
+  const handleActivateBundledGemma4 = async () => {
+    setError(null);
+    setNotice(null);
+    try {
+      const saved = await upsertAiProvider("managed_llama", {
+        provider_type: "ManagedLlama",
+        display_name: "앱 내장 Gemma 4 (llama-server)",
+        default_model: "gemma4-e4b",
+        supports_vision: true,
+        enabled: true,
+        priority: 15,
+      });
+      setConfigs((prev) => [...prev.filter((c) => c.id !== saved.id), saved]);
+      setNotice("앱 내장 Gemma 4 (무료 로컬 비전 AI)를 기본 AI 코치로 활성화했습니다.");
+      onAiConfigChanged?.();
+    } catch (err) {
+      setError(
+        err instanceof ApiClientError
+          ? `활성화 실패 (${err.code}): ${err.message}`
+          : "내장 Gemma 4 활성화 중 오류가 발생했습니다.",
+      );
+    }
+  };
+
+  const missingEssentialIds = getMissingEssentialArtifactIds(runtime, defaultPoseModelId);
+  const missingLocalVisionAiIds = getMissingLocalVisionAiIds(runtime);
+  const localVisionAiReady = Boolean(
+    runtime &&
+      ["llama-server-vulkan-cpu", "gemma4-e4b", "gemma4-e4b-mmproj"].every((id) =>
+        runtime.artifacts.some((a) => a.id === id && a.installed),
+      ),
+  );
+  const bundledGemmaEnabled = configs.some(
+    (c) => c.id === "managed_llama" && c.enabled,
+  );
 
   const cliProviders = discovered.filter((d) => d.provider_type === "Cli");
   const localDetected = discovered.filter(
@@ -951,14 +1031,17 @@ export function SettingsPage({
                   const rtmdetReady = Boolean(
                     runtime?.artifacts.some((a) => a.id === "rtmdet-m-person" && a.installed),
                   );
-                  const commercialReady = rtmposeReady && rtmdetReady;
+                  const yoloxReady = Boolean(
+                    runtime?.artifacts.some((a) => a.id === "yolox-s-person" && a.installed),
+                  );
+                  const commercialReady = rtmposeReady && (rtmdetReady || yoloxReady);
                   return (
                     <span
                       className={`mission-pill ${commercialReady ? "pill-achieved" : "pill-partial"}`}
                     >
                       {commercialReady
                         ? "상업용 Apache-2.0 준비 완료"
-                        : "개인 평가 모드 (YOLO26)"}
+                        : "개인 평가 모드 (YOLO)"}
                     </span>
                   );
                 })()}
@@ -983,19 +1066,98 @@ export function SettingsPage({
                     setNotice(
                       next
                         ? `기본 포즈 모델이 '${next}'로 저장되었습니다.`
-                        : "기본 포즈 모델이 기본값(yolo26n-pose)으로 초기화되었습니다.",
+                        : "기본 포즈 모델이 자동 선택(기본: yolo11n-pose)으로 초기화되었습니다.",
                     );
                   }}
                 >
-                  <option value="">기본값 (yolo26n-pose · AGPL-3.0)</option>
+                  <option value="">자동 선택 (기본: yolo11n-pose · 원클릭 설치)</option>
+                  <option value="yolo11n-pose">yolo11n-pose (기본 원클릭 설치 · AGPL-3.0)</option>
                   <option value="yolo26n-pose">yolo26n-pose (경량 CPU · AGPL-3.0)</option>
                   <option value="yolo26s-pose">yolo26s-pose (균형 · AGPL-3.0)</option>
                   <option value="yolo26m-pose">yolo26m-pose (고정밀 GPU · AGPL-3.0)</option>
-                  <option value="yolo11n-pose">yolo11n-pose (레거시 NMS · AGPL-3.0)</option>
-                  <option value="rtmpose-m">rtmpose-m (상업용 Apache-2.0 · RTMDet 동반 필요)</option>
+                  <option value="rtmpose-m">rtmpose-m (상업용 Apache-2.0 · 원클릭 설치 지원)</option>
                 </select>
               </div>
             </div>
+
+            {missingEssentialIds.length > 0 ||
+            missingLocalVisionAiIds.length > 0 ||
+            localVisionAiReady ? (
+              <div
+                className="panel-card"
+                data-testid="settings-bulk-install-bar"
+                style={{
+                  marginBottom: "1rem",
+                  padding: "0.85rem 1rem",
+                  background: "rgba(15, 23, 42, 0.7)",
+                  borderColor: "rgba(59, 130, 246, 0.4)",
+                }}
+              >
+                <div className="settings-card-head">
+                  <div>
+                    <strong>원클릭 자동 설치</strong>
+                    <p className="muted-text" style={{ margin: "0.2rem 0 0" }}>
+                      수동 배치 없이 버튼 한 번으로 SHA-256 검증된 공식 바이너리와 가중치를 다운로드·압축 해제합니다.
+                    </p>
+                  </div>
+                  <div className="header-actions" style={{ flexWrap: "wrap" }}>
+                    {missingEssentialIds.length > 0 ? (
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        data-testid="settings-install-essentials-btn"
+                        disabled={bulkInstallBusy}
+                        onClick={() =>
+                          void handleBulkInstall(missingEssentialIds, "필수 분석 구성")
+                        }
+                      >
+                        필수 분석 구성 원클릭 설치 ({missingEssentialIds.length}종)
+                      </button>
+                    ) : null}
+                    {missingLocalVisionAiIds.length > 0 ? (
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        data-testid="settings-install-gemma-btn"
+                        disabled={bulkInstallBusy}
+                        onClick={() =>
+                          void handleBulkInstall(
+                            missingLocalVisionAiIds,
+                            "로컬 무료 비전 AI (Gemma 4 E4B)",
+                          )
+                        }
+                      >
+                        로컬 무료 비전 AI 원클릭 설치 (Gemma 4 E4B)
+                      </button>
+                    ) : null}
+                    {localVisionAiReady ? (
+                      bundledGemmaEnabled ? (
+                        <span
+                          className="mission-pill pill-achieved"
+                          data-testid="settings-bundled-gemma-enabled-pill"
+                        >
+                          내장 Gemma 4 활성화됨
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          data-testid="settings-activate-bundled-gemma-btn"
+                          onClick={() => void handleActivateBundledGemma4()}
+                        >
+                          내장 Gemma 4 기본 코치로 활성화
+                        </button>
+                      )
+                    ) : null}
+                  </div>
+                </div>
+                {missingEssentialIds.length > 0 ? (
+                  <p className="muted-text" style={{ margin: "0.45rem 0 0", fontSize: "0.82rem" }}>
+                    필수 설치 대상: {missingEssentialIds.map((id) => getArtifactFriendlyLabel(id)).join(" · ")}
+                  </p>
+                ) : null}
+              </div>
+            ) : null}
 
             <div className="artifact-list">
               {(runtime?.artifacts ?? []).map((art) => {
