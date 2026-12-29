@@ -24,6 +24,10 @@ import { DATE_SOURCE_LABELS, formatBytes, formatDurationMs } from "../components
 import {
   getArtifactFriendlyLabel,
   getMissingEssentialArtifactIds,
+  isPoseModelSelectable,
+  normalizeSelectablePoseModelId,
+  POSE_MODEL_OPTIONS,
+  POSE_MODEL_STORAGE_KEY,
 } from "../components/runtimeSetup";
 import {
   DEFAULT_BLUE_NAME,
@@ -37,18 +41,87 @@ import {
   type SessionRow,
 } from "../types/api";
 
-export const POSE_MODEL_STORAGE_KEY = "kba_default_pose_model_id";
-export const POSE_MODEL_OPTIONS: ReadonlyArray<{ id: string; label: string }> = [
-  { id: "", label: "자동 선택 (기본: yolo11n-pose · 원클릭 설치)" },
-  { id: "yolo11n-pose", label: "yolo11n-pose (기본 원클릭 설치 · AGPL-3.0)" },
-  { id: "yolo26n-pose", label: "yolo26n-pose (경량 CPU · AGPL-3.0)" },
-  { id: "yolo26s-pose", label: "yolo26s-pose (균형 · AGPL-3.0)" },
-  { id: "yolo26m-pose", label: "yolo26m-pose (고정밀 GPU · AGPL-3.0)" },
-  { id: "rtmpose-m", label: "rtmpose-m (상업용 Apache-2.0 · 원클릭 설치 지원)" },
-];
+export { POSE_MODEL_OPTIONS, POSE_MODEL_STORAGE_KEY };
+
+async function extractVideoFirstFrameUrl(file: File): Promise<string | null> {
+  if (
+    typeof document === "undefined" ||
+    typeof URL === "undefined" ||
+    typeof URL.createObjectURL !== "function"
+  ) {
+    return null;
+  }
+  let objectUrl: string;
+  try {
+    objectUrl = URL.createObjectURL(file);
+  } catch {
+    return null;
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const video = document.createElement("video");
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = "metadata";
+
+    const finish = (result: string | null) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      video.onloadeddata = null;
+      video.onerror = null;
+      try {
+        video.removeAttribute("src");
+        video.load();
+      } catch {
+        // Ignore cleanup errors in headless/test DOMs
+      }
+      if (typeof URL.revokeObjectURL === "function") {
+        try {
+          URL.revokeObjectURL(objectUrl);
+        } catch {
+          // Ignore revoke failures
+        }
+      }
+      resolve(result);
+    };
+
+    const timer = window.setTimeout(() => finish(null), 2500);
+
+    video.onerror = () => finish(null);
+    video.onloadeddata = () => {
+      try {
+        if (!video.videoWidth || !video.videoHeight) {
+          finish(null);
+          return;
+        }
+        const canvas = document.createElement("canvas");
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          finish(null);
+          return;
+        }
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+        finish(canvas.toDataURL("image/jpeg", 0.8));
+      } catch {
+        finish(null);
+      }
+    };
+
+    try {
+      video.src = objectUrl;
+    } catch {
+      finish(null);
+    }
+  });
+}
 
 export interface UploadCalibratePageProps {
   onOpenSession?: (sessionId: string) => void;
+  aiStatusLabel?: string;
+  onNavigateSettings?: () => void;
 }
 
 type ToolMode = "drag" | "sequentialCorners" | "redPost" | "bluePost";
@@ -172,7 +245,11 @@ function toNormalizedPoint(
   };
 }
 
-export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps) {
+export function UploadCalibratePage({
+  onOpenSession,
+  aiStatusLabel,
+  onNavigateSettings,
+}: UploadCalibratePageProps) {
   const [videoPath, setVideoPath] = useState("");
   const [redName, setRedName] = useState("");
   const [blueName, setBlueName] = useState("");
@@ -239,6 +316,7 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
       .then((rt) => {
         if (!active || !rt || !Array.isArray(rt.artifacts)) return;
         setRuntimeStatus(rt);
+        setSelectedPoseModelId((prev) => normalizeSelectablePoseModelId(rt, prev));
       })
       .catch(() => {
         // Non-blocking when runtime status endpoint is unavailable
@@ -280,7 +358,39 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
       const res = await pickVideoDialog();
       if (!res.cancelled && res.video_path) {
         setVideoPath(res.video_path);
-        setNotice(`선택된 파일: ${res.video_path}`);
+        const validCalib = resolveValidatedCalibration();
+        if (!validCalib) {
+          setNotice(`선택된 파일: ${res.video_path}`);
+          return;
+        }
+        setBusy(true);
+        try {
+          const session = await createSession({
+            video_path: res.video_path,
+            red_display_name: redName.trim() || undefined,
+            blue_display_name: blueName.trim() || undefined,
+            red_profile_id: redProfileId.trim() || undefined,
+            blue_profile_id: blueProfileId.trim() || undefined,
+            primary_corner: primaryCorner || undefined,
+            ring_preset_id: selectedPresetId || undefined,
+            calibration: validCalib,
+            recorded_date: recordedDate.trim() || undefined,
+          });
+          setRegisteredSession(session);
+          setActiveJob(null);
+          setNotice(
+            `세션 등록 완료: ${session.red_display_name} vs ${session.blue_display_name} — '분석 시작'을 눌러 바로 분석하세요.`,
+          );
+        } catch (regErr) {
+          if (regErr instanceof ApiClientError) {
+            setError(`자동 세션 등록 실패 (${regErr.code}): ${regErr.message}`);
+          } else {
+            setError("자동 세션 등록 중 오류가 발생했습니다. '경로로 세션 등록' 버튼을 눌러 다시 시도해 주세요.");
+          }
+          setNotice(`선택된 파일: ${res.video_path}`);
+        } finally {
+          setBusy(false);
+        }
       }
     } catch (err) {
       if (
@@ -320,6 +430,18 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
       setActiveJob(null);
       setPendingUploadFile(null);
       setNotice(`업로드 완료: ${file.name}`);
+      if (!activePreviewUrlRef.current) {
+        void extractVideoFirstFrameUrl(file).then((previewUrl) => {
+          if (
+            previewUrl &&
+            isMountedRef.current &&
+            !activePreviewUrlRef.current
+          ) {
+            activePreviewUrlRef.current = previewUrl;
+            setFramePreviewUrl(previewUrl);
+          }
+        });
+      }
     } catch (err) {
       if (err instanceof ApiClientError) {
         setError(`업로드 실패 (${err.code}): ${err.message}`);
@@ -449,13 +571,14 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
     }
   };
 
-  const startAnalyzeNow = async (sessionId: string) => {
+  const startAnalyzeNow = async (sessionId: string, modelIdOverride?: string) => {
+    const modelId = modelIdOverride ?? selectedPoseModelId;
     setBusy(true);
     setError(null);
     try {
-      const res = selectedPoseModelId
+      const res = modelId
         ? await analyzeSession(sessionId, {
-            pose_model_id: selectedPoseModelId,
+            pose_model_id: modelId,
           })
         : await analyzeSession(sessionId);
       setActiveJob({ jobId: res.job_id, stage: res.stage });
@@ -472,7 +595,7 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
 
   const installEssentials = async (
     artifactIds: string[],
-    opts?: { thenAnalyzeSessionId?: string },
+    opts?: { thenAnalyzeSessionId?: string; poseModelId?: string },
   ) => {
     const targets = Array.from(new Set(artifactIds));
     if (targets.length === 0) return;
@@ -536,7 +659,7 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
             setNotice("필수 구성 자동 설치가 완료되었습니다.");
             setAutoSetupTargets([]);
             if (opts?.thenAnalyzeSessionId) {
-              await startAnalyzeNow(opts.thenAnalyzeSessionId);
+              await startAnalyzeNow(opts.thenAnalyzeSessionId, opts.poseModelId);
             }
             return;
           }
@@ -562,12 +685,30 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
 
   const handleAnalyze = async () => {
     if (!registeredSession) return;
-    const missing = getMissingEssentialArtifactIds(runtimeStatus, selectedPoseModelId);
+    let effectiveRt = runtimeStatus;
+    if (!effectiveRt) {
+      const fresh = await getRuntimeStatus().catch(() => null);
+      if (fresh && Array.isArray(fresh.artifacts)) {
+        effectiveRt = fresh;
+        setRuntimeStatus(fresh);
+      }
+    }
+    const effectiveModelId = normalizeSelectablePoseModelId(
+      effectiveRt,
+      selectedPoseModelId,
+    );
+    if (effectiveModelId !== selectedPoseModelId) {
+      setSelectedPoseModelId(effectiveModelId);
+    }
+    const missing = getMissingEssentialArtifactIds(effectiveRt, effectiveModelId);
     if (missing.length > 0) {
-      await installEssentials(missing, { thenAnalyzeSessionId: registeredSession.id });
+      await installEssentials(missing, {
+        thenAnalyzeSessionId: registeredSession.id,
+        poseModelId: effectiveModelId,
+      });
       return;
     }
-    await startAnalyzeNow(registeredSession.id);
+    await startAnalyzeNow(registeredSession.id, effectiveModelId);
   };
 
   const handleSelectPreset = (presetId: string) => {
@@ -860,6 +1001,39 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
             })}
           </div>
         </section>
+      ) : runtimeStatus ? (
+        <section
+          className="panel-card"
+          data-testid="upload-ready-strip"
+          aria-label="분석 준비 완료 상태"
+          style={{ marginBottom: "1rem", padding: "0.75rem 1rem" }}
+        >
+          <div className="settings-card-head">
+            <div style={{ display: "flex", alignItems: "center", gap: "0.65rem", flexWrap: "wrap" }}>
+              <span className="mission-pill pill-achieved">분석 준비 완료</span>
+              <span className="muted-text">
+                포즈 모델:{" "}
+                <strong>
+                  {selectedPoseModelId || "자동 선택 (yolo11n-pose)"}
+                </strong>
+                {aiStatusLabel ? (
+                  <>
+                    {" · "}AI 코치: <strong>{aiStatusLabel}</strong>
+                  </>
+                ) : null}
+              </span>
+            </div>
+            {onNavigateSettings ? (
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={onNavigateSettings}
+              >
+                설정 변경
+              </button>
+            ) : null}
+          </div>
+        </section>
       ) : null}
 
       <div className="upload-layout">
@@ -1115,9 +1289,22 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
                   <select
                     id="pose-model-select"
                     value={selectedPoseModelId}
-                    onChange={(e) => setSelectedPoseModelId(e.target.value)}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      setSelectedPoseModelId(next);
+                      try {
+                        if (next) {
+                          window.localStorage.setItem(POSE_MODEL_STORAGE_KEY, next);
+                        } else {
+                          window.localStorage.removeItem(POSE_MODEL_STORAGE_KEY);
+                        }
+                      } catch {
+                        // Ignore storage failures
+                      }
+                    }}
                   >
                     {POSE_MODEL_OPTIONS.map((opt) => {
+                      const selectable = isPoseModelSelectable(runtimeStatus, opt.id);
                       const installed = opt.id
                         ? Boolean(
                             runtimeStatus?.artifacts.some(
@@ -1126,9 +1313,13 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
                           )
                         : false;
                       return (
-                        <option key={opt.id || "default"} value={opt.id}>
+                        <option
+                          key={opt.id || "default"}
+                          value={opt.id}
+                          disabled={!selectable}
+                        >
                           {opt.label}
-                          {installed ? " (설치됨)" : ""}
+                          {installed ? " (설치됨)" : !selectable ? " (수동 배치 필요)" : ""}
                         </option>
                       );
                     })}

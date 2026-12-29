@@ -266,10 +266,15 @@ export function App() {
             onOpenSession={openSession}
             onNavigateUpload={() => navigate({ view: "upload" })}
             onNavigateCompare={openCompare}
+            onNavigateSettings={() => navigate({ view: "settings" })}
             aiStatusLabel={aiStatusLabel}
           />
         ) : route.view === "upload" ? (
-          <UploadCalibratePage onOpenSession={openSession} />
+          <UploadCalibratePage
+            onOpenSession={openSession}
+            aiStatusLabel={aiStatusLabel}
+            onNavigateSettings={() => navigate({ view: "settings" })}
+          />
         ) : route.view === "analysis" ? (
           <AnalysisPage
             key={route.sessionId}
@@ -296,6 +301,7 @@ export function App() {
           <SettingsPage
             onBackToCalendar={() => navigate({ view: "calendar" })}
             onOpenSession={openSession}
+            onNavigateUpload={() => navigate({ view: "upload" })}
             onAiConfigChanged={refreshAiBadge}
           />
         )}

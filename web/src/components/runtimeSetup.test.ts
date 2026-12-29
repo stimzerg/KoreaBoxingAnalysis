@@ -2,8 +2,11 @@ import { describe, expect, it } from "vitest";
 import type { RuntimeArtifactStatus, RuntimeStatusResponse } from "../types/api";
 import {
   getArtifactFriendlyLabel,
+  getInstalledBundledGemmaModels,
   getMissingEssentialArtifactIds,
   getMissingLocalVisionAiIds,
+  isPoseModelSelectable,
+  normalizeSelectablePoseModelId,
 } from "./runtimeSetup";
 
 function makeArtifact(
@@ -127,5 +130,40 @@ describe("runtimeSetup helpers", () => {
     ]);
     expect(getArtifactFriendlyLabel("ffmpeg-win-x64")).toContain("FFmpeg");
     expect(getArtifactFriendlyLabel("custom-id")).toBe("custom-id");
+  });
+
+  it("guards placeholder pose models and detects installed bundled Gemma 4 E4B/12B", () => {
+    const rt = makeRuntime([
+      makeArtifact("yolo11n-pose", "pose_model", { downloadable: true }),
+      makeArtifact("yolo26n-pose", "pose_model", { downloadable: false, installed: false }),
+      makeArtifact("yolo26s-pose", "pose_model", { downloadable: false, installed: true }),
+      makeArtifact("llama-server-vulkan-cpu", "llm_runtime", { installed: true }),
+      makeArtifact("gemma4-e4b", "llm_model", { installed: true }),
+      makeArtifact("gemma4-e4b-mmproj", "llm_model", { installed: true }),
+      makeArtifact("gemma4-12b", "llm_model", { installed: true }),
+      makeArtifact("gemma4-12b-mmproj", "llm_model", { installed: false }),
+    ]);
+
+    expect(isPoseModelSelectable(rt, "")).toBe(true);
+    expect(isPoseModelSelectable(rt, "yolo11n-pose")).toBe(true);
+    expect(isPoseModelSelectable(rt, "yolo26n-pose")).toBe(false);
+    expect(isPoseModelSelectable(rt, "yolo26s-pose")).toBe(true);
+    expect(isPoseModelSelectable(rt, "unlisted-model")).toBe(true);
+    expect(normalizeSelectablePoseModelId(rt, "yolo26n-pose")).toBe("");
+    expect(normalizeSelectablePoseModelId(rt, "yolo11n-pose")).toBe("yolo11n-pose");
+
+    expect(getInstalledBundledGemmaModels(rt)).toEqual([
+      {
+        id: "gemma4-e4b",
+        label: "앱 내장 Gemma 4 E4B (로컬 비전 AI)",
+        hasVision: true,
+      },
+      {
+        id: "gemma4-12b",
+        label: "앱 내장 Gemma 4 12B (고사양 로컬 텍스트 AI)",
+        hasVision: false,
+      },
+    ]);
+    expect(getMissingLocalVisionAiIds(rt, "12b")).toEqual(["gemma4-12b-mmproj"]);
   });
 });

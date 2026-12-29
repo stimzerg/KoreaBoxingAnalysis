@@ -637,4 +637,154 @@ describe("SettingsPage", () => {
     await user.selectOptions(poseSelect, "rtmpose-m");
     expect(window.localStorage.getItem("kba_default_pose_model_id")).toBe("rtmpose-m");
   });
+
+  it("renders Quick Start card, switches default AI cleanly by disabling competing provider, persists cloud consent in DB payload only, and navigates to upload", async () => {
+    window.localStorage.clear();
+    const putCalls: Array<{ id: string; body: Record<string, unknown> }> = [];
+    const onNavigateUpload = vi.fn();
+
+    const rtWithGemma = {
+      ...MOCK_RUNTIME,
+      ffmpeg_found: true,
+      ffprobe_found: true,
+      artifacts: [
+        { ...MOCK_RUNTIME.artifacts[0], id: "onnxruntime-cpu", kind: "onnxruntime", installed: true, downloadable: true },
+        { ...MOCK_RUNTIME.artifacts[0], id: "yolo11n-pose", kind: "pose_model", installed: true, downloadable: true },
+        { ...MOCK_RUNTIME.artifacts[0], id: "yolo26n-pose", kind: "pose_model", installed: false, downloadable: false },
+        { ...MOCK_RUNTIME.artifacts[0], id: "llama-server-vulkan-cpu", kind: "llm_runtime", installed: true, downloadable: true },
+        { ...MOCK_RUNTIME.artifacts[0], id: "gemma4-e4b", kind: "llm_model", installed: true, downloadable: true },
+        { ...MOCK_RUNTIME.artifacts[0], id: "gemma4-e4b-mmproj", kind: "llm_model", installed: true, downloadable: true },
+      ],
+    };
+
+    const aiState = {
+      discovered: [],
+      configs: [
+        {
+          id: "ollama",
+          provider_type: "Ollama",
+          display_name: "Google Gemma 4 (Ollama)",
+          base_url: "http://127.0.0.1:11434",
+          default_model: "gemma4:e4b",
+          supports_vision: true,
+          default_params_json: "{}",
+          has_api_key: false,
+          secret_ref: null,
+          enabled: true,
+          priority: 10,
+          updated_at: "2026-12-28T10:00:00Z",
+        },
+        {
+          id: "anthropic",
+          provider_type: "Anthropic",
+          display_name: "Anthropic API",
+          base_url: null,
+          default_model: "claude-sonnet-4-20250514",
+          supports_vision: true,
+          default_params_json: "{}",
+          has_api_key: true,
+          secret_ref: "anthropic",
+          enabled: false,
+          priority: 50,
+          updated_at: "2026-12-28T10:00:00Z",
+        },
+      ],
+    };
+
+    fetchMock.mockImplementation((input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/ai/providers") {
+        return Promise.resolve(
+          new Response(JSON.stringify(aiState), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url === "/api/runtime/status") {
+        return Promise.resolve(
+          new Response(JSON.stringify(rtWithGemma), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.startsWith("/api/ai/providers/") && init?.method === "PUT") {
+        const id = url.replace("/api/ai/providers/", "");
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        putCalls.push({ id, body });
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              id,
+              provider_type: body.provider_type ?? "ManagedLlama",
+              display_name: body.display_name ?? id,
+              base_url: body.base_url ?? null,
+              default_model: body.default_model ?? null,
+              supports_vision: body.supports_vision ?? true,
+              default_params_json: body.default_params_json ?? "{}",
+              has_api_key: id === "anthropic",
+              secret_ref: id === "anthropic" ? "anthropic" : null,
+              enabled: body.enabled ?? false,
+              priority: body.priority ?? 1,
+              updated_at: "2026-12-28T10:00:00Z",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    });
+
+    const user = userEvent.setup();
+    render(<SettingsPage onNavigateUpload={onNavigateUpload} />);
+
+    expect(await screen.findByTestId("settings-quickstart-card")).toBeInTheDocument();
+    expect(screen.getByText("필수 구성 준비 완료")).toBeInTheDocument();
+
+    // Non-downloadable placeholder pose model option is disabled
+    const poseSelect = screen.getByLabelText("기본 포즈 추정 모델") as HTMLSelectElement;
+    const yolo26Option = Array.from(poseSelect.options).find((o) => o.value === "yolo26n-pose");
+    expect(yolo26Option).toBeDisabled();
+
+    // Activate bundled Gemma 4 -> disables competing ollama and sets priority=1 on managed_llama
+    await user.click(screen.getByTestId("settings-activate-bundled-gemma-btn"));
+    await waitFor(() => {
+      expect(putCalls.some((p) => p.id === "ollama" && p.body.enabled === false)).toBe(true);
+      expect(
+        putCalls.some(
+          (p) => p.id === "managed_llama" && p.body.enabled === true && p.body.priority === 1,
+        ),
+      ).toBe(true);
+    });
+
+    // Switch default AI coach to Anthropic API -> requires consent checkbox, stores consent only in PUT payload
+    putCalls.length = 0;
+    const defaultAiSelect = screen.getByLabelText("기본 분석 AI 코치");
+    await user.selectOptions(defaultAiSelect, "anthropic");
+    const applyBtn = screen.getByTestId("settings-apply-default-ai-btn");
+    expect(applyBtn).toBeDisabled();
+    await user.click(screen.getByLabelText(/외부 CLI\/클라우드 제공자를 기본 AI 코치로 사용할 때/));
+    expect(applyBtn).toBeEnabled();
+    await user.click(applyBtn);
+
+    await waitFor(() => {
+      expect(putCalls.some((p) => p.id === "anthropic")).toBe(true);
+    });
+    const antPut = putCalls.find((p) => p.id === "anthropic")!;
+    expect(antPut.body.enabled).toBe(true);
+    expect(antPut.body.priority).toBe(1);
+    expect(JSON.parse(String(antPut.body.default_params_json))).toMatchObject({
+      cloud_consent_granted: true,
+    });
+    expect(window.localStorage.length).toBe(0);
+
+    await user.click(screen.getByTestId("settings-go-upload-btn"));
+    expect(onNavigateUpload).toHaveBeenCalledTimes(1);
+  });
 });

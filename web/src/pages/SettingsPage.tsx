@@ -17,8 +17,13 @@ import {
 } from "../components/labels";
 import {
   getArtifactFriendlyLabel,
+  getInstalledBundledGemmaModels,
   getMissingEssentialArtifactIds,
   getMissingLocalVisionAiIds,
+  isPoseModelSelectable,
+  normalizeSelectablePoseModelId,
+  POSE_MODEL_OPTIONS,
+  POSE_MODEL_STORAGE_KEY,
 } from "../components/runtimeSetup";
 import type {
   AiProviderConfigView,
@@ -32,6 +37,7 @@ import type {
 export interface SettingsPageProps {
   onBackToCalendar?: () => void;
   onOpenSession?: (sessionId: string) => void;
+  onNavigateUpload?: () => void;
   onAiConfigChanged?: () => void;
 }
 
@@ -105,9 +111,36 @@ function safeParseJsonObject(raw: string | undefined): Record<string, unknown> {
   }
 }
 
+function resolveDefaultAiSelection(configs: AiProviderConfigView[]): string {
+  const enabled = configs
+    .filter((c) => c.enabled)
+    .sort((a, b) => a.priority - b.priority);
+  const top = enabled[0];
+  if (!top) return "rule";
+  if (top.id === "managed_llama" || top.provider_type === "ManagedLlama") {
+    const model =
+      top.default_model === "gemma4-12b" ? "gemma4-12b" : "gemma4-e4b";
+    return `managed_llama:${model}`;
+  }
+  return top.id;
+}
+
+const CLOUD_DEFAULT_IDS = new Set([
+  "anthropic",
+  "openai",
+  "gemini",
+  "openai-compat",
+]);
+const CLI_DEFAULT_IDS = new Set(["claude", "codex", "gemini-cli"]);
+
+function requiresConsentForDefault(selection: string): boolean {
+  return CLOUD_DEFAULT_IDS.has(selection) || CLI_DEFAULT_IDS.has(selection);
+}
+
 export function SettingsPage({
   onBackToCalendar,
   onOpenSession,
+  onNavigateUpload,
   onAiConfigChanged,
 }: SettingsPageProps) {
   const [discovered, setDiscovered] = useState<DiscoveredProvider[]>([]);
@@ -136,15 +169,17 @@ export function SettingsPage({
   const [cloudModels, setCloudModels] = useState<Record<string, string>>({});
   const [cloudConsentGranted, setCloudConsentGranted] = useState(false);
 
-  // Re-coach state
+  // Re-coach & Quick Start default AI/pose state
   const [selectedSessionId, setSelectedSessionId] = useState("");
   const [defaultPoseModelId, setDefaultPoseModelId] = useState<string>(() => {
     try {
-      return window.localStorage.getItem("kba_default_pose_model_id") ?? "";
+      return window.localStorage.getItem(POSE_MODEL_STORAGE_KEY) ?? "";
     } catch {
       return "";
     }
   });
+  const [defaultAiSelection, setDefaultAiSelection] = useState<string>("rule");
+  const [defaultAiBusy, setDefaultAiBusy] = useState(false);
   const [selectedProviderId, setSelectedProviderId] = useState("ollama");
   const [recoachModelOverride, setRecoachModelOverride] = useState("");
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
@@ -154,6 +189,7 @@ export function SettingsPage({
   const [downloadJobByArtifact, setDownloadJobByArtifact] = useState<Record<string, string>>({});
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [bulkInstallBusy, setBulkInstallBusy] = useState(false);
+  const [bulkDownloadIds, setBulkDownloadIds] = useState<string[]>([]);
 
   const refreshRuntimeOnly = useCallback(async () => {
     try {
@@ -163,6 +199,26 @@ export function SettingsPage({
       // Leave current runtime list intact on transient refresh failure
     }
   }, []);
+
+  const hasDownloadingArtifact = Boolean(
+    runtime?.artifacts.some((a) => a.state === "downloading"),
+  );
+  const hasPendingBulk = bulkDownloadIds.some((id) => {
+    const art = runtime?.artifacts.find((a) => a.id === id);
+    return !art || (!art.installed && art.state !== "error" && art.state !== "quarantined");
+  });
+
+  useEffect(() => {
+    if (!hasDownloadingArtifact && !hasPendingBulk) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      void refreshRuntimeOnly();
+    }, 1500);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [hasDownloadingArtifact, hasPendingBulk, refreshRuntimeOnly]);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -176,7 +232,9 @@ export function SettingsPage({
 
       setDiscovered(aiRes.discovered);
       setConfigs(aiRes.configs);
+      setDefaultAiSelection(resolveDefaultAiSelection(aiRes.configs));
       setRuntime(rtRes);
+      setDefaultPoseModelId((prev) => normalizeSelectablePoseModelId(rtRes, prev));
       setSessions(sessRes);
 
       const firstSession = sessRes[0];
@@ -459,6 +517,7 @@ export function SettingsPage({
     const targets = Array.from(new Set(artifactIds));
     if (targets.length === 0) return;
     setBulkInstallBusy(true);
+    setBulkDownloadIds((prev) => Array.from(new Set([...prev, ...targets])));
     setError(null);
     setNotice(`${groupLabel} (${targets.length}종) 자동 다운로드를 시작했습니다.`);
     try {
@@ -488,41 +547,175 @@ export function SettingsPage({
     }
   };
 
-  const handleActivateBundledGemma4 = async () => {
+  const installedBundledGemmaModels = getInstalledBundledGemmaModels(runtime);
+
+  const activateDefaultAiProvider = async (target: string) => {
     setError(null);
     setNotice(null);
+
+    if (requiresConsentForDefault(target) && !cloudConsentGranted) {
+      setError(
+        "외부 CLI/클라우드 제공자를 기본 AI 코치로 사용하려면 외부 클라우드 전송 동의에 체크해 주세요.",
+      );
+      return;
+    }
+
+    const targetId = target.startsWith("managed_llama:")
+      ? "managed_llama"
+      : target;
+
+    setDefaultAiBusy(true);
     try {
-      const saved = await upsertAiProvider("managed_llama", {
-        provider_type: "ManagedLlama",
-        display_name: "앱 내장 Gemma 4 (llama-server)",
-        default_model: "gemma4-e4b",
-        supports_vision: true,
-        enabled: true,
-        priority: 15,
-      });
-      setConfigs((prev) => [...prev.filter((c) => c.id !== saved.id), saved]);
-      setNotice("앱 내장 Gemma 4 (무료 로컬 비전 AI)를 기본 AI 코치로 활성화했습니다.");
+      const updatedMap = new Map<string, AiProviderConfigView>();
+      for (const c of configs) {
+        updatedMap.set(c.id, c);
+      }
+
+      const othersToDisable = configs.filter(
+        (c) => c.enabled && c.id !== targetId,
+      );
+      for (const other of othersToDisable) {
+        const disabledRow = await upsertAiProvider(other.id, { enabled: false });
+        updatedMap.set(disabledRow.id, disabledRow);
+      }
+
+      if (target === "rule") {
+        setConfigs(Array.from(updatedMap.values()));
+        setDefaultAiSelection("rule");
+        setNotice("내장 룰 코치(오프라인)를 기본 분석 AI 코치로 설정했습니다.");
+        onAiConfigChanged?.();
+        return;
+      }
+
+      let saved: AiProviderConfigView;
+      if (target.startsWith("managed_llama:")) {
+        const modelId =
+          target.slice("managed_llama:".length) === "gemma4-12b"
+            ? "gemma4-12b"
+            : "gemma4-e4b";
+        const meta = installedBundledGemmaModels.find((m) => m.id === modelId);
+        const hasVision = meta?.hasVision ?? true;
+        saved = await upsertAiProvider("managed_llama", {
+          provider_type: "ManagedLlama",
+          display_name:
+            modelId === "gemma4-12b"
+              ? "앱 내장 Gemma 4 12B (llama-server)"
+              : "앱 내장 Gemma 4 (llama-server)",
+          default_model: modelId,
+          supports_vision: hasVision,
+          enabled: true,
+          priority: 1,
+        });
+      } else if (target === "ollama") {
+        const existing = configs.find((c) => c.id === "ollama");
+        const numCtx = Math.max(2048, Number.parseInt(gemmaNumCtx, 10) || 16384);
+        const maxKeyframes = Math.max(
+          1,
+          Math.min(24, Number.parseInt(gemmaKeyframes, 10) || 8),
+        );
+        saved = await upsertAiProvider("ollama", {
+          provider_type: "Ollama",
+          display_name: "Google Gemma 4 (Ollama)",
+          base_url: ollamaUrl.trim() || "http://127.0.0.1:11434",
+          default_model: gemmaModel.trim() || "gemma4:e4b",
+          supports_vision: true,
+          default_params_json: existing?.default_params_json ?? JSON.stringify({ num_ctx: numCtx, max_keyframes: maxKeyframes }),
+          enabled: true,
+          priority: 1,
+        });
+      } else if (target === "lmstudio") {
+        const existing = configs.find((c) => c.id === "lmstudio");
+        saved = await upsertAiProvider("lmstudio", {
+          provider_type: "LmStudio",
+          display_name: existing?.display_name || "LM Studio (로컬)",
+          default_model: existing?.default_model || "default",
+          supports_vision: existing?.supports_vision ?? true,
+          enabled: true,
+          priority: 1,
+        });
+      } else if (CLOUD_DEFAULT_IDS.has(target)) {
+        const cp = CLOUD_PROVIDERS.find((p) => p.id === target);
+        const existing = configs.find((c) => c.id === target);
+        const mergedParams = {
+          ...safeParseJsonObject(existing?.default_params_json),
+          cloud_consent_granted: true,
+        };
+        saved = await upsertAiProvider(target, {
+          provider_type: cp?.providerType ?? existing?.provider_type ?? "OpenAiCompat",
+          display_name: existing?.display_name || `${cp?.label ?? target} API`,
+          base_url: (cloudBaseUrls[target] ?? existing?.base_url ?? "").trim() || undefined,
+          default_model:
+            (cloudModels[target] ?? existing?.default_model ?? cp?.defaultModel ?? "default").trim(),
+          supports_vision: existing?.supports_vision ?? true,
+          default_params_json: JSON.stringify(mergedParams),
+          enabled: true,
+          priority: 1,
+        });
+      } else {
+        const existing = configs.find((c) => c.id === target);
+        const mergedParams = {
+          ...safeParseJsonObject(existing?.default_params_json),
+          cloud_consent_granted: true,
+        };
+        const label =
+          target === "codex"
+            ? "Codex CLI"
+            : target === "gemini-cli"
+              ? "Gemini CLI"
+              : "Claude CLI";
+        saved = await upsertAiProvider(target, {
+          provider_type: "Cli",
+          display_name: existing?.display_name || label,
+          supports_vision: false,
+          default_params_json: JSON.stringify(mergedParams),
+          enabled: true,
+          priority: 1,
+        });
+      }
+
+      updatedMap.set(saved.id, saved);
+      setConfigs(Array.from(updatedMap.values()));
+      setDefaultAiSelection(target);
+      setNotice(
+        target.startsWith("managed_llama:")
+          ? "앱 내장 Gemma 4 (무료 로컬 비전 AI)를 기본 AI 코치로 활성화했습니다."
+          : `${saved.display_name} 제공자를 기본 분석 AI 코치로 적용했습니다.`,
+      );
       onAiConfigChanged?.();
     } catch (err) {
       setError(
         err instanceof ApiClientError
-          ? `활성화 실패 (${err.code}): ${err.message}`
-          : "내장 Gemma 4 활성화 중 오류가 발생했습니다.",
+          ? `기본 AI 코치 적용 실패 (${err.code}): ${err.message}`
+          : "기본 AI 코치 설정 중 오류가 발생했습니다.",
       );
+    } finally {
+      setDefaultAiBusy(false);
     }
   };
 
+  const handleActivateBundledGemma4 = async (
+    modelId: "gemma4-e4b" | "gemma4-12b" = "gemma4-e4b",
+  ) => {
+    await activateDefaultAiProvider(`managed_llama:${modelId}`);
+  };
+
   const missingEssentialIds = getMissingEssentialArtifactIds(runtime, defaultPoseModelId);
-  const missingLocalVisionAiIds = getMissingLocalVisionAiIds(runtime);
-  const localVisionAiReady = Boolean(
-    runtime &&
-      ["llama-server-vulkan-cpu", "gemma4-e4b", "gemma4-e4b-mmproj"].every((id) =>
-        runtime.artifacts.some((a) => a.id === id && a.installed),
-      ),
-  );
+  const missingLocalVisionAiIds = getMissingLocalVisionAiIds(runtime, "e4b");
+  const localVisionAiReady = installedBundledGemmaModels.length > 0;
+  const preferredBundledGemmaId: "gemma4-e4b" | "gemma4-12b" =
+    installedBundledGemmaModels.some((m) => m.id === "gemma4-e4b")
+      ? "gemma4-e4b"
+      : "gemma4-12b";
   const bundledGemmaEnabled = configs.some(
     (c) => c.id === "managed_llama" && c.enabled,
   );
+  const activeDefaultConfig =
+    configs
+      .filter((c) => c.enabled)
+      .sort((a, b) => a.priority - b.priority)[0] ?? null;
+  const activeDefaultAiSummary = activeDefaultConfig
+    ? `${activeDefaultConfig.display_name}${activeDefaultConfig.default_model ? ` · ${activeDefaultConfig.default_model}` : ""}`
+    : "내장 룰 코치 (오프라인 · 즉시 분석 가능)";
 
   const cliProviders = discovered.filter((d) => d.provider_type === "Cli");
   const localDetected = discovered.filter(
@@ -532,6 +725,49 @@ export function SettingsPage({
       d.provider_type === "ManagedLlama" ||
       d.provider_type === "LocalGguf",
   );
+
+  const defaultAiOptions: Array<{ value: string; label: string }> = [
+    { value: "rule", label: "내장 룰 코치 (오프라인 · 무료 · 즉시 사용)" },
+    ...installedBundledGemmaModels.map((m) => ({
+      value: `managed_llama:${m.id}`,
+      label: m.label,
+    })),
+    { value: "ollama", label: "Google Gemma 4 (Ollama · 로컬 서버)" },
+    { value: "lmstudio", label: "LM Studio (로컬 서버)" },
+    ...CLOUD_PROVIDERS.filter((cp) => {
+      const cfg = configs.find((c) => c.id === cp.id);
+      if (cp.id === "openai-compat") {
+        return Boolean(cfg?.has_api_key || cfg?.base_url);
+      }
+      return Boolean(cfg?.has_api_key);
+    }).map((cp) => ({
+      value: cp.id,
+      label: `${cp.label} API (외부 클라우드)`,
+    })),
+    ...cliProviders
+      .filter((cli) => cli.status === "installed")
+      .map((cli) => {
+        const lowerName = cli.name.toLowerCase();
+        const cliId = lowerName.includes("codex")
+          ? "codex"
+          : lowerName.includes("gemini")
+            ? "gemini-cli"
+            : "claude";
+        return {
+          value: cliId,
+          label: `${cli.name} (공식 로그인 · 외부 클라우드)`,
+        };
+      }),
+  ];
+  if (
+    defaultAiSelection &&
+    !defaultAiOptions.some((opt) => opt.value === defaultAiSelection)
+  ) {
+    defaultAiOptions.push({
+      value: defaultAiSelection,
+      label: `${defaultAiSelection} (현재 저장된 설정)`,
+    });
+  }
 
   return (
     <div className="page-container">
@@ -567,6 +803,285 @@ export function SettingsPage({
         </section>
       ) : (
         <>
+          {/* 0. Quick Start: Setup, Default Pose Model, Default AI Coach, Go Upload */}
+          <section
+            className="panel-card settings-section-primary"
+            data-testid="settings-quickstart-card"
+            aria-label="빠른 시작 설정"
+          >
+            <div className="settings-card-head">
+              <div>
+                <h2 className="panel-title" style={{ marginBottom: "0.2rem" }}>
+                  빠른 시작: 분석 준비 &amp; 기본 모델 설정
+                </h2>
+                <p className="muted-text" style={{ margin: 0 }}>
+                  1단계(필수 엔진·포즈 모델) → 2단계(기본 AI 코치 선택) 설정을 마치면 바로 영상을 업로드해 분석할 수 있습니다.
+                </p>
+              </div>
+              <span
+                className={`mission-pill ${missingEssentialIds.length === 0 ? "pill-achieved" : "pill-partial"}`}
+              >
+                {missingEssentialIds.length === 0
+                  ? "필수 구성 준비 완료"
+                  : `필수 구성 설치 필요 (${missingEssentialIds.length}종)`}
+              </span>
+            </div>
+
+            <div className="pose-model-readiness-strip" aria-label="포즈 모델 기본 설정 및 라이선스 준비 상태">
+              <div>
+                <div style={{ marginBottom: "0.3rem" }}>
+                  <strong>1단계 · 포즈 모델 기본 선택 &amp; 라이선스 준비 상태</strong>
+                </div>
+                {(() => {
+                  const rtmposeReady = Boolean(
+                    runtime?.artifacts.some((a) => a.id === "rtmpose-m" && a.installed),
+                  );
+                  const rtmdetReady = Boolean(
+                    runtime?.artifacts.some((a) => a.id === "rtmdet-m-person" && a.installed),
+                  );
+                  const yoloxReady = Boolean(
+                    runtime?.artifacts.some((a) => a.id === "yolox-s-person" && a.installed),
+                  );
+                  const commercialReady = rtmposeReady && (rtmdetReady || yoloxReady);
+                  return (
+                    <span
+                      className={`mission-pill ${commercialReady ? "pill-achieved" : "pill-partial"}`}
+                    >
+                      {commercialReady
+                        ? "상업용 Apache-2.0 준비 완료"
+                        : "개인 평가 모드 (YOLO)"}
+                    </span>
+                  );
+                })()}
+              </div>
+              <div className="field-group" style={{ minWidth: "260px" }}>
+                <label htmlFor="default-pose-model-select">기본 포즈 추정 모델</label>
+                <select
+                  id="default-pose-model-select"
+                  value={defaultPoseModelId}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setDefaultPoseModelId(next);
+                    try {
+                      if (next) {
+                        window.localStorage.setItem(POSE_MODEL_STORAGE_KEY, next);
+                      } else {
+                        window.localStorage.removeItem(POSE_MODEL_STORAGE_KEY);
+                      }
+                    } catch {
+                      // Ignore storage failure
+                    }
+                    setNotice(
+                      next
+                        ? `기본 포즈 모델이 '${next}'로 저장되었습니다.`
+                        : "기본 포즈 모델이 자동 선택(기본: yolo11n-pose)으로 초기화되었습니다.",
+                    );
+                  }}
+                >
+                  {POSE_MODEL_OPTIONS.map((opt) => {
+                    const selectable = isPoseModelSelectable(runtime, opt.id);
+                    const installed = opt.id
+                      ? Boolean(
+                          runtime?.artifacts.some(
+                            (a) => a.id === opt.id && a.installed,
+                          ),
+                        )
+                      : false;
+                    return (
+                      <option
+                        key={opt.id || "default"}
+                        value={opt.id}
+                        disabled={!selectable}
+                      >
+                        {opt.label}
+                        {installed ? " (설치됨)" : !selectable ? " (수동 배치 필요)" : ""}
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+            </div>
+
+            {missingEssentialIds.length > 0 ||
+            missingLocalVisionAiIds.length > 0 ||
+            localVisionAiReady ||
+            bulkDownloadIds.length > 0 ? (
+              <div
+                className="panel-card"
+                data-testid="settings-bulk-install-bar"
+                style={{
+                  marginTop: "0.75rem",
+                  marginBottom: "0.75rem",
+                  padding: "0.85rem 1rem",
+                  background: "var(--bg-sunken)",
+                  borderColor: "var(--blue-border)",
+                }}
+              >
+                <div className="settings-card-head">
+                  <div>
+                    <strong>원클릭 자동 설치</strong>
+                    <p className="muted-text" style={{ margin: "0.2rem 0 0" }}>
+                      수동 배치 없이 버튼 한 번으로 SHA-256 검증된 공식 바이너리와 가중치를 다운로드·압축 해제합니다.
+                    </p>
+                  </div>
+                  <div className="header-actions" style={{ flexWrap: "wrap" }}>
+                    {missingEssentialIds.length > 0 ? (
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        data-testid="settings-install-essentials-btn"
+                        disabled={bulkInstallBusy}
+                        onClick={() =>
+                          void handleBulkInstall(missingEssentialIds, "필수 분석 구성")
+                        }
+                      >
+                        필수 분석 구성 원클릭 설치 ({missingEssentialIds.length}종)
+                      </button>
+                    ) : null}
+                    {missingLocalVisionAiIds.length > 0 ? (
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        data-testid="settings-install-gemma-btn"
+                        disabled={bulkInstallBusy}
+                        onClick={() =>
+                          void handleBulkInstall(
+                            missingLocalVisionAiIds,
+                            "로컬 무료 비전 AI (Gemma 4 E4B)",
+                          )
+                        }
+                      >
+                        로컬 무료 비전 AI 원클릭 설치 (Gemma 4 E4B)
+                      </button>
+                    ) : null}
+                    {localVisionAiReady ? (
+                      bundledGemmaEnabled ? (
+                        <span
+                          className="mission-pill pill-achieved"
+                          data-testid="settings-bundled-gemma-enabled-pill"
+                        >
+                          내장 Gemma 4 활성화됨
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          data-testid="settings-activate-bundled-gemma-btn"
+                          disabled={defaultAiBusy}
+                          onClick={() =>
+                            void handleActivateBundledGemma4(preferredBundledGemmaId)
+                          }
+                        >
+                          내장 Gemma 4 기본 코치로 활성화
+                        </button>
+                      )
+                    ) : null}
+                  </div>
+                </div>
+                {missingEssentialIds.length > 0 ? (
+                  <p className="muted-text" style={{ margin: "0.45rem 0 0", fontSize: "0.82rem" }}>
+                    필수 설치 대상: {missingEssentialIds.map((id) => getArtifactFriendlyLabel(id)).join(" · ")}
+                  </p>
+                ) : null}
+                {bulkDownloadIds.length > 0 ? (
+                  <div style={{ display: "grid", gap: "0.45rem", marginTop: "0.6rem" }}>
+                    {bulkDownloadIds.map((id) => {
+                      const art = runtime?.artifacts.find((a) => a.id === id);
+                      const jobId = downloadJobByArtifact[id] ?? art?.active_job_id;
+                      if (!jobId) return null;
+                      return (
+                        <div key={`bulk-${id}`}>
+                          <div className="muted-text" style={{ fontSize: "0.82rem", marginBottom: "0.15rem" }}>
+                            {getArtifactFriendlyLabel(id)}
+                          </div>
+                          <JobProgressBar
+                            jobId={jobId}
+                            allowCancel={false}
+                            variant="download"
+                            onComplete={() => {
+                              void refreshRuntimeOnly();
+                            }}
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+
+            <div
+              className="pose-model-readiness-strip"
+              aria-label="기본 분석 AI 코치 선택"
+              style={{ marginTop: "0.75rem" }}
+            >
+              <div>
+                <div style={{ marginBottom: "0.25rem" }}>
+                  <strong>2단계 · 기본 AI 코치 선택 (자동 분석 시 사용)</strong>
+                </div>
+                <span className="muted-text" style={{ fontSize: "0.85rem" }}>
+                  현재 적용: <strong>{activeDefaultAiSummary}</strong>
+                </span>
+              </div>
+              <div className="header-actions" style={{ flexWrap: "wrap", alignItems: "flex-end" }}>
+                <div className="field-group" style={{ minWidth: "260px" }}>
+                  <label htmlFor="active-default-ai-select">기본 분석 AI 코치</label>
+                  <select
+                    id="active-default-ai-select"
+                    aria-label="기본 분석 AI 코치"
+                    value={defaultAiSelection}
+                    onChange={(e) => setDefaultAiSelection(e.target.value)}
+                  >
+                    {defaultAiOptions.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  data-testid="settings-apply-default-ai-btn"
+                  disabled={
+                    defaultAiBusy ||
+                    (requiresConsentForDefault(defaultAiSelection) &&
+                      !cloudConsentGranted)
+                  }
+                  onClick={() => void activateDefaultAiProvider(defaultAiSelection)}
+                >
+                  {defaultAiBusy ? "적용 중…" : "기본 코치 적용"}
+                </button>
+              </div>
+            </div>
+
+            {requiresConsentForDefault(defaultAiSelection) ? (
+              <label className="consent-box" style={{ marginTop: "0.6rem" }}>
+                <input
+                  type="checkbox"
+                  checked={cloudConsentGranted}
+                  onChange={(e) => setCloudConsentGranted(e.target.checked)}
+                />
+                <span>
+                  외부 CLI/클라우드 제공자를 기본 AI 코치로 사용할 때 익명화된 스파링 지표/요약 프롬프트 전송에 동의합니다.
+                </span>
+              </label>
+            ) : null}
+
+            {onNavigateUpload ? (
+              <div className="panel-footer-actions" style={{ justifyContent: "flex-end" }}>
+                <button
+                  type="button"
+                  data-testid="settings-go-upload-btn"
+                  className={`btn ${missingEssentialIds.length === 0 ? "btn-primary" : "btn-secondary"}`}
+                  onClick={onNavigateUpload}
+                >
+                  영상 업로드 &amp; 분석으로 이동 →
+                </button>
+              </div>
+            ) : null}
+          </section>
+
           {/* 1. Primary Local AI: Google Gemma 4 */}
           <section className="panel-card settings-section-primary" aria-label="기본 로컬 AI">
             <div className="settings-card-head">
@@ -1018,146 +1533,6 @@ export function SettingsPage({
                 </div>
               ) : null}
             </div>
-
-            <div className="pose-model-readiness-strip" aria-label="포즈 모델 기본 설정 및 라이선스 준비 상태">
-              <div>
-                <div style={{ marginBottom: "0.3rem" }}>
-                  <strong>포즈 모델 기본 선택 &amp; 라이선스 준비 상태</strong>
-                </div>
-                {(() => {
-                  const rtmposeReady = Boolean(
-                    runtime?.artifacts.some((a) => a.id === "rtmpose-m" && a.installed),
-                  );
-                  const rtmdetReady = Boolean(
-                    runtime?.artifacts.some((a) => a.id === "rtmdet-m-person" && a.installed),
-                  );
-                  const yoloxReady = Boolean(
-                    runtime?.artifacts.some((a) => a.id === "yolox-s-person" && a.installed),
-                  );
-                  const commercialReady = rtmposeReady && (rtmdetReady || yoloxReady);
-                  return (
-                    <span
-                      className={`mission-pill ${commercialReady ? "pill-achieved" : "pill-partial"}`}
-                    >
-                      {commercialReady
-                        ? "상업용 Apache-2.0 준비 완료"
-                        : "개인 평가 모드 (YOLO)"}
-                    </span>
-                  );
-                })()}
-              </div>
-              <div className="field-group" style={{ minWidth: "260px" }}>
-                <label htmlFor="default-pose-model-select">기본 포즈 추정 모델</label>
-                <select
-                  id="default-pose-model-select"
-                  value={defaultPoseModelId}
-                  onChange={(e) => {
-                    const next = e.target.value;
-                    setDefaultPoseModelId(next);
-                    try {
-                      if (next) {
-                        window.localStorage.setItem("kba_default_pose_model_id", next);
-                      } else {
-                        window.localStorage.removeItem("kba_default_pose_model_id");
-                      }
-                    } catch {
-                      // Ignore storage failure
-                    }
-                    setNotice(
-                      next
-                        ? `기본 포즈 모델이 '${next}'로 저장되었습니다.`
-                        : "기본 포즈 모델이 자동 선택(기본: yolo11n-pose)으로 초기화되었습니다.",
-                    );
-                  }}
-                >
-                  <option value="">자동 선택 (기본: yolo11n-pose · 원클릭 설치)</option>
-                  <option value="yolo11n-pose">yolo11n-pose (기본 원클릭 설치 · AGPL-3.0)</option>
-                  <option value="yolo26n-pose">yolo26n-pose (경량 CPU · AGPL-3.0)</option>
-                  <option value="yolo26s-pose">yolo26s-pose (균형 · AGPL-3.0)</option>
-                  <option value="yolo26m-pose">yolo26m-pose (고정밀 GPU · AGPL-3.0)</option>
-                  <option value="rtmpose-m">rtmpose-m (상업용 Apache-2.0 · 원클릭 설치 지원)</option>
-                </select>
-              </div>
-            </div>
-
-            {missingEssentialIds.length > 0 ||
-            missingLocalVisionAiIds.length > 0 ||
-            localVisionAiReady ? (
-              <div
-                className="panel-card"
-                data-testid="settings-bulk-install-bar"
-                style={{
-                  marginBottom: "1rem",
-                  padding: "0.85rem 1rem",
-                  background: "var(--bg-sunken)",
-                  borderColor: "var(--blue-border)",
-                }}
-              >
-                <div className="settings-card-head">
-                  <div>
-                    <strong>원클릭 자동 설치</strong>
-                    <p className="muted-text" style={{ margin: "0.2rem 0 0" }}>
-                      수동 배치 없이 버튼 한 번으로 SHA-256 검증된 공식 바이너리와 가중치를 다운로드·압축 해제합니다.
-                    </p>
-                  </div>
-                  <div className="header-actions" style={{ flexWrap: "wrap" }}>
-                    {missingEssentialIds.length > 0 ? (
-                      <button
-                        type="button"
-                        className="btn btn-primary btn-sm"
-                        data-testid="settings-install-essentials-btn"
-                        disabled={bulkInstallBusy}
-                        onClick={() =>
-                          void handleBulkInstall(missingEssentialIds, "필수 분석 구성")
-                        }
-                      >
-                        필수 분석 구성 원클릭 설치 ({missingEssentialIds.length}종)
-                      </button>
-                    ) : null}
-                    {missingLocalVisionAiIds.length > 0 ? (
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        data-testid="settings-install-gemma-btn"
-                        disabled={bulkInstallBusy}
-                        onClick={() =>
-                          void handleBulkInstall(
-                            missingLocalVisionAiIds,
-                            "로컬 무료 비전 AI (Gemma 4 E4B)",
-                          )
-                        }
-                      >
-                        로컬 무료 비전 AI 원클릭 설치 (Gemma 4 E4B)
-                      </button>
-                    ) : null}
-                    {localVisionAiReady ? (
-                      bundledGemmaEnabled ? (
-                        <span
-                          className="mission-pill pill-achieved"
-                          data-testid="settings-bundled-gemma-enabled-pill"
-                        >
-                          내장 Gemma 4 활성화됨
-                        </span>
-                      ) : (
-                        <button
-                          type="button"
-                          className="btn btn-primary btn-sm"
-                          data-testid="settings-activate-bundled-gemma-btn"
-                          onClick={() => void handleActivateBundledGemma4()}
-                        >
-                          내장 Gemma 4 기본 코치로 활성화
-                        </button>
-                      )
-                    ) : null}
-                  </div>
-                </div>
-                {missingEssentialIds.length > 0 ? (
-                  <p className="muted-text" style={{ margin: "0.45rem 0 0", fontSize: "0.82rem" }}>
-                    필수 설치 대상: {missingEssentialIds.map((id) => getArtifactFriendlyLabel(id)).join(" · ")}
-                  </p>
-                ) : null}
-              </div>
-            ) : null}
 
             <div className="artifact-list">
               {(runtime?.artifacts ?? []).map((art) => {

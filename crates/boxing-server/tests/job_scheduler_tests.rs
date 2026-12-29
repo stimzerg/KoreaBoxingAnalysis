@@ -2352,3 +2352,453 @@ async fn recoach_with_lm_studio_via_default_factory_falls_back_from_json_schema(
     assert_eq!(active.model_name, "qwen3.5-9b");
     assert!(active.language_check_passed);
 }
+
+struct SilentOrMissingAudioPipeline {
+    audio_codec: Option<String>,
+    extract_calls: Arc<AtomicUsize>,
+    frames: Vec<DecodedVideoFrame>,
+    duration_ms: u64,
+}
+
+#[async_trait]
+impl MediaPipeline for SilentOrMissingAudioPipeline {
+    async fn probe(
+        &self,
+        _ffprobe_bin: &Path,
+        _video_path: &Path,
+    ) -> Result<VideoProbeInfo, String> {
+        Ok(VideoProbeInfo {
+            duration_ms: self.duration_ms,
+            fps: 10.0,
+            is_vfr: false,
+            width: 1280,
+            height: 720,
+            video_codec: "h264".to_string(),
+            audio_codec: self.audio_codec.clone(),
+            creation_time_iso: None,
+            needs_proxy: false,
+        })
+    }
+
+    async fn transcode_proxy(
+        &self,
+        _ffmpeg_bin: &Path,
+        _input: &Path,
+        _output: &Path,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn extract_audio_pcm(
+        &self,
+        _ffmpeg_bin: &Path,
+        _video_path: &Path,
+    ) -> Result<Vec<f32>, String> {
+        self.extract_calls.fetch_add(1, Ordering::SeqCst);
+        Err("Output file #0 does not contain any stream".to_string())
+    }
+
+    async fn stream_frames(
+        &self,
+        _ffmpeg_bin: &Path,
+        _ffprobe_bin: &Path,
+        _video_path: &Path,
+        _sample_fps: f32,
+        _cancel_token: tokio_util::sync::CancellationToken,
+        tx: tokio::sync::mpsc::Sender<DecodedVideoFrame>,
+    ) -> Result<(), String> {
+        for frame in &self.frames {
+            if tx.send(frame.clone()).await.is_err() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    async fn decode_single_frame(
+        &self,
+        _ffmpeg_bin: &Path,
+        _ffprobe_bin: &Path,
+        _video_path: &Path,
+        _pts_ms: u64,
+    ) -> Result<Option<DecodedVideoFrame>, String> {
+        Ok(None)
+    }
+}
+
+struct FailingCoachFactory;
+
+#[async_trait]
+impl CoachProviderFactory for FailingCoachFactory {
+    async fn create(
+        &self,
+        _provider_id: Option<&str>,
+        _model_name: Option<&str>,
+        _inference_params: Option<&Value>,
+        _cloud_consent_granted: bool,
+        _configs: &[AiProviderConfigRow],
+        _secrets: &Arc<dyn SecretStore>,
+        _custom_dory_llama_bin: Option<&Path>,
+    ) -> Result<Option<Box<dyn CoachProvider>>, String> {
+        Err("simulated local LLM startup failure".to_string())
+    }
+}
+
+fn make_boxer_det(cx: f32, cy: f32) -> DetectedPerson {
+    let mut kpts = [Keypoint {
+        x: cx,
+        y: cy,
+        conf: 0.9,
+    }; 17];
+    kpts[0] = Keypoint { x: cx, y: cy - 120.0, conf: 0.95 };
+    kpts[5] = Keypoint { x: cx - 35.0, y: cy - 70.0, conf: 0.95 };
+    kpts[6] = Keypoint { x: cx + 35.0, y: cy - 70.0, conf: 0.95 };
+    kpts[7] = Keypoint { x: cx - 45.0, y: cy - 10.0, conf: 0.95 };
+    kpts[8] = Keypoint { x: cx + 45.0, y: cy - 10.0, conf: 0.95 };
+    kpts[9] = Keypoint { x: cx - 25.0, y: cy - 90.0, conf: 0.95 };
+    kpts[10] = Keypoint { x: cx + 25.0, y: cy - 90.0, conf: 0.95 };
+    kpts[11] = Keypoint { x: cx - 30.0, y: cy + 30.0, conf: 0.95 };
+    kpts[12] = Keypoint { x: cx + 30.0, y: cy + 30.0, conf: 0.95 };
+    kpts[13] = Keypoint { x: cx - 35.0, y: cy + 110.0, conf: 0.95 };
+    kpts[14] = Keypoint { x: cx + 35.0, y: cy + 110.0, conf: 0.95 };
+    kpts[15] = Keypoint { x: cx - 35.0, y: cy + 185.0, conf: 0.95 };
+    kpts[16] = Keypoint { x: cx + 35.0, y: cy + 185.0, conf: 0.95 };
+    DetectedPerson {
+        corner: None,
+        track_id: 0,
+        bbox: [cx - 60.0, cy - 140.0, cx + 60.0, cy + 200.0],
+        conf: 0.95,
+        kpts,
+        smooth_kpts: kpts,
+    }
+}
+
+#[tokio::test]
+async fn silent_uncalibrated_upload_completes_with_red_blue_metrics_and_rule_fallback() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = StorageRepo::open_sqlite(Path::new(":memory:")).await.unwrap();
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+    let catalog = Arc::new(
+        RoleModelCatalog::from_json_str(include_str!("../../../catalog/role_models.seed.json"))
+            .unwrap(),
+    );
+
+    let extract_calls = Arc::new(AtomicUsize::new(0));
+    let frame_count = 6usize;
+    let video_frames: Vec<DecodedVideoFrame> = (0..frame_count)
+        .map(|i| DecodedVideoFrame {
+            pts_ms: (i as u64) * 500,
+            width: 1280,
+            height: 720,
+            rgb: vec![20u8; 1280 * 720 * 3],
+        })
+        .collect();
+    let detections: Vec<Vec<DetectedPerson>> = (0..frame_count)
+        .map(|i| {
+            let drift = (i as f32) * 4.0;
+            vec![
+                make_boxer_det(240.0 + drift, 360.0),
+                make_boxer_det(1020.0 - drift, 360.0),
+            ]
+        })
+        .collect();
+
+    let scheduler = JobScheduler::new(repo.clone(), secrets, tmp.path().to_path_buf(), catalog)
+        .with_detector_factory(Arc::new(MockDetectorFactory {
+            frames: detections,
+            create_calls: Arc::new(AtomicUsize::new(0)),
+            detect_calls: Arc::new(AtomicUsize::new(0)),
+            drop_count: Arc::new(AtomicUsize::new(0)),
+            active_in_gpu: Arc::new(AtomicUsize::new(0)),
+            max_concurrent: Arc::new(AtomicUsize::new(0)),
+        }))
+        .with_coach_factory(Arc::new(FailingCoachFactory))
+        .with_media_pipeline(Arc::new(SilentOrMissingAudioPipeline {
+            audio_codec: None,
+            extract_calls: extract_calls.clone(),
+            frames: video_frames,
+            duration_ms: 3_000,
+        }));
+
+    let video_dir = tmp.path().join("videos");
+    tokio::fs::create_dir_all(&video_dir).await.unwrap();
+    let vpath = video_dir.join("silent-uncalib.mp4");
+    tokio::fs::write(&vpath, b"fake").await.unwrap();
+
+    repo.create_session(&NewSession {
+        id: "sess-silent".to_string(),
+        video_path: vpath.to_string_lossy().to_string(),
+        proxy_path: None,
+        video_hash: None,
+        recorded_date: "2026-12-29".to_string(),
+        date_source: DateSource::Manual,
+        duration_ms: 3_000,
+        fps: 10.0,
+        width: 1280,
+        height: 720,
+        red_profile_id: None,
+        blue_profile_id: None,
+        red_display_name: Some("홍프로".to_string()),
+        blue_display_name: Some("청프로".to_string()),
+        primary_corner: None,
+        ring_preset_id: None,
+        calibration_json: None,
+        pose_cache_path: None,
+        pose_model_id: None,
+        status: "registered".to_string(),
+    })
+    .await
+    .unwrap();
+
+    let mut rx = scheduler.subscribe();
+    let job_id = scheduler.enqueue_analyze("sess-silent".to_string(), AnalyzeOptions::default());
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let ev = tokio::time::timeout_at(deadline, rx.recv())
+            .await
+            .expect("timeout")
+            .expect("recv");
+        if ev.job_id == job_id && matches!(ev.stage, JobStage::Completed | JobStage::Failed) {
+            assert_eq!(ev.stage, JobStage::Completed, "unexpected failure: {}", ev.message);
+            break;
+        }
+    }
+
+    assert_eq!(
+        extract_calls.load(Ordering::SeqCst),
+        0,
+        "silent video must skip extract_audio_pcm"
+    );
+    let metrics = repo.list_round_metrics("sess-silent").await.unwrap();
+    assert!(metrics.iter().any(|m| m.corner == Corner::Red), "Red metrics missing");
+    assert!(metrics.iter().any(|m| m.corner == Corner::Blue), "Blue metrics missing");
+    let report = repo
+        .get_active_coaching_report("sess-silent")
+        .await
+        .unwrap()
+        .expect("rule coach fallback report must be persisted");
+    assert_eq!(report.provider_id, "rule_coach");
+}
+
+#[tokio::test]
+async fn default_provider_honors_persisted_consent_while_explicit_provider_requires_request_consent() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = StorageRepo::open_sqlite(Path::new(":memory:")).await.unwrap();
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+    secrets.set_secret("anthropic", "sk-test-secret").unwrap();
+    let catalog = Arc::new(
+        RoleModelCatalog::from_json_str(include_str!("../../../catalog/role_models.seed.json"))
+            .unwrap(),
+    );
+
+    // Seed enabled default cloud provider with persisted cloud_consent_granted=true.
+    let cloud_hits = Arc::new(AtomicUsize::new(0));
+    let cloud_hits_srv = cloud_hits.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let hits = cloud_hits_srv.clone();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                hits.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 65536];
+                let _ = stream.read(&mut buf).await;
+                let resp_json = serde_json::json!({
+                    "content": [{ "type": "text", "text": "{\"corner\":\"red\"}" }]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_json.len(),
+                    resp_json
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    repo.upsert_ai_provider_config(&boxing_storage::NewAiProviderConfig {
+        id: "anthropic".to_string(),
+        provider_type: boxing_domain::AiProviderType::Anthropic,
+        display_name: "Anthropic API".to_string(),
+        base_url: Some(format!("http://{addr}")),
+        default_model: Some("claude-sonnet-4-20250514".to_string()),
+        supports_vision: false,
+        default_params_json: r#"{"cloud_consent_granted":true}"#.to_string(),
+        secret_ref: Some("anthropic".to_string()),
+        enabled: true,
+        priority: 1,
+    })
+    .await
+    .unwrap();
+
+    // Prepare a minimal session with .bpose so recoach runs.
+    let pose_dir = tmp.path().join("poses");
+    tokio::fs::create_dir_all(&pose_dir).await.unwrap();
+    let bpose_path = pose_dir.join("sess-consent.bpose");
+    boxing_storage::write_bpose(
+        &bpose_path,
+        &boxing_storage::BposeFile {
+            header: boxing_storage::BposeHeader {
+                version: boxing_storage::BPOSE_VERSION,
+                fps: 10.0,
+                width: 1280,
+                height: 720,
+                model_id: "test".to_string(),
+                frame_count: 0,
+                ring_json: "{}".to_string(),
+            },
+            frames: Vec::new(),
+        },
+    )
+    .unwrap();
+    repo.create_session(&NewSession {
+        id: "sess-consent".to_string(),
+        video_path: tmp.path().join("v.mp4").to_string_lossy().to_string(),
+        proxy_path: None,
+        video_hash: None,
+        recorded_date: "2026-12-29".to_string(),
+        date_source: DateSource::Manual,
+        duration_ms: 3_000,
+        fps: 10.0,
+        width: 1280,
+        height: 720,
+        red_profile_id: None,
+        blue_profile_id: None,
+        red_display_name: Some("홍".to_string()),
+        blue_display_name: Some("청".to_string()),
+        primary_corner: None,
+        ring_preset_id: None,
+        calibration_json: None,
+        pose_cache_path: Some(bpose_path.to_string_lossy().to_string()),
+        pose_model_id: None,
+        status: "completed".to_string(),
+    })
+    .await
+    .unwrap();
+
+    let scheduler = JobScheduler::new(repo.clone(), secrets, tmp.path().to_path_buf(), catalog);
+    let mut rx = scheduler.subscribe();
+
+    // Test 1: Explicit provider_id with cloud_consent_granted=false MUST NOT reuse saved default consent.
+    let job_explicit = scheduler.enqueue_recoach(
+        "sess-consent".to_string(),
+        Some("anthropic".to_string()),
+        None,
+        None,
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let ev = tokio::time::timeout_at(deadline, rx.recv())
+            .await
+            .expect("timeout")
+            .expect("recv");
+        if ev.job_id == job_explicit && matches!(ev.stage, JobStage::Completed | JobStage::Failed) {
+            assert_eq!(ev.stage, JobStage::Completed);
+            let active = repo.get_active_coaching_report("sess-consent").await.unwrap().unwrap();
+            assert_eq!(active.provider_id, "rule_coach", "explicit request without consent must not send to cloud");
+            assert_eq!(cloud_hits.load(Ordering::SeqCst), 0, "explicit unconsented call must not hit server");
+            break;
+        }
+    }
+
+    // Test 2: Auto-selected default provider (provider_id=None) honors persisted default consent.
+    let job_default = scheduler.enqueue_recoach("sess-consent".to_string(), None, None, None);
+    let deadline_def = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let ev = tokio::time::timeout_at(deadline_def, rx.recv())
+            .await
+            .expect("timeout")
+            .expect("recv");
+        if ev.job_id == job_default && matches!(ev.stage, JobStage::Completed | JobStage::Failed) {
+            assert_eq!(ev.stage, JobStage::Completed);
+            assert!(
+                cloud_hits.load(Ordering::SeqCst) >= 1,
+                "default provider with persisted consent must invoke cloud endpoint"
+            );
+            break;
+        }
+    }
+
+    // Test 3: Missing-audio stream fallback on extract_audio_pcm when audio_codec was Some.
+    let extract_calls = Arc::new(AtomicUsize::new(0));
+    let scheduler2 = JobScheduler::new(
+        repo.clone(),
+        Arc::new(MemorySecretStore::new()),
+        tmp.path().to_path_buf(),
+        Arc::new(
+            RoleModelCatalog::from_json_str(include_str!("../../../catalog/role_models.seed.json"))
+                .unwrap(),
+        ),
+    )
+    .with_detector_factory(Arc::new(MockDetectorFactory {
+        frames: vec![vec![make_boxer_det(240.0, 360.0), make_boxer_det(1020.0, 360.0)]],
+        create_calls: Arc::new(AtomicUsize::new(0)),
+        detect_calls: Arc::new(AtomicUsize::new(0)),
+        drop_count: Arc::new(AtomicUsize::new(0)),
+        active_in_gpu: Arc::new(AtomicUsize::new(0)),
+        max_concurrent: Arc::new(AtomicUsize::new(0)),
+    }))
+    .with_coach_factory(Arc::new(FailingCoachFactory))
+    .with_media_pipeline(Arc::new(SilentOrMissingAudioPipeline {
+        audio_codec: Some("aac".to_string()),
+        extract_calls: extract_calls.clone(),
+        frames: vec![DecodedVideoFrame {
+            pts_ms: 0,
+            width: 1280,
+            height: 720,
+            rgb: vec![0u8; 1280 * 720 * 3],
+        }],
+        duration_ms: 2_000,
+    }));
+
+    let vpath2 = tmp.path().join("videos").join("missing-stream.mp4");
+    tokio::fs::create_dir_all(vpath2.parent().unwrap()).await.unwrap();
+    tokio::fs::write(&vpath2, b"fake").await.unwrap();
+    repo.create_session(&NewSession {
+        id: "sess-missing-stream".to_string(),
+        video_path: vpath2.to_string_lossy().to_string(),
+        proxy_path: None,
+        video_hash: None,
+        recorded_date: "2026-12-29".to_string(),
+        date_source: DateSource::Manual,
+        duration_ms: 2_000,
+        fps: 10.0,
+        width: 1280,
+        height: 720,
+        red_profile_id: None,
+        blue_profile_id: None,
+        red_display_name: Some("홍".to_string()),
+        blue_display_name: Some("청".to_string()),
+        primary_corner: None,
+        ring_preset_id: None,
+        calibration_json: None,
+        pose_cache_path: None,
+        pose_model_id: None,
+        status: "registered".to_string(),
+    })
+    .await
+    .unwrap();
+
+    let mut rx2 = scheduler2.subscribe();
+    let job_stream = scheduler2.enqueue_analyze("sess-missing-stream".to_string(), AnalyzeOptions::default());
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let ev = tokio::time::timeout_at(deadline2, rx2.recv())
+            .await
+            .expect("timeout")
+            .expect("recv");
+        if ev.job_id == job_stream && matches!(ev.stage, JobStage::Completed | JobStage::Failed) {
+            assert_eq!(ev.stage, JobStage::Completed, "missing stream must fall back cleanly: {}", ev.message);
+            break;
+        }
+    }
+    assert_eq!(extract_calls.load(Ordering::SeqCst), 1);
+
+    server.abort();
+}

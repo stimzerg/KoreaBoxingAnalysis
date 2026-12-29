@@ -1292,5 +1292,62 @@ fn rtmdet_and_yolox_person_detectors_filter_and_nms() {
     assert_eq!(dets[0].smooth_kpts[16].x, 120.0);
 }
 
+#[test]
+fn assign_corners_falls_back_to_full_round_span_when_fighters_enter_late() {
+    let calib = RingCalibration {
+        corners: [
+            Point2D { x: 0.0, y: 0.0 },
+            Point2D { x: 1280.0, y: 0.0 },
+            Point2D { x: 1280.0, y: 720.0 },
+            Point2D { x: 0.0, y: 720.0 },
+        ],
+        width_m: 5.5,
+        height_m: 5.5,
+        red_post: Point2D { x: 192.0, y: 360.0 },
+        blue_post: Point2D { x: 1088.0, y: 360.0 },
+    };
+
+    let rounds = vec![RoundSegment {
+        id: "r1".to_string(),
+        round_number: 1,
+        label: "1라운드".to_string(),
+        start_ms: 0,
+        end_ms: 6_000,
+        is_partial: false,
+        detect_source: "fallback".to_string(),
+        confidence: 0.3,
+        corner_swapped: false,
+    }];
+
+    // Fighters only appear starting at 3.0s (past the initial 2.0s start window).
+    let mut frames = vec![
+        PoseFrame {
+            frame_idx: 0,
+            pts_ms: 3_000,
+            persons: vec![
+                make_person(10, [150.0, 150.0, 250.0, 500.0], 0.9, (190.0, 480.0, 0.9), (210.0, 480.0, 0.9)),
+                make_person(20, [1000.0, 150.0, 1100.0, 500.0], 0.9, (1040.0, 480.0, 0.9), (1060.0, 480.0, 0.9)),
+            ],
+        },
+        PoseFrame {
+            frame_idx: 1,
+            pts_ms: 4_000,
+            persons: vec![
+                make_person(10, [160.0, 150.0, 260.0, 500.0], 0.9, (200.0, 480.0, 0.9), (220.0, 480.0, 0.9)),
+                make_person(20, [990.0, 150.0, 1090.0, 500.0], 0.9, (1030.0, 480.0, 0.9), (1050.0, 480.0, 0.9)),
+            ],
+        },
+    ];
+
+    let warnings = assign_corners_and_backpropagate(&mut frames, &rounds, &calib);
+    assert!(warnings.is_empty());
+    for frame in &frames {
+        let p10 = frame.persons.iter().find(|p| p.track_id == 10).unwrap();
+        let p20 = frame.persons.iter().find(|p| p.track_id == 20).unwrap();
+        assert_eq!(p10.corner, Some(Corner::Red));
+        assert_eq!(p20.corner, Some(Corner::Blue));
+    }
+}
+
 
 

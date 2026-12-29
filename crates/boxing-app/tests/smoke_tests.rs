@@ -528,3 +528,227 @@ async fn real_video_metadata_and_audio_round_smoke() {
         }
     }
 }
+
+struct SmokeTwoFighterDetector;
+
+impl boxing_vision::PoseDetector for SmokeTwoFighterDetector {
+    fn model_id(&self) -> &str {
+        "smoke-two-fighter"
+    }
+
+    fn detect(
+        &mut self,
+        _rgb: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<boxing_domain::DetectedPerson>, boxing_vision::VisionError> {
+        let make = |cx: f32, cy: f32| {
+            let mut kpts = [boxing_domain::Keypoint {
+                x: cx,
+                y: cy,
+                conf: 0.9,
+            }; 17];
+            kpts[0] = boxing_domain::Keypoint { x: cx, y: cy - 60.0, conf: 0.95 };
+            kpts[5] = boxing_domain::Keypoint { x: cx - 20.0, y: cy - 35.0, conf: 0.95 };
+            kpts[6] = boxing_domain::Keypoint { x: cx + 20.0, y: cy - 35.0, conf: 0.95 };
+            kpts[9] = boxing_domain::Keypoint { x: cx - 15.0, y: cy - 50.0, conf: 0.95 };
+            kpts[10] = boxing_domain::Keypoint { x: cx + 15.0, y: cy - 50.0, conf: 0.95 };
+            kpts[15] = boxing_domain::Keypoint { x: cx - 15.0, y: cy + 80.0, conf: 0.95 };
+            kpts[16] = boxing_domain::Keypoint { x: cx + 15.0, y: cy + 80.0, conf: 0.95 };
+            boxing_domain::DetectedPerson {
+                corner: None,
+                track_id: 0,
+                bbox: [cx - 35.0, cy - 75.0, cx + 35.0, cy + 90.0],
+                conf: 0.95,
+                kpts,
+                smooth_kpts: kpts,
+            }
+        };
+        let w = width as f32;
+        let h = height as f32;
+        Ok(vec![make(w * 0.25, h * 0.5), make(w * 0.75, h * 0.5)])
+    }
+}
+
+struct SmokeDetectorFactory;
+
+impl boxing_server::jobs::PoseDetectorFactory for SmokeDetectorFactory {
+    fn create(
+        &self,
+        _session: &boxing_storage::SessionRow,
+        _opts: &boxing_server::jobs::AnalyzeOptions,
+    ) -> Result<Box<dyn boxing_vision::PoseDetector>, String> {
+        Ok(Box::new(SmokeTwoFighterDetector))
+    }
+}
+
+#[tokio::test]
+async fn upload_and_analyze_silent_video_end_to_end_with_real_ffmpeg() {
+    let has_ffmpeg = Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let has_ffprobe = Command::new("ffprobe")
+        .arg("-version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !has_ffmpeg || !has_ffprobe {
+        eprintln!("skipping E2E smoke test: ffmpeg/ffprobe not on PATH");
+        return;
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let video_src = dir.path().join("synthetic_silent.mp4");
+    let gen = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=2:size=640x360:rate=10",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(&video_src)
+        .output()
+        .expect("spawn ffmpeg");
+    assert!(
+        gen.status.success(),
+        "ffmpeg synthetic generation failed: {}",
+        String::from_utf8_lossy(&gen.stderr)
+    );
+    let video_bytes = std::fs::read(&video_src).expect("read synthetic mp4");
+
+    let db_path = dir.path().join("app.db");
+    let repo = StorageRepo::open_sqlite(&db_path).await.expect("open db");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let catalog = Arc::new(load_catalog(dir.path(), None).expect("catalog"));
+    let manifest = load_runtime_manifest(dir.path(), None).expect("manifest");
+    let scheduler = boxing_server::JobScheduler::new(
+        repo.clone(),
+        secrets.clone(),
+        dir.path().to_path_buf(),
+        catalog.clone(),
+    )
+    .with_detector_factory(Arc::new(SmokeDetectorFactory));
+
+    let state = AppState::new(repo, secrets, dir.path().to_path_buf(), catalog)
+        .with_runtime_manifest(manifest)
+        .with_scheduler(scheduler);
+    let mut rx = state.scheduler.subscribe();
+    let app = build_app_router(state);
+
+    // 1. Multipart upload with NO ring preset
+    let boundary = "kba-smoke-boundary";
+    let mut body = Vec::new();
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"sparring_silent.mp4\"\r\nContent-Type: video/mp4\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(&video_bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+    let upload_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/sessions/upload")
+                .method(Method::POST)
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(upload_resp.status(), StatusCode::CREATED);
+    let upload_json: Value = serde_json::from_slice(
+        &upload_resp.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    let session_id = upload_json["id"].as_str().expect("session id").to_string();
+
+    // 2. Trigger analyze
+    let analyze_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/sessions/{session_id}/analyze"))
+                .method(Method::POST)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(analyze_resp.status(), StatusCode::ACCEPTED);
+    let analyze_json: Value = serde_json::from_slice(
+        &analyze_resp.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    let job_id = analyze_json["job_id"].as_str().expect("job_id").to_string();
+
+    // 3. Wait for job completion
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let ev = tokio::time::timeout_at(deadline, rx.recv())
+            .await
+            .expect("E2E analyze timeout")
+            .expect("recv job event");
+        if ev.job_id == job_id
+            && matches!(
+                ev.stage,
+                boxing_domain::JobStage::Completed | boxing_domain::JobStage::Failed
+            )
+        {
+            assert_eq!(
+                ev.stage,
+                boxing_domain::JobStage::Completed,
+                "E2E analyze failed: {}",
+                ev.message
+            );
+            break;
+        }
+    }
+
+    // 4. Fetch session detail and verify full result payload
+    let detail_resp = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/sessions/{session_id}"))
+                .method(Method::GET)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(detail_resp.status(), StatusCode::OK);
+    let detail: Value = serde_json::from_slice(
+        &detail_resp.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(detail["session"]["status"], "completed");
+    assert!(
+        detail["rounds"].as_array().is_some_and(|r| !r.is_empty()),
+        "expected >= 1 round"
+    );
+    let metrics = detail["round_metrics"].as_array().expect("round_metrics array");
+    assert!(
+        metrics.iter().any(|m| m["corner"] == "Red"),
+        "expected Red metrics, got {metrics:?}"
+    );
+    assert!(
+        metrics.iter().any(|m| m["corner"] == "Blue"),
+        "expected Blue metrics, got {metrics:?}"
+    );
+    assert!(
+        detail["active_report"].is_object(),
+        "expected active coaching report"
+    );
+}

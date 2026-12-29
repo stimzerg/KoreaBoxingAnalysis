@@ -20,7 +20,7 @@ pub const DORY_INITIAL_TEMPERATURE: f32 = 1.0;
 pub const DORY_TOP_P: f32 = 0.95;
 
 const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(250);
-const HEALTH_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+const HEALTH_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone)]
 pub struct LlamaServerSpawnConfig {

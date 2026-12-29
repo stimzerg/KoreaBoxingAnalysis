@@ -284,4 +284,81 @@ describe("CalendarPage", () => {
       await screen.findByText(/캘린더를 불러오지 못했습니다 \(DB_ERROR\): Calendar read failed/),
     ).toBeInTheDocument();
   });
+
+  it("renders setup banner when essentials are missing and wires navigation buttons", async () => {
+    window.localStorage.clear();
+    const onNavigateSettings = vi.fn();
+    const onNavigateUpload = vi.fn();
+
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === "/api/runtime/status") {
+        return new Response(
+          JSON.stringify({
+            schema_version: 1,
+            data_dir: "/data",
+            manifest_path: null,
+            ffmpeg_found: false,
+            ffprobe_found: false,
+            artifacts: [
+              {
+                id: "ffmpeg-win-x64",
+                kind: "media_tool",
+                version: "9.1",
+                url: "",
+                sha256: "",
+                size_bytes: 1000,
+                dest_rel_path: "runtime/ffmpeg/ffmpeg.exe",
+                dest_path: "/data/runtime/ffmpeg/ffmpeg.exe",
+                license_note: "LGPL",
+                manifest_status: "pinned",
+                notes: null,
+                downloadable: true,
+                installed: false,
+                installed_bytes: null,
+                partial_bytes: 0,
+                quarantined: false,
+                state: "not_installed",
+                downloaded_bytes: 0,
+                total_bytes: 1000,
+                progress_pct: 0,
+                last_error: null,
+                active_job_id: null,
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.startsWith("/api/calendar")) {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.startsWith("/api/trends")) {
+        return new Response(
+          JSON.stringify({ profile_id: null, from: "2026-12-01", to: "2026-12-31", points: [] }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    const user = userEvent.setup();
+    render(
+      <CalendarPage
+        initialMonth="2026-12"
+        onOpenSession={vi.fn()}
+        onNavigateSettings={onNavigateSettings}
+        onNavigateUpload={onNavigateUpload}
+      />,
+    );
+
+    expect(await screen.findByTestId("calendar-setup-banner")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "설정에서 모델 다운로드·선택하기" }));
+    expect(onNavigateSettings).toHaveBeenCalledTimes(1);
+    await user.click(screen.getByRole("button", { name: "바로 영상 업로드하기 (자동 설치 포함)" }));
+    expect(onNavigateUpload).toHaveBeenCalledTimes(1);
+  });
 });

@@ -492,6 +492,14 @@ impl CoachProviderFactory for DefaultCoachProviderFactory {
         let parsed_cfg_params = params_json
             .as_deref()
             .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+        let saved_default_consent = normalized_id.is_none()
+            && selected_cfg.is_some()
+            && parsed_cfg_params
+                .as_ref()
+                .and_then(|v| v.get("cloud_consent_granted"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        let effective_consent = cloud_consent_granted || saved_default_consent;
         let num_ctx = extract_u32_param(inference_params, "num_ctx")
             .or_else(|| extract_u32_param(parsed_cfg_params.as_ref(), "num_ctx"));
 
@@ -501,7 +509,7 @@ impl CoachProviderFactory for DefaultCoachProviderFactory {
                 let url = base_url
                     .filter(|u| !u.trim().is_empty())
                     .unwrap_or_else(|| DEFAULT_OLLAMA_BASE_URL.to_string());
-                if !boxing_coach::is_loopback_http_url(&url) && !cloud_consent_granted {
+                if !boxing_coach::is_loopback_http_url(&url) && !effective_consent {
                     return Err(format!(
                         "Consent required for non-loopback endpoint '{url}' on provider '{id}'"
                     ));
@@ -518,7 +526,7 @@ impl CoachProviderFactory for DefaultCoachProviderFactory {
                 let url = base_url
                     .filter(|u| !u.trim().is_empty())
                     .unwrap_or_else(|| DEFAULT_LM_STUDIO_BASE_URL.to_string());
-                if !boxing_coach::is_loopback_http_url(&url) && !cloud_consent_granted {
+                if !boxing_coach::is_loopback_http_url(&url) && !effective_consent {
                     return Err(format!(
                         "Consent required for non-loopback endpoint '{url}' on provider '{id}'"
                     ));
@@ -547,7 +555,7 @@ impl CoachProviderFactory for DefaultCoachProviderFactory {
                     model,
                     sref,
                     secrets.clone(),
-                    cloud_consent_granted,
+                    effective_consent,
                 )
                 .map_err(|e| e.to_string())?
                 .with_vision(supports_vision);
@@ -563,7 +571,7 @@ impl CoachProviderFactory for DefaultCoachProviderFactory {
                     tool,
                     None,
                     resolved_model,
-                    cloud_consent_granted,
+                    effective_consent,
                 ))))
             }
             AiProviderType::ManagedLlama | AiProviderType::LocalGguf => {
@@ -1948,37 +1956,50 @@ async fn run_analyze_job(
         }
     }
 
-    let pcm = match tokio::select! {
-        _ = token.cancelled() => {
-            finish_job(&ctx, &job_id, &session_id, JobStage::Cancelled, 10.0, "작업이 취소되었습니다.", DbStatusPolicy::ActiveAnalyze).await;
-            return;
+    let has_audio = probe_info
+        .as_ref()
+        .is_none_or(|p| p.audio_codec.is_some());
+    let pcm = if has_audio {
+        match tokio::select! {
+            _ = token.cancelled() => {
+                finish_job(&ctx, &job_id, &session_id, JobStage::Cancelled, 10.0, "작업이 취소되었습니다.", DbStatusPolicy::ActiveAnalyze).await;
+                return;
+            }
+            res = ctx.media_pipeline.extract_audio_pcm(&ffmpeg_bin, &video_path) => res,
+        } {
+            Ok(samples) => samples,
+            Err(msg) => {
+                let lower = msg.to_ascii_lowercase();
+                if lower.contains("does not contain any stream")
+                    || lower.contains("matches no streams")
+                {
+                    Vec::new()
+                } else {
+                    let friendly = if lower.contains("program not found")
+                        || lower.contains("cannot find the file")
+                        || lower.contains("os error 2")
+                        || lower.contains("no such file")
+                    {
+                        "FFmpeg가 설치되어 있지 않습니다. '필수 구성 자동 설치' 버튼을 누르거나 'AI·런타임 설정'에서 ffmpeg-win-x64를 원클릭 설치해 주세요.".to_string()
+                    } else {
+                        format!("오디오 추출 실패: {msg}")
+                    };
+                    finish_job(
+                        &ctx,
+                        &job_id,
+                        &session_id,
+                        JobStage::Failed,
+                        10.0,
+                        friendly,
+                        DbStatusPolicy::ActiveAnalyze,
+                    )
+                    .await;
+                    return;
+                }
+            }
         }
-        res = ctx.media_pipeline.extract_audio_pcm(&ffmpeg_bin, &video_path) => res,
-    } {
-        Ok(samples) => samples,
-        Err(msg) => {
-            let lower = msg.to_ascii_lowercase();
-            let friendly = if lower.contains("program not found")
-                || lower.contains("cannot find the file")
-                || lower.contains("os error 2")
-                || lower.contains("no such file")
-            {
-                "FFmpeg가 설치되어 있지 않습니다. '필수 구성 자동 설치' 버튼을 누르거나 'AI·런타임 설정'에서 ffmpeg-win-x64를 원클릭 설치해 주세요.".to_string()
-            } else {
-                format!("오디오 추출 실패: {msg}")
-            };
-            finish_job(
-                &ctx,
-                &job_id,
-                &session_id,
-                JobStage::Failed,
-                10.0,
-                friendly,
-                DbStatusPolicy::ActiveAnalyze,
-            )
-            .await;
-            return;
-        }
+    } else {
+        Vec::new()
     };
 
     if token.is_cancelled() {
@@ -2233,6 +2254,37 @@ async fn run_analyze_job(
         .map(|c| c.to_pixel_space(pose_width, pose_height));
     if let Some(c) = scaled_calib.as_ref() {
         let _suspected_swaps = assign_corners_and_backpropagate(&mut pose_frames, &rounds, c);
+    } else {
+        let w = if pose_width > 0 {
+            pose_width as f32
+        } else {
+            1280.0
+        };
+        let h = if pose_height > 0 {
+            pose_height as f32
+        } else {
+            720.0
+        };
+        let fallback_calib = RingCalibration {
+            corners: [
+                boxing_domain::Point2D { x: 0.0, y: 0.0 },
+                boxing_domain::Point2D { x: w, y: 0.0 },
+                boxing_domain::Point2D { x: w, y: h },
+                boxing_domain::Point2D { x: 0.0, y: h },
+            ],
+            width_m: 5.5,
+            height_m: 5.5,
+            red_post: boxing_domain::Point2D {
+                x: w * 0.15,
+                y: h * 0.5,
+            },
+            blue_post: boxing_domain::Point2D {
+                x: w * 0.85,
+                y: h * 0.5,
+            },
+        };
+        let _suspected_swaps =
+            assign_corners_and_backpropagate(&mut pose_frames, &rounds, &fallback_calib);
     }
 
     let poses_dir = ctx.data_dir.join("poses");
@@ -2970,7 +3022,12 @@ async fn generate_and_persist_coaching(
             custom_dory_llama_bin,
         ) => match res {
             Ok(p) => p,
-            Err(msg) => return CoachStageOutcome::Failed(format!("AI 제공자 초기화 실패: {msg}")),
+            Err(msg) => {
+                if provider_id.is_some() {
+                    return CoachStageOutcome::Failed(format!("AI 제공자 초기화 실패: {msg}"));
+                }
+                None
+            }
         },
     };
 

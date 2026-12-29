@@ -366,3 +366,46 @@ fn keyframe_renderer_clamps_extreme_finite_coords() {
     assert_eq!(decoded.width(), 320);
     assert_eq!(decoded.height(), 240);
 }
+
+#[tokio::test]
+async fn transcode_proxy_uses_fps_mode_compatible_with_modern_ffmpeg() {
+    let ffmpeg_ok = std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !ffmpeg_ok {
+        eprintln!("skipping test: ffmpeg not found on PATH");
+        return;
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src = tmp.path().join("src.mp4");
+    let dst = tmp.path().join("proxy.mp4");
+
+    let gen = std::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=1:size=320x240:rate=15",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(&src)
+        .output()
+        .expect("spawn ffmpeg lavfi");
+    assert!(
+        gen.status.success(),
+        "lavfi generate failed: {}",
+        String::from_utf8_lossy(&gen.stderr)
+    );
+
+    boxing_media::transcode_proxy_mp4(Path::new("ffmpeg"), &src, &dst)
+        .await
+        .expect("transcode_proxy_mp4 must succeed with -fps_mode cfr");
+    let meta = std::fs::metadata(&dst).expect("proxy metadata");
+    assert!(meta.len() > 100, "expected non-empty proxy MP4");
+}

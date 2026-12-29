@@ -1,17 +1,25 @@
 import { useEffect, useMemo, useState } from "react";
-import { ApiClientError, getCalendar, getTrends } from "../api/client";
+import { ApiClientError, getCalendar, getRuntimeStatus, getTrends } from "../api/client";
 import type {
   CalendarDaySummary,
   CalendarSessionSummary,
+  RuntimeStatusResponse,
   TrendPoint,
 } from "../types/api";
 import { formatScore, getSessionStatusLabel } from "../components/labels";
+import {
+  getArtifactFriendlyLabel,
+  getMissingEssentialArtifactIds,
+  normalizeSelectablePoseModelId,
+  POSE_MODEL_STORAGE_KEY,
+} from "../components/runtimeSetup";
 
 export interface CalendarPageProps {
   initialMonth?: string;
   onOpenSession: (sessionId: string) => void;
   onNavigateUpload?: () => void;
   onNavigateCompare?: (opts?: { beforeId?: string; afterId?: string }) => void;
+  onNavigateSettings?: () => void;
   aiStatusLabel?: string;
 }
 
@@ -132,6 +140,7 @@ export function CalendarPage({
   onOpenSession,
   onNavigateUpload,
   onNavigateCompare,
+  onNavigateSettings,
   aiStatusLabel = "Gemma 4 E4B (비전)",
 }: CalendarPageProps) {
   const [month, setMonth] = useState<string>(initialMonth ?? currentYearMonth());
@@ -144,6 +153,34 @@ export function CalendarPage({
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [runtimeStatus, setRuntimeStatus] = useState<RuntimeStatusResponse | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    getRuntimeStatus()
+      .then((rt) => {
+        if (!active || !rt || !Array.isArray(rt.artifacts)) return;
+        setRuntimeStatus(rt);
+      })
+      .catch(() => {
+        // Non-blocking when runtime status endpoint is unavailable
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const missingEssentials = useMemo(() => {
+    if (!runtimeStatus) return [];
+    let storedModel = "";
+    try {
+      storedModel = window.localStorage.getItem(POSE_MODEL_STORAGE_KEY) ?? "";
+    } catch {
+      storedModel = "";
+    }
+    const effectiveModel = normalizeSelectablePoseModelId(runtimeStatus, storedModel);
+    return getMissingEssentialArtifactIds(runtimeStatus, effectiveModel);
+  }, [runtimeStatus]);
 
   const weekDates = useMemo(
     () => Array.from({ length: 7 }, (_, i) => addDaysIso(weekStart, i)),
@@ -342,6 +379,46 @@ export function CalendarPage({
           ) : null}
         </div>
       </header>
+
+      {missingEssentials.length > 0 ? (
+        <section
+          className="panel-card"
+          data-testid="calendar-setup-banner"
+          aria-label="첫 분석 준비 안내"
+          style={{ marginBottom: "1rem", borderColor: "var(--blue-border)" }}
+        >
+          <div className="settings-card-head">
+            <div>
+              <h2 className="panel-title" style={{ marginBottom: "0.2rem" }}>
+                첫 분석 전 원클릭 준비가 필요합니다
+              </h2>
+              <p className="muted-text" style={{ margin: 0 }}>
+                설치 필요: {missingEssentials.map((id) => getArtifactFriendlyLabel(id)).join(" · ")}
+              </p>
+            </div>
+            <div className="header-actions" style={{ flexWrap: "wrap" }}>
+              {onNavigateSettings ? (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={onNavigateSettings}
+                >
+                  설정에서 모델 다운로드·선택하기
+                </button>
+              ) : null}
+              {onNavigateUpload ? (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={onNavigateUpload}
+                >
+                  바로 영상 업로드하기 (자동 설치 포함)
+                </button>
+              ) : null}
+            </div>
+          </div>
+        </section>
+      ) : null}
 
       <section className="toolbar-row" aria-label="기간 이동 및 보기 전환">
         <div className="month-nav">

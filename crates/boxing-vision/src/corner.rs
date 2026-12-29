@@ -197,6 +197,21 @@ pub fn assign_corners_and_backpropagate(
         }
     }
 
+    if window_results.is_empty() && !rounds.is_empty() {
+        let span_start = rounds.iter().map(|r| r.start_ms).min().unwrap_or(0);
+        let max_end = rounds.iter().map(|r| r.end_ms).max().unwrap_or(0);
+        let span_end = if max_end == 0 {
+            u64::MAX
+        } else {
+            max_end.saturating_add(1)
+        };
+        if let Some((obs_ms, map)) =
+            assign_window_by_corner_post(frames, &order, span_start, span_end, calib)
+        {
+            window_results.push((0, obs_ms, map));
+        }
+    }
+
     if window_results.is_empty() {
         return Vec::new();
     }

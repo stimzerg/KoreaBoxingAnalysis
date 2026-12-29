@@ -19,7 +19,7 @@ pub async fn transcode_proxy_mp4(ffmpeg_bin: &Path, input: &Path, output: &Path)
             "23",
             "-pix_fmt",
             "yuv420p",
-            "-vsync",
+            "-fps_mode",
             "cfr",
             "-movflags",
             "+faststart",

@@ -798,4 +798,161 @@ describe("UploadCalibratePage", () => {
       expect(analyzeCalls).toBe(1);
     });
   });
+
+  it("auto-registers session on native file pick, shows ready strip, and normalizes placeholder pose model", async () => {
+    window.localStorage.setItem("kba_default_pose_model_id", "yolo26n-pose");
+    const onNavigateSettings = vi.fn();
+    let createCalls = 0;
+
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url === "/api/ring-presets" && method === "GET") {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url === "/api/runtime/status" && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            schema_version: 1,
+            data_dir: "/data",
+            manifest_path: null,
+            ffmpeg_found: true,
+            ffprobe_found: true,
+            artifacts: [
+              {
+                id: "onnxruntime-cpu",
+                kind: "onnxruntime",
+                version: "1.20.1",
+                url: "",
+                sha256: "",
+                size_bytes: 1000,
+                dest_rel_path: "runtime/onnxruntime/onnxruntime.dll",
+                dest_path: "/data/runtime/onnxruntime/onnxruntime.dll",
+                license_note: "MIT",
+                manifest_status: "pinned",
+                notes: null,
+                downloadable: true,
+                installed: true,
+                installed_bytes: 1000,
+                partial_bytes: 0,
+                quarantined: false,
+                state: "installed",
+                downloaded_bytes: 1000,
+                total_bytes: 1000,
+                progress_pct: 100,
+                last_error: null,
+                active_job_id: null,
+              },
+              {
+                id: "yolo11n-pose",
+                kind: "pose_model",
+                version: "11n",
+                url: "",
+                sha256: "",
+                size_bytes: 1000,
+                dest_rel_path: "models/pose/yolo11n-pose.onnx",
+                dest_path: "/data/models/pose/yolo11n-pose.onnx",
+                license_note: "AGPL-3.0",
+                manifest_status: "pinned",
+                notes: null,
+                downloadable: true,
+                installed: true,
+                installed_bytes: 1000,
+                partial_bytes: 0,
+                quarantined: false,
+                state: "installed",
+                downloaded_bytes: 1000,
+                total_bytes: 1000,
+                progress_pct: 100,
+                last_error: null,
+                active_job_id: null,
+              },
+              {
+                id: "yolo26n-pose",
+                kind: "pose_model",
+                version: "unpinned",
+                url: "",
+                sha256: "",
+                size_bytes: 0,
+                dest_rel_path: "models/pose/yolo26n-pose.onnx",
+                dest_path: "/data/models/pose/yolo26n-pose.onnx",
+                license_note: "AGPL-3.0",
+                manifest_status: "placeholder",
+                notes: null,
+                downloadable: false,
+                installed: false,
+                installed_bytes: null,
+                partial_bytes: 0,
+                quarantined: false,
+                state: "placeholder",
+                downloaded_bytes: 0,
+                total_bytes: 0,
+                progress_pct: 0,
+                last_error: null,
+                active_job_id: null,
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url === "/api/dialog/pick-video" && method === "POST") {
+        return new Response(
+          JSON.stringify({ cancelled: false, video_path: "D:\\Videos\\spar.mp4" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url === "/api/sessions" && method === "POST") {
+        createCalls += 1;
+        return new Response(
+          JSON.stringify({
+            id: "sess-picked",
+            video_path: "D:\\Videos\\spar.mp4",
+            proxy_path: null,
+            recorded_date: "2026-12-29",
+            date_source: "Manual",
+            duration_ms: 0,
+            fps: 0,
+            width: 0,
+            height: 0,
+            red_display_name: "홍프로",
+            blue_display_name: "청프로",
+            primary_corner: null,
+            ring_preset_id: null,
+            pose_model_id: null,
+            status: "registered",
+          }),
+          { status: 201, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    const user = userEvent.setup();
+    render(
+      <UploadCalibratePage
+        aiStatusLabel="gemma4-e4b (비전)"
+        onNavigateSettings={onNavigateSettings}
+      />,
+    );
+
+    expect(await screen.findByTestId("upload-ready-strip")).toBeInTheDocument();
+    expect(screen.getByText(/gemma4-e4b \(비전\)/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "네이티브 파일 선택" }));
+    expect(await screen.findByRole("button", { name: "분석 시작" })).toBeInTheDocument();
+    expect(createCalls).toBe(1);
+
+    const poseSelect = screen.getByLabelText("포즈 추정 모델") as HTMLSelectElement;
+    expect(poseSelect.value).toBe("");
+    const yolo26Option = Array.from(poseSelect.options).find((o) => o.value === "yolo26n-pose");
+    expect(yolo26Option).toBeDisabled();
+
+    await user.click(screen.getByRole("button", { name: "설정 변경" }));
+    expect(onNavigateSettings).toHaveBeenCalledTimes(1);
+    window.localStorage.clear();
+  });
 });
