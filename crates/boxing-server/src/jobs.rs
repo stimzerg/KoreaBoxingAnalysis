@@ -33,7 +33,18 @@ use boxing_vision::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::AsyncReadExt;
-use tokio::process::Command;
+fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> tokio::process::Command {
+    #[cfg(windows)]
+    {
+        let mut cmd = tokio::process::Command::new(program);
+        cmd.creation_flags(0x0800_0000);
+        cmd
+    }
+    #[cfg(not(windows))]
+    {
+        tokio::process::Command::new(program)
+    }
+}
 use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex, OwnedMutexGuard, Semaphore};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -959,7 +970,7 @@ impl MediaPipeline for DefaultMediaPipeline {
             return Ok(());
         }
 
-        let mut child = Command::new(ffmpeg_bin)
+        let mut child = hidden_command(ffmpeg_bin)
             .args(["-v", "error", "-i"])
             .arg(video_path)
             .args([
@@ -1070,7 +1081,7 @@ impl MediaPipeline for DefaultMediaPipeline {
             .map_err(|e| format!("probe before keyframe decode failed: {e}"))?;
         let (out_w, out_h) = scaled_even_dims(probe.width, probe.height, KEYFRAME_MAX_DIM);
         let ts_sec = pts_ms as f64 / 1000.0;
-        let output = Command::new(ffmpeg_bin)
+        let output = hidden_command(ffmpeg_bin)
             .args(["-v", "error", "-ss", &format!("{ts_sec:.3}"), "-i"])
             .arg(video_path)
             .args([

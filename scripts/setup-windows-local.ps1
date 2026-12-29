@@ -223,5 +223,5 @@ if ($Launch) {
     }
     Write-Host ""
     Write-Host "Launching KoreaBoxingAnalysis..."
-    & $ExePath --mode local --portable
+    Start-Process -FilePath $ExePath -ArgumentList "--mode", "local", "--portable"
 }

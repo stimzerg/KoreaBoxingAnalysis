@@ -234,16 +234,37 @@ jobs:
           Write-Host "Verified size bytes: $($item.Length)"
           Write-Host "Verified SHA-256   : $hash"
 
-          & $exe --help
-          if ($LASTEXITCODE -ne 0) {
-            throw "Expected --help to exit 0, got $LASTEXITCODE"
+          $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $exe).Path)
+          $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+          if ($peOffset -lt 0 -or ($peOffset + 0x5E) -gt $bytes.Length) {
+            throw "Invalid PE header offset: $peOffset"
           }
+          $peSig = [BitConverter]::ToUInt32($bytes, $peOffset)
+          if ($peSig -ne 0x00004550) {
+            throw ("Invalid PE signature: 0x{0:X8}" -f $peSig)
+          }
+          $optHeaderOffset = $peOffset + 24
+          $magic = [BitConverter]::ToUInt16($bytes, $optHeaderOffset)
+          if ($magic -ne 0x020B) {
+            throw ("Expected PE32+ magic 0x020B, got 0x{0:X4}" -f $magic)
+          }
+          $subsystem = [BitConverter]::ToUInt16($bytes, $optHeaderOffset + 68)
+          if ($subsystem -ne 2) {
+            throw "Expected IMAGE_SUBSYSTEM_WINDOWS_GUI (2), got $subsystem"
+          }
+          Write-Host "PE Subsystem: 2 (WINDOWS_GUI)"
 
-          & $exe --mode server
-          if ($LASTEXITCODE -eq 0) {
-            throw "Expected --mode server to fail with non-zero exit code in Phase 1"
+          $helpProc = Start-Process -FilePath $exe -ArgumentList "--help" -NoNewWindow -Wait -PassThru
+          if ($helpProc.ExitCode -ne 0) {
+            throw "Expected --help to exit 0, got $($helpProc.ExitCode)"
           }
-          Write-Host "--mode server rejected as expected (exit code $LASTEXITCODE)"
+          Write-Host "--help exited 0 as expected"
+
+          $serverProc = Start-Process -FilePath $exe -ArgumentList "--mode", "server" -NoNewWindow -Wait -PassThru
+          if ($serverProc.ExitCode -ne 2) {
+            throw "Expected --mode server to exit 2 in Phase 1, got $($serverProc.ExitCode)"
+          }
+          Write-Host "--mode server rejected as expected (exit code $($serverProc.ExitCode))"
           $global:LASTEXITCODE = 0
 
       - name: Upload Windows portable artifact

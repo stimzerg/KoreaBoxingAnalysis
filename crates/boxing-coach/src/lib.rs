@@ -61,3 +61,16 @@ pub enum CoachError {
 }
 
 pub type Result<T> = std::result::Result<T, CoachError>;
+
+pub(crate) fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> tokio::process::Command {
+    #[cfg(windows)]
+    {
+        let mut cmd = tokio::process::Command::new(program);
+        cmd.creation_flags(0x0800_0000);
+        cmd
+    }
+    #[cfg(not(windows))]
+    {
+        tokio::process::Command::new(program)
+    }
+}

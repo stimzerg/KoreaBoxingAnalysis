@@ -7,8 +7,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
 use boxing_app::{
-    bind_addr, build_app_router, load_catalog, load_runtime_manifest, parse_args, resolve_data_dir,
-    AppConfig, AppMode, CliOutcome, DEFAULT_PORT,
+    bind_addr, bind_local_listener, build_app_icon_rgba, build_app_router, is_allowed_external_url,
+    load_catalog, load_runtime_manifest, parse_args, resolve_data_dir,
+    should_show_native_error_dialog, AppConfig, AppMode, CliOutcome, DEFAULT_PORT,
 };
 use boxing_audio::{detect_buzzers, segment_rounds};
 use boxing_domain::DateSource;
@@ -187,6 +188,8 @@ fn cli_flags_and_portable_data_dir_rules() {
             mode: AppMode::Local,
             portable: false,
             port: DEFAULT_PORT,
+            port_explicit: false,
+            browser: false,
             no_browser: false,
             data_dir_override: None,
         })
@@ -198,6 +201,7 @@ fn cli_flags_and_portable_data_dir_rules() {
         "--portable",
         "--port",
         "0",
+        "--browser",
         "--no-browser",
     ])
     .expect("portable args");
@@ -207,6 +211,8 @@ fn cli_flags_and_portable_data_dir_rules() {
             mode: AppMode::Local,
             portable: true,
             port: 0,
+            port_explicit: true,
+            browser: true,
             no_browser: true,
             data_dir_override: None,
         })
@@ -219,6 +225,8 @@ fn cli_flags_and_portable_data_dir_rules() {
             mode: AppMode::Local,
             portable: false,
             port: 9001,
+            port_explicit: true,
+            browser: false,
             no_browser: false,
             data_dir_override: Some(PathBuf::from("/tmp/kba-custom")),
         })
@@ -235,7 +243,12 @@ fn cli_flags_and_portable_data_dir_rules() {
     assert!(parse_args(["--port", "99999"]).is_err());
 
     let help = parse_args(["--help"]).expect("help");
-    assert!(matches!(help, CliOutcome::Help(_)));
+    match help {
+        CliOutcome::Help(text) => {
+            assert!(text.contains("--browser"), "expected --browser in help text");
+        }
+        other => panic!("expected help outcome, got {other:?}"),
+    }
 
     // Bind strictly to 127.0.0.1 loopback in local mode
     let addr = bind_addr(8765);
@@ -247,6 +260,8 @@ fn cli_flags_and_portable_data_dir_rules() {
         mode: AppMode::Local,
         portable: true,
         port: DEFAULT_PORT,
+        port_explicit: false,
+        browser: false,
         no_browser: true,
         data_dir_override: None,
     };
@@ -327,6 +342,55 @@ fn embedded_manifest_and_catalog_load_from_empty_dir() {
         !manifest.artifacts.is_empty(),
         "embedded runtime manifest must not be empty"
     );
+}
+
+#[tokio::test]
+async fn bind_local_listener_falls_back_only_when_port_is_implicit() {
+    let occupied = bind_local_listener(0, true)
+        .await
+        .expect("bind occupied ephemeral port");
+    let occupied_port = occupied.local_addr().expect("local addr").port();
+
+    let fallback = bind_local_listener(occupied_port, false)
+        .await
+        .expect("implicit port should fall back when occupied");
+    let fallback_port = fallback.local_addr().expect("fallback addr").port();
+    assert_ne!(fallback_port, occupied_port);
+    assert_eq!(
+        fallback.local_addr().expect("fallback ip").ip(),
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    );
+
+    let err = bind_local_listener(occupied_port, true)
+        .await
+        .expect_err("explicit occupied port must fail");
+    assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+}
+
+#[test]
+fn desktop_external_url_icon_and_dialog_helpers() {
+    assert!(is_allowed_external_url("http://127.0.0.1:8765"));
+    assert!(is_allowed_external_url("https://www.youtube.com/watch?v=abc123"));
+    assert!(!is_allowed_external_url(""));
+    assert!(!is_allowed_external_url("javascript:alert(1)"));
+    assert!(!is_allowed_external_url("file:///C:/Windows/System32/cmd.exe"));
+    assert!(!is_allowed_external_url("https://example.com/a b"));
+    assert!(!is_allowed_external_url("https://example.com/\nline"));
+
+    let (rgba, width, height) = build_app_icon_rgba();
+    assert_eq!((width, height), (32, 32));
+    assert_eq!(rgba.len(), 32 * 32 * 4);
+    let (pixels, rem) = rgba.as_chunks::<4>();
+    assert!(rem.is_empty());
+    let has_red = pixels.contains(&[239, 68, 68, 255]);
+    let has_blue = pixels.contains(&[59, 130, 246, 255]);
+    assert!(has_red && has_blue, "icon must include red and blue corner pixels");
+
+    assert!(should_show_native_error_dialog(false, false, false));
+    assert!(!should_show_native_error_dialog(true, false, false));
+    assert!(!should_show_native_error_dialog(false, true, false));
+    assert!(!should_show_native_error_dialog(false, false, true));
+    assert!(!should_show_native_error_dialog(true, true, true));
 }
 
 fn compute_1hz_motion_energy(video_path: &Path) -> Vec<f32> {

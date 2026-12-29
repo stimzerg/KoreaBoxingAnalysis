@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use boxing_domain::AiProviderType;
 use serde_json::json;
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 
 use crate::provider::{
     build_local_http_client, build_openai_chat_body, openai_chat_url,
@@ -182,7 +182,7 @@ impl ManagedLlamaServerProvider {
         let args = build_llama_server_args(&config)?;
         let supports_vision = config.mmproj_path.is_some() && config.dory_loop_count.is_none();
 
-        let child = Command::new(&config.llama_bin)
+        let child = crate::hidden_command(&config.llama_bin)
             .args(&args)
             .stdout(Stdio::null())
             .stderr(Stdio::null())

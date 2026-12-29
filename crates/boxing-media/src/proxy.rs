@@ -1,13 +1,12 @@
 use crate::{MediaError, Result};
 use std::path::Path;
-use tokio::process::Command;
 
 pub async fn transcode_proxy_mp4(ffmpeg_bin: &Path, input: &Path, output: &Path) -> Result<()> {
     if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
 
-    let status = Command::new(ffmpeg_bin)
+    let status = crate::hidden_command(ffmpeg_bin)
         .arg("-y")
         .arg("-i")
         .arg(input)
@@ -43,7 +42,7 @@ pub async fn transcode_proxy_mp4(ffmpeg_bin: &Path, input: &Path, output: &Path)
 }
 
 pub async fn extract_audio_pcm_16k(ffmpeg_bin: &Path, video_path: &Path) -> Result<Vec<f32>> {
-    let output = Command::new(ffmpeg_bin)
+    let output = crate::hidden_command(ffmpeg_bin)
         .args(["-v", "error", "-i"])
         .arg(video_path)
         .args(["-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "-"])

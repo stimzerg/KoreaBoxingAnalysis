@@ -4,7 +4,6 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use boxing_domain::AiProviderType;
-use tokio::process::Command;
 
 use crate::provider::{
     prepare_prompts, truncate_error_body, CoachProvider, CornerCoachRequest,
@@ -173,7 +172,7 @@ impl CoachProvider for CliCoachProvider {
         let combined_prompt = format!("{system}\n\n{user}");
         let args = self.build_cli_args();
 
-        let mut child = Command::new(&self.binary_path)
+        let mut child = crate::hidden_command(&self.binary_path)
             .args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

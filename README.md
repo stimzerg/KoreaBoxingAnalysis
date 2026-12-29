@@ -39,12 +39,16 @@ pwsh -ExecutionPolicy Bypass -File .\setup-windows-local.ps1 -InstallFfmpeg
    - 상업/배포용(Apache-2.0): `rtmpose-m.onnx` + `rtmdet-m-person.onnx` 배치 (`python tools/export_onnx.py --model rtmpose-m` 참고)
 2. **로컬 무료 비전 AI 코칭(선택):** [Ollama](https://ollama.com) 설치 후 `ollama pull gemma4:e4b` 실행 (미설치 시에도 내장 오프라인 룰 코치·캘린더·비교 뷰·드릴 타이머가 모두 동작합니다)
 3. **앱 실행:**
+   - 탐색기에서 `KoreaBoxingAnalysis.exe`를 **더블클릭**하면 콘솔(검은 창) 없이 **네이티브 데스크톱 창(Microsoft Edge WebView2)**이 바로 열리며, 창을 닫으면 백그라운드 서버도 함께 종료됩니다.
+   - 포터블 데이터 저장(`./data`)이나 외부 브라우저 실행이 필요할 때만 아래 옵션을 사용합니다:
 
 ```powershell
-.\KoreaBoxingAnalysis.exe --mode local --portable
+.\KoreaBoxingAnalysis.exe --portable            # exe 옆 data\ 폴더에 데이터 저장
+.\KoreaBoxingAnalysis.exe --browser             # 네이티브 창 대신 기본 브라우저로 열기
+.\KoreaBoxingAnalysis.exe --no-browser          # 창 없이 로컬 서버만 실행 (Ctrl+C 종료)
 ```
 
-실행하면 브라우저에서 `http://127.0.0.1:8765`가 자동으로 열립니다. (`--no-browser`, `--port 9000`, `--data-dir <PATH>` 옵션 지원)
+(`--port 9000`, `--data-dir <PATH>` 옵션 지원 · 기본 포트 `8765`가 이미 사용 중이면 자동으로 빈 포트를 선택합니다.)
 
 ---
 

@@ -1,6 +1,5 @@
 use crate::{MediaError, Result};
 use std::path::Path;
-use tokio::process::Command;
 
 pub async fn export_highlight_clip_mp4(
     ffmpeg_bin: &Path,
@@ -22,7 +21,7 @@ pub async fn export_highlight_clip_mp4(
     let start_s = format!("{:.3}", start_ms as f64 / 1000.0);
     let duration_s = format!("{:.3}", (end_ms - start_ms) as f64 / 1000.0);
 
-    let output = Command::new(ffmpeg_bin)
+    let output = crate::hidden_command(ffmpeg_bin)
         .args(["-y", "-ss", &start_s, "-i"])
         .arg(input)
         .args([

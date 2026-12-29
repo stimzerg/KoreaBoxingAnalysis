@@ -2,7 +2,6 @@ use crate::{MediaError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
-use tokio::process::Command;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VideoProbeInfo {
@@ -170,7 +169,7 @@ pub fn parse_ffprobe_json(raw: &str) -> Result<VideoProbeInfo> {
 }
 
 pub async fn probe_video(ffprobe_bin: &Path, video_path: &Path) -> Result<VideoProbeInfo> {
-    let output = Command::new(ffprobe_bin)
+    let output = crate::hidden_command(ffprobe_bin)
         .args([
             "-v",
             "error",

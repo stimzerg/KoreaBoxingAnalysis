@@ -29,6 +29,8 @@ pub struct AppConfig {
     pub mode: AppMode,
     pub portable: bool,
     pub port: u16,
+    pub port_explicit: bool,
+    pub browser: bool,
     pub no_browser: bool,
     pub data_dir_override: Option<PathBuf>,
 }
@@ -39,6 +41,8 @@ impl Default for AppConfig {
             mode: AppMode::Local,
             portable: false,
             port: DEFAULT_PORT,
+            port_explicit: false,
+            browser: false,
             no_browser: false,
             data_dir_override: None,
         }
@@ -77,7 +81,8 @@ OPTIONS:
     --portable              Store app data in ./data next to the executable
     --data-dir <PATH>       Override the data directory path
     --port <PORT>           Loopback port on 127.0.0.1 (default: {DEFAULT_PORT}; 0 picks an open port)
-    --no-browser            Do not automatically open the default browser on startup
+    --browser               Open in the external default web browser instead of the native desktop window (Windows)
+    --no-browser            Do not automatically open a window or browser on startup
     -h, --help              Show this help message
 "
     )
@@ -121,6 +126,8 @@ where
             return Ok(CliOutcome::Help(usage_text()));
         } else if arg == "--portable" {
             cfg.portable = true;
+        } else if arg == "--browser" {
+            cfg.browser = true;
         } else if arg == "--no-browser" {
             cfg.no_browser = true;
         } else if arg == "--mode" {
@@ -131,8 +138,10 @@ where
         } else if arg == "--port" {
             let val = require_value("--port", &mut iter)?;
             cfg.port = parse_port(&val)?;
+            cfg.port_explicit = true;
         } else if let Some(val) = arg.strip_prefix("--port=") {
             cfg.port = parse_port(val)?;
+            cfg.port_explicit = true;
         } else if arg == "--data-dir" {
             let val = require_value("--data-dir", &mut iter)?;
             if val.trim().is_empty() {
@@ -190,6 +199,59 @@ pub fn resolve_data_dir(
 /// Strictly binds to loopback `127.0.0.1` in local mode to avoid exposing the app to the LAN.
 pub fn bind_addr(port: u16) -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
+}
+
+/// Bind loopback listener on `port`, falling back to an ephemeral port only when `port` was not explicitly requested.
+pub async fn bind_local_listener(
+    port: u16,
+    port_explicit: bool,
+) -> std::io::Result<tokio::net::TcpListener> {
+    match tokio::net::TcpListener::bind(bind_addr(port)).await {
+        Ok(listener) => Ok(listener),
+        Err(err) if !port_explicit && err.kind() == std::io::ErrorKind::AddrInUse => {
+            tokio::net::TcpListener::bind(bind_addr(0)).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Validates that an external link requested by the WebView is safe to hand to the OS shell.
+pub fn is_allowed_external_url(url: &str) -> bool {
+    !url.is_empty()
+        && (url.starts_with("http://") || url.starts_with("https://"))
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+/// Generates a 32x32 RGBA window icon matching the dark canvas with red/blue boxing corner bars.
+pub fn build_app_icon_rgba() -> (Vec<u8>, u32, u32) {
+    const W: u32 = 32;
+    const H: u32 = 32;
+    let mut rgba = Vec::with_capacity((W * H * 4) as usize);
+
+    for y in 0..H {
+        for x in 0..W {
+            let corner_cut = (x < 3 && y < 3 && x + y < 3)
+                || (x >= W - 3 && y < 3 && (W - 1 - x) + y < 3)
+                || (x < 3 && y >= H - 3 && x + (H - 1 - y) < 3)
+                || (x >= W - 3 && y >= H - 3 && (W - 1 - x) + (H - 1 - y) < 3);
+            let px = if corner_cut {
+                [0u8, 0, 0, 0]
+            } else if (6..26).contains(&y) && (5..15).contains(&x) {
+                [239u8, 68, 68, 255] // #ef4444 red corner bar
+            } else if (6..26).contains(&y) && (17..27).contains(&x) {
+                [59u8, 130, 246, 255] // #3b82f6 blue corner bar
+            } else {
+                [11u8, 15, 23, 255] // #0b0f17 dark canvas
+            };
+            rgba.extend_from_slice(&px);
+        }
+    }
+    (rgba, W, H)
+}
+
+/// Shows a native MessageBoxW only for interactive GUI launches (never in CLI, --no-browser, or CI).
+pub fn should_show_native_error_dialog(has_console: bool, no_browser: bool, is_ci: bool) -> bool {
+    !has_console && !no_browser && !is_ci
 }
 
 fn find_override_file(candidates: &[Option<PathBuf>]) -> Option<PathBuf> {

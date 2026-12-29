@@ -22,7 +22,11 @@ boxing-storage = { path = "../boxing-storage" }
 boxing-vision = { path = "../boxing-vision" }
 mime_guess = "2"
 rust-embed = { version = "8", features = ["debug-embed"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+
+[target.'cfg(windows)'.dependencies]
+tao = "0.38"
+wry = "0.58"
 
 [dev-dependencies]
 boxing-audio = { path = "../boxing-audio" }
