@@ -319,8 +319,8 @@ function FatigueCurveChart({
           const y = padY + (1 - tick / 100) * innerH;
           return (
             <g key={tick}>
-              <line x1={padX} y1={y} x2={w - padX} y2={y} stroke="#263248" strokeDasharray="3 3" />
-              <text x={padX - 6} y={y + 4} textAnchor="end" fill="#94a3b8" fontSize="10">
+              <line x1={padX} y1={y} x2={w - padX} y2={y} stroke="var(--border)" strokeDasharray="3 3" />
+              <text x={padX - 6} y={y + 4} textAnchor="end" fill="var(--text-muted)" fontSize="10">
                 {tick}
               </text>
             </g>
@@ -351,7 +351,7 @@ function FatigueCurveChart({
             x={p.x}
             y={h - 4}
             textAnchor="middle"
-            fill="#cbd5e1"
+            fill="var(--text-secondary)"
             fontSize="11"
           >
             {p.label}

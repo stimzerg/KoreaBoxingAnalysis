@@ -960,8 +960,11 @@ async fn incomplete_download_preserves_part_file() {
         if let Ok((mut stream, _)) = listener.accept().await {
             let _ = read_http_headers(&mut stream).await;
             let hdr = "HTTP/1.1 200 OK\r\nContent-Length: 2000\r\nConnection: close\r\n\r\n";
-            let _ = stream.write_all(hdr.as_bytes()).await;
-            let _ = stream.write_all(&body_srv).await;
+            let mut payload = hdr.as_bytes().to_vec();
+            payload.extend_from_slice(&body_srv);
+            let _ = stream.write_all(&payload).await;
+            let _ = stream.flush().await;
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             let _ = stream.shutdown().await;
         }
     });

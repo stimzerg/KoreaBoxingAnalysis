@@ -1089,8 +1089,8 @@ export function SettingsPage({
                 style={{
                   marginBottom: "1rem",
                   padding: "0.85rem 1rem",
-                  background: "rgba(15, 23, 42, 0.7)",
-                  borderColor: "rgba(59, 130, 246, 0.4)",
+                  background: "var(--bg-sunken)",
+                  borderColor: "var(--blue-border)",
                 }}
               >
                 <div className="settings-card-head">

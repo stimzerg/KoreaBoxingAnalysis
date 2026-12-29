@@ -10,6 +10,13 @@ import { ComparePage } from "./pages/ComparePage";
 import { DrillTimerPage } from "./pages/DrillTimerPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { UploadCalibratePage } from "./pages/UploadCalibratePage";
+import {
+  applyThemePreference,
+  getStoredThemePreference,
+  storeThemePreference,
+  THEME_OPTIONS,
+  type ThemePreference,
+} from "./components/theme";
 import type { DrillPrescription } from "./types/api";
 
 type RouteState =
@@ -125,6 +132,28 @@ export function App() {
     refreshAiBadge();
   }, [refreshAiBadge]);
 
+  const [themePref, setThemePref] = useState<ThemePreference>(() => getStoredThemePreference());
+
+  useEffect(() => {
+    applyThemePreference(themePref);
+    if (themePref !== "system" || typeof window.matchMedia !== "function") return;
+    let mql: MediaQueryList;
+    try {
+      mql = window.matchMedia("(prefers-color-scheme: light)");
+    } catch {
+      return;
+    }
+    if (typeof mql?.addEventListener !== "function") return;
+    const onChange = () => applyThemePreference("system");
+    mql.addEventListener("change", onChange);
+    return () => mql.removeEventListener("change", onChange);
+  }, [themePref]);
+
+  const handleThemeChange = useCallback((next: ThemePreference) => {
+    storeThemePreference(next);
+    setThemePref(next);
+  }, []);
+
   const openSession = useCallback(
     (sessionId: string) => {
       navigate({ view: "analysis", sessionId });
@@ -212,6 +241,21 @@ export function App() {
         </div>
 
         <div className="nav-status">
+          <label className="theme-switch">
+            <span className="sr-only">화면 테마</span>
+            <select
+              aria-label="화면 테마"
+              value={themePref}
+              onChange={(e) => handleThemeChange(e.target.value as ThemePreference)}
+            >
+              {THEME_OPTIONS.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {opt.id === "light" ? "☀ " : opt.id === "dark" ? "☾ " : "◐ "}
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </label>
           <span className="ai-nav-pill">AI: {aiStatusLabel}</span>
         </div>
       </nav>

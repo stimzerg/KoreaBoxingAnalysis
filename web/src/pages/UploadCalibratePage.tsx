@@ -789,7 +789,7 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
           className="panel-card"
           aria-label="필수 분석 구성 자동 준비"
           data-testid="auto-setup-card"
-          style={{ marginBottom: "1rem", borderColor: "rgba(59, 130, 246, 0.45)" }}
+          style={{ marginBottom: "1rem", borderColor: "var(--blue-border)" }}
         >
           <div className="settings-card-head">
             <div>
@@ -821,7 +821,7 @@ export function UploadCalibratePage({ onOpenSession }: UploadCalibratePageProps)
                   style={{
                     padding: "0.55rem 0.75rem",
                     borderRadius: "8px",
-                    background: "rgba(15, 23, 42, 0.65)",
+                    background: "var(--bg-sunken)",
                     border: "1px solid rgba(148, 163, 184, 0.18)",
                   }}
                 >
