@@ -54,7 +54,12 @@ pub struct ScoreResult {
 
 fn clamp_pct(v: f32) -> f32 {
     if v.is_finite() {
-        v.clamp(0.0, 100.0)
+        let clamped = v.clamp(0.0, 100.0);
+        if clamped == 0.0 {
+            0.0
+        } else {
+            clamped
+        }
     } else {
         0.0
     }

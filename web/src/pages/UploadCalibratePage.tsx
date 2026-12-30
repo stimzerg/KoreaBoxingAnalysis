@@ -462,8 +462,9 @@ export function UploadCalibratePage({
       const res = await pickVideoDialog();
       if (!res.cancelled && res.video_path) {
         setVideoPath(res.video_path);
-        const validCalib = resolveValidatedCalibration();
-        if (!validCalib) {
+        const shouldApplyCalibration = calibrationDirty || Boolean(selectedPresetId);
+        const validCalib = shouldApplyCalibration ? resolveValidatedCalibration() : undefined;
+        if (shouldApplyCalibration && !validCalib) {
           setNotice(`선택된 파일: ${res.video_path}`);
           return;
         }
@@ -477,7 +478,7 @@ export function UploadCalibratePage({
             blue_profile_id: blueProfileId.trim() || undefined,
             primary_corner: primaryCorner || undefined,
             ring_preset_id: selectedPresetId || undefined,
-            calibration: validCalib,
+            calibration: validCalib ?? undefined,
             recorded_date: recordedDate.trim() || undefined,
           });
           setRegisteredSession(session);
@@ -653,8 +654,13 @@ export function UploadCalibratePage({
       setError("영상 파일 경로를 입력하거나 업로드해 주세요.");
       return;
     }
-    const validCalib = resolveValidatedCalibration();
-    if (!validCalib) return;
+    const shouldApplyCalibration = calibrationDirty || Boolean(selectedPresetId);
+    const dimsModified =
+      widthInput.trim() !== String(DEFAULT_CALIBRATION.width_m) ||
+      heightInput.trim() !== String(DEFAULT_CALIBRATION.height_m);
+    const needsCalibrationValidation = shouldApplyCalibration || dimsModified;
+    const validCalib = needsCalibrationValidation ? resolveValidatedCalibration() : undefined;
+    if (needsCalibrationValidation && !validCalib) return;
 
     setBusy(true);
     setError(null);
@@ -668,7 +674,7 @@ export function UploadCalibratePage({
         blue_profile_id: blueProfileId.trim() || undefined,
         primary_corner: primaryCorner || undefined,
         ring_preset_id: selectedPresetId || undefined,
-        calibration: validCalib,
+        calibration: validCalib ?? undefined,
         recorded_date: recordedDate.trim() || undefined,
       });
       setRegisteredSession(session);

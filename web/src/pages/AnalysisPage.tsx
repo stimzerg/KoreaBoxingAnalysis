@@ -471,6 +471,8 @@ export function AnalysisPage({
         heatmapBlue={heatmapBlue}
         poses={poses}
         calibration={calibration}
+        poseWidth={poseDims.width}
+        poseHeight={poseDims.height}
       />
 
       <CoachingPanel

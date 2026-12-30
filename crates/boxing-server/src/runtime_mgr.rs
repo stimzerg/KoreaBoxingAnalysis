@@ -464,7 +464,7 @@ impl RuntimeManager {
                     let final_path = self.inner.data_dir.join(&art.dest_rel_path);
                     let part_path = sibling_with_suffix(&final_path, ".part");
                     let quar_path = sibling_with_suffix(&final_path, ".quarantine");
-                    let installed_meta = regular_file_len(&final_path).await;
+                    let mut installed_meta = regular_file_len(&final_path).await;
                     let mut all_extracted_present = installed_meta.is_some();
                     if all_extracted_present && !art.archive_extract.is_empty() {
                         for entry in &art.archive_extract {
@@ -473,6 +473,23 @@ impl RuntimeManager {
                                 all_extracted_present = false;
                                 break;
                             }
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    if !all_extracted_present && art.id == "onnxruntime-cpu" {
+                        #[cfg(target_os = "macos")]
+                        let native_name = "libonnxruntime.dylib";
+                        #[cfg(not(target_os = "macos"))]
+                        let native_name = "libonnxruntime.so";
+                        let native_path = self
+                            .inner
+                            .data_dir
+                            .join("runtime")
+                            .join("onnxruntime")
+                            .join(native_name);
+                        if let Some(native_len) = regular_file_len(&native_path).await {
+                            all_extracted_present = true;
+                            installed_meta = Some(native_len);
                         }
                     }
                     let part_len = regular_file_len(&part_path).await.unwrap_or(0);

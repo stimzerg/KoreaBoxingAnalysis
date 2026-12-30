@@ -166,4 +166,59 @@ describe("MetricsPanel", () => {
     const redGrid = screen.getByRole("img", { name: "홍프로 링 컨트롤 6x6 히트맵" });
     expect(redGrid.textContent?.trim()).toBe("1");
   });
+
+  it("scales normalized [0..1] calibration corners against pixel pose dimensions instead of collapsing to cell [5][5]", async () => {
+    const { computeHeatmapGridsFromPoses } = await import("./MetricsPanel");
+    const calib = {
+      corners: [
+        { x: 0.1, y: 0.1 },
+        { x: 0.9, y: 0.1 },
+        { x: 0.9, y: 0.9 },
+        { x: 0.1, y: 0.9 },
+      ] as [
+        { x: number; y: number },
+        { x: number; y: number },
+        { x: number; y: number },
+        { x: number; y: number },
+      ],
+      width_m: 5.5,
+      height_m: 5.5,
+      red_post: { x: 0.1, y: 0.1 },
+      blue_post: { x: 0.9, y: 0.9 },
+    };
+    const mk = (x: number, y: number) =>
+      Array.from({ length: 17 }, () => ({ x, y, conf: 0.9 }));
+    const poses: PoseFrame[] = [
+      {
+        frame_idx: 0,
+        pts_ms: 0,
+        persons: [
+          {
+            corner: "Red",
+            track_id: 1,
+            bbox: [200, 100, 320, 300],
+            conf: 0.9,
+            kpts: mk(260, 200),
+            smooth_kpts: mk(260, 200),
+          },
+          {
+            corner: "Blue",
+            track_id: 2,
+            bbox: [820, 350, 940, 550],
+            conf: 0.9,
+            kpts: mk(880, 450),
+            smooth_kpts: mk(880, 450),
+          },
+        ],
+      },
+    ];
+
+    const grids = computeHeatmapGridsFromPoses(poses, calib, 1280, 720);
+    // Red (260, 200) inside [128..1152] x [72..648] -> nx~0.129 -> col 0, ny~0.222 -> row 1
+    expect(grids.red[1]![0]).toBe(1);
+    expect(grids.red[5]![5]).toBe(0);
+    // Blue (880, 450) -> nx~0.734 -> col 4, ny~0.656 -> row 3
+    expect(grids.blue[3]![4]).toBe(1);
+    expect(grids.blue[5]![5]).toBe(0);
+  });
 });

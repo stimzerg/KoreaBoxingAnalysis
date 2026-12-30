@@ -1248,4 +1248,86 @@ describe("UploadCalibratePage", () => {
       }),
     );
   });
+
+  it("omits DEFAULT_CALIBRATION on uncalibrated native pick and sends calibration once a preset is selected", async () => {
+    window.localStorage.clear();
+    const bodies: Array<Record<string, unknown>> = [];
+
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url === "/api/ring-presets" && method === "GET") {
+        return new Response(JSON.stringify(existingPresets), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url === "/api/runtime/status" && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            schema_version: 1,
+            data_dir: "/data",
+            manifest_path: null,
+            ffmpeg_found: true,
+            ffprobe_found: true,
+            artifacts: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url === "/api/jobs?active_only=true" && method === "GET") {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url === "/api/dialog/pick-video" && method === "POST") {
+        return new Response(
+          JSON.stringify({ cancelled: false, video_path: "D:\\Videos\\raw.mp4" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url === "/api/sessions" && method === "POST") {
+        bodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return new Response(
+          JSON.stringify({
+            id: `sess-${bodies.length}`,
+            video_path: "D:\\Videos\\raw.mp4",
+            proxy_path: null,
+            recorded_date: "2026-12-30",
+            date_source: "Manual",
+            duration_ms: 0,
+            fps: 0,
+            width: 0,
+            height: 0,
+            red_display_name: "홍프로",
+            blue_display_name: "청프로",
+            primary_corner: null,
+            ring_preset_id: null,
+            pose_model_id: null,
+            status: "registered",
+          }),
+          { status: 201, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    const user = userEvent.setup();
+    render(<UploadCalibratePage />);
+    await screen.findByText("A관 중앙링");
+
+    // 1. Native pick without preset or calibration edits -> calibration omitted
+    await user.click(screen.getByRole("button", { name: "네이티브 파일 선택" }));
+    await waitFor(() => expect(bodies.length).toBe(1));
+    expect(bodies[0]!.calibration).toBeUndefined();
+
+    // 2. Open calibration drawer, select a preset, then native pick -> calibration included
+    await user.click(screen.getByText(/선택 설정 · 링 4코너 보정/));
+    await user.selectOptions(screen.getByLabelText("링 프리셋 불러오기"), "preset-a");
+    await user.click(screen.getByRole("button", { name: "네이티브 파일 선택" }));
+    await waitFor(() => expect(bodies.length).toBe(2));
+    expect(bodies[1]!.calibration).toBeDefined();
+    expect(bodies[1]!.ring_preset_id).toBe("preset-a");
+  });
 });

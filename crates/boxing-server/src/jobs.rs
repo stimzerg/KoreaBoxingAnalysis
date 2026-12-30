@@ -308,13 +308,17 @@ fn resolve_rtmpose_companion_detector_path(
 #[cfg(feature = "onnx-dynamic")]
 fn find_bundled_onnx_runtime(data_dir: &Path) -> Option<PathBuf> {
     let rt_dir = data_dir.join("runtime").join("onnxruntime");
-    for name in [
+    #[cfg(target_os = "windows")]
+    let names: &[&str] = &[
         "onnxruntime-cuda.dll",
         "onnxruntime-directml.dll",
         "onnxruntime.dll",
-        "libonnxruntime.so",
-        "libonnxruntime.dylib",
-    ] {
+    ];
+    #[cfg(target_os = "macos")]
+    let names: &[&str] = &["libonnxruntime.dylib"];
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let names: &[&str] = &["libonnxruntime.so"];
+    for name in names {
         let candidate = rt_dir.join(name);
         if is_safe_regular_file_within(&rt_dir, &candidate) {
             return Some(candidate);
@@ -1798,6 +1802,70 @@ fn select_keyframe_events(events: &[KeyEvent], limit: usize) -> Vec<usize> {
     indices
 }
 
+fn scale_pose_frame(pose: &PoseFrame, from_dims: (u32, u32), to_dims: (u32, u32)) -> PoseFrame {
+    if from_dims == to_dims
+        || from_dims.0 == 0
+        || from_dims.1 == 0
+        || to_dims.0 == 0
+        || to_dims.1 == 0
+    {
+        return pose.clone();
+    }
+    let sx = to_dims.0 as f32 / from_dims.0 as f32;
+    let sy = to_dims.1 as f32 / from_dims.1 as f32;
+    let mut scaled = pose.clone();
+    for person in &mut scaled.persons {
+        person.bbox = [
+            person.bbox[0] * sx,
+            person.bbox[1] * sy,
+            person.bbox[2] * sx,
+            person.bbox[3] * sy,
+        ];
+        for kp in &mut person.kpts {
+            kp.x *= sx;
+            kp.y *= sy;
+        }
+        for kp in &mut person.smooth_kpts {
+            kp.x *= sx;
+            kp.y *= sy;
+        }
+    }
+    scaled
+}
+
+fn compute_tracking_progress(
+    processed_frames: u64,
+    expected_frames: u64,
+    elapsed_secs: f64,
+) -> (f32, Option<u32>, String) {
+    if expected_frames > 0 {
+        let frac = (processed_frames as f64 / expected_frames as f64).clamp(0.0, 0.99);
+        let pct = 45.0 + (frac as f32) * 19.0;
+        let eta = if processed_frames >= 5 && elapsed_secs >= 0.5 {
+            let rate = processed_frames as f64 / elapsed_secs;
+            if rate > 0.0 {
+                let remaining = expected_frames.saturating_sub(processed_frames) as f64;
+                Some((remaining / rate).ceil() as u32)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        (
+            pct,
+            eta,
+            format!("선수 포즈 추적 중 ({processed_frames}/{expected_frames} 프레임)"),
+        )
+    } else {
+        (
+            45.0,
+            None,
+            format!("선수 포즈 추적 중 ({processed_frames} 프레임)"),
+        )
+    }
+}
+
 async fn run_analyze_job(
     ctx: SchedulerInner,
     job_id: String,
@@ -2175,6 +2243,13 @@ async fn run_analyze_job(
     );
 
     let sample_fps = opts.sample_fps.unwrap_or(DEFAULT_SAMPLE_FPS);
+    let expected_frames = if duration_ms > 0 && sample_fps.is_finite() && sample_fps > 0.0 {
+        ((duration_ms as f64 / 1000.0) * f64::from(sample_fps))
+            .round()
+            .max(1.0) as u64
+    } else {
+        0
+    };
     let (frame_tx, mut frame_rx) = mpsc::channel::<DecodedVideoFrame>(2);
     let media_pipeline = ctx.media_pipeline.clone();
     let ffmpeg_for_stream = ffmpeg_bin.clone();
@@ -2199,6 +2274,9 @@ async fn run_analyze_job(
     let opts_for_pose = opts.clone();
     let calib_for_pose = calib.clone();
     let token_for_pose = token.clone();
+    let ctx_for_pose = ctx.clone();
+    let job_id_for_pose = job_id.clone();
+    let session_id_for_pose = session_id.clone();
 
     let blocking_pose = tokio::task::spawn_blocking(move || {
         let mut detector = detector_factory.create(&session_for_pose, &opts_for_pose)?;
@@ -2212,6 +2290,8 @@ async fn run_analyze_job(
         let mut frame_idx = 0u32;
         let mut cancelled = false;
         let mut detect_err = None;
+        let pose_started = std::time::Instant::now();
+        let mut last_progress_emit = pose_started;
 
         while let Some(frame) = frame_rx.blocking_recv() {
             if token_for_pose.is_cancelled() {
@@ -2243,6 +2323,23 @@ async fn run_analyze_job(
                 persons: tracked,
             });
             frame_idx = frame_idx.saturating_add(1);
+            if last_progress_emit.elapsed() >= std::time::Duration::from_millis(750) {
+                let (pct, eta, msg) = compute_tracking_progress(
+                    u64::from(frame_idx),
+                    expected_frames,
+                    pose_started.elapsed().as_secs_f64(),
+                );
+                emit_stage(
+                    &ctx_for_pose,
+                    &job_id_for_pose,
+                    &session_id_for_pose,
+                    JobStage::TrackingPose,
+                    pct,
+                    eta,
+                    msg,
+                );
+                last_progress_emit = std::time::Instant::now();
+            }
         }
 
         // VRAM invariant: explicitly release PoseDetector on the blocking worker before returning.
@@ -2536,7 +2633,11 @@ async fn run_analyze_job(
         &analyze_configs,
         opts.provider_id.as_deref(),
     );
-    for ev_idx in select_keyframe_events(&key_events, max_keyframes) {
+    let kf_indices = select_keyframe_events(&key_events, max_keyframes);
+    let kf_total = kf_indices.len();
+    let kf_started = std::time::Instant::now();
+    let mut last_kf_emit = kf_started;
+    for (kf_pos, ev_idx) in kf_indices.into_iter().enumerate() {
         if token.is_cancelled() {
             finish_job(
                 &ctx,
@@ -2570,12 +2671,17 @@ async fn run_analyze_job(
         };
         let out_path = keyframes_dir.join(format!("{}.jpg", safe_path_segment(&key_events[ev_idx].id)));
         let out_path_render = out_path.clone();
+        let scaled_pose = scale_pose_frame(
+            &nearest_pose,
+            (pose_width, pose_height),
+            (frame.width, frame.height),
+        );
         let rendered = tokio::task::spawn_blocking(move || {
             render_skeleton_keyframe_jpeg(
                 &frame.rgb,
                 frame.width,
                 frame.height,
-                &nearest_pose,
+                &scaled_pose,
                 KEYFRAME_MAX_DIM,
                 &out_path_render,
             )?;
@@ -2599,6 +2705,20 @@ async fn run_analyze_job(
                 Corner::Blue => blue_jpegs.push(jpeg_bytes),
             }
             key_events[ev_idx].keyframe_path = Some(kf_str);
+        }
+        if kf_total > 0 && last_kf_emit.elapsed() >= std::time::Duration::from_millis(750) {
+            let done = kf_pos + 1;
+            let pct = (75.0 + (done as f32 / kf_total as f32) * 10.0).min(85.0);
+            emit_stage(
+                &ctx,
+                &job_id,
+                &session_id,
+                JobStage::ExtractingKeyframes,
+                pct,
+                None,
+                format!("핵심 장면 스켈레톤 키프레임 생성 중 ({done}/{kf_total})"),
+            );
+            last_kf_emit = std::time::Instant::now();
         }
     }
 
@@ -4211,5 +4331,75 @@ http.server.HTTPServer((host, port), H).serve_forever()
             Some(e4b_mmproj)
         );
     }
+
+    #[test]
+    fn scale_pose_frame_scales_coordinates_to_target_dims() {
+        let mut kpts = [boxing_domain::Keypoint {
+            x: 0.0,
+            y: 0.0,
+            conf: 0.9,
+        }; 17];
+        kpts[0] = boxing_domain::Keypoint {
+            x: 640.0,
+            y: 360.0,
+            conf: 0.95,
+        };
+        let pose = PoseFrame {
+            pts_ms: 3000,
+            frame_idx: 15,
+            persons: vec![boxing_domain::DetectedPerson {
+                corner: Some(Corner::Red),
+                track_id: 7,
+                bbox: [100.0, 200.0, 500.0, 600.0],
+                conf: 0.88,
+                kpts,
+                smooth_kpts: kpts,
+            }],
+        };
+
+        let scaled = scale_pose_frame(&pose, (1280, 720), (1024, 576));
+        assert_eq!(scaled.pts_ms, 3000);
+        assert_eq!(scaled.frame_idx, 15);
+        let p = &scaled.persons[0];
+        assert_eq!(p.corner, Some(Corner::Red));
+        assert_eq!(p.track_id, 7);
+        assert!((p.bbox[0] - 80.0).abs() < 1e-3);
+        assert!((p.bbox[1] - 160.0).abs() < 1e-3);
+        assert!((p.bbox[2] - 400.0).abs() < 1e-3);
+        assert!((p.bbox[3] - 480.0).abs() < 1e-3);
+        assert!((p.kpts[0].x - 512.0).abs() < 1e-3);
+        assert!((p.kpts[0].y - 288.0).abs() < 1e-3);
+        assert!((p.smooth_kpts[0].x - 512.0).abs() < 1e-3);
+        assert!((p.smooth_kpts[0].y - 288.0).abs() < 1e-3);
+        assert!((p.kpts[0].conf - 0.95).abs() < 1e-6);
+
+        let same = scale_pose_frame(&pose, (1280, 720), (1280, 720));
+        assert_eq!(same.persons[0].bbox, pose.persons[0].bbox);
+        let zero = scale_pose_frame(&pose, (0, 720), (1024, 576));
+        assert_eq!(zero.persons[0].bbox, pose.persons[0].bbox);
+    }
+
+    #[test]
+    fn compute_tracking_progress_reports_bounded_pct_and_eta() {
+        let (p0, eta0, m0) = compute_tracking_progress(0, 100, 0.0);
+        assert!((p0 - 45.0).abs() < 1e-3);
+        assert_eq!(eta0, None);
+        assert_eq!(m0, "선수 포즈 추적 중 (0/100 프레임)");
+
+        let (p50, eta50, m50) = compute_tracking_progress(50, 100, 10.0);
+        assert!((p50 - 54.5).abs() < 1e-3);
+        assert_eq!(eta50, Some(10));
+        assert_eq!(m50, "선수 포즈 추적 중 (50/100 프레임)");
+
+        let (p100, eta100, _) = compute_tracking_progress(120, 100, 24.0);
+        assert!((63.8..65.0).contains(&p100), "got {p100}");
+        assert_eq!(eta100, Some(0));
+
+        let (pu, etau, mu) = compute_tracking_progress(25, 0, 5.0);
+        assert!((pu - 45.0).abs() < 1e-3);
+        assert_eq!(etau, None);
+        assert_eq!(mu, "선수 포즈 추적 중 (25 프레임)");
+    }
 }
+
 

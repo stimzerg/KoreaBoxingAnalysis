@@ -987,3 +987,34 @@ fn missing_floor_point_does_not_teleport_to_origin() {
     assert_eq!(out.heatmap_grid_red[0][0], 0);
 }
 
+#[test]
+fn single_punch_type_diversity_entropy_is_not_negative_zero() {
+    let mut breakdown = std::collections::BTreeMap::new();
+    breakdown.insert(PunchType::Body, 7u32);
+    let score = boxing_metrics::compute_scores(&boxing_metrics::scoring::ScoreInputs {
+        has_data: true,
+        guard_eval_frames: 10,
+        exposure_eval_frames: 0,
+        near_exchange_rate: 0.0,
+        punch_total: 7,
+        punch_breakdown: &breakdown,
+        punches_per_min: 16.8,
+        wrist_speed_avg: 1.0,
+        speed_is_calibrated: false,
+        recoil_avg_ms: 400.0,
+        center_control_pct: 0.0,
+        guard_keep_pct: 0.0,
+        slip_weave_count: 0,
+        opp_punch_total: 0,
+        exposure_pct: 0.0,
+        corner_trapped_pct: 0.0,
+    });
+    let div = score.score_breakdown["offense"]["diversity_entropy"]
+        .as_f64()
+        .expect("diversity_entropy must be a number");
+    assert_eq!(div, 0.0);
+    assert!(
+        !div.is_sign_negative(),
+        "diversity_entropy must be +0.0, got {div:?}"
+    );
+}

@@ -26,6 +26,8 @@ export interface MetricsPanelProps {
   heatmapBlue?: number[][];
   poses?: PoseFrame[];
   calibration?: RingCalibration | null;
+  poseWidth?: number;
+  poseHeight?: number;
 }
 
 function emptyGrid(): number[][] {
@@ -40,6 +42,8 @@ function hasGridData(grid: number[][] | undefined): boolean {
 export function computeHeatmapGridsFromPoses(
   poses: PoseFrame[],
   calibration?: RingCalibration | null,
+  poseWidth?: number,
+  poseHeight?: number,
 ): { red: number[][]; blue: number[][] } {
   const red = emptyGrid();
   const blue = emptyGrid();
@@ -73,11 +77,35 @@ export function computeHeatmapGridsFromPoses(
   let maxY = -Infinity;
 
   if (calibration && calibration.corners.length === 4) {
-    for (const c of calibration.corners) {
-      minX = Math.min(minX, c.x);
-      maxX = Math.max(maxX, c.x);
-      minY = Math.min(minY, c.y);
-      maxY = Math.max(maxY, c.y);
+    const cornersAreNormalized = calibration.corners.every(
+      (c) => c.x >= -0.05 && c.x <= 1.05 && c.y >= -0.05 && c.y <= 1.05,
+    );
+    const samplesArePixels = samples.some((s) => s.x > 2 || s.y > 2);
+    if (cornersAreNormalized && samplesArePixels) {
+      if (poseWidth && poseWidth > 1 && poseHeight && poseHeight > 1) {
+        for (const c of calibration.corners) {
+          const sx = c.x * poseWidth;
+          const sy = c.y * poseHeight;
+          minX = Math.min(minX, sx);
+          maxX = Math.max(maxX, sx);
+          minY = Math.min(minY, sy);
+          maxY = Math.max(maxY, sy);
+        }
+      } else {
+        for (const s of samples) {
+          minX = Math.min(minX, s.x);
+          maxX = Math.max(maxX, s.x);
+          minY = Math.min(minY, s.y);
+          maxY = Math.max(maxY, s.y);
+        }
+      }
+    } else {
+      for (const c of calibration.corners) {
+        minX = Math.min(minX, c.x);
+        maxX = Math.max(maxX, c.x);
+        minY = Math.min(minY, c.y);
+        maxY = Math.max(maxY, c.y);
+      }
     }
   } else {
     for (const s of samples) {
@@ -568,6 +596,8 @@ export function MetricsPanel({
   heatmapBlue,
   poses = [],
   calibration = null,
+  poseWidth,
+  poseHeight,
 }: MetricsPanelProps) {
   const [selectedRoundId, setSelectedRoundId] = useState<string>("all");
   const [showBreakdown, setShowBreakdown] = useState(false);
@@ -600,7 +630,12 @@ export function MetricsPanel({
       const roundPoses = poses.filter(
         (f) => f.pts_ms >= selectedRound.start_ms && f.pts_ms <= selectedRound.end_ms,
       );
-      const grids = computeHeatmapGridsFromPoses(roundPoses, calibration);
+      const grids = computeHeatmapGridsFromPoses(
+        roundPoses,
+        calibration,
+        poseWidth,
+        poseHeight,
+      );
       return {
         ...grids,
         scopeLabel: `${selectedRound.round_number}R 포즈 기준`,
@@ -614,12 +649,12 @@ export function MetricsPanel({
       };
     }
     return {
-      ...computeHeatmapGridsFromPoses(poses, calibration),
+      ...computeHeatmapGridsFromPoses(poses, calibration, poseWidth, poseHeight),
       scopeLabel: selectedRound
         ? `전체 세션 포즈 기준 (${selectedRound.round_number}R 구간 데이터 없음)`
         : "전체 세션 포즈 기준",
     };
-  }, [calibration, heatmapBlue, heatmapRed, poses, selectedRound]);
+  }, [calibration, heatmapBlue, heatmapRed, poseHeight, poseWidth, poses, selectedRound]);
 
   return (
     <section className="panel-card metrics-panel-card" aria-label="홍·청 대칭 지표">
