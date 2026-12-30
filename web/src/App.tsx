@@ -26,10 +26,18 @@ import type { DrillPrescription } from "./types/api";
 type RouteState =
   | { view: "calendar" }
   | { view: "upload" }
-  | { view: "analysis"; sessionId: string }
+  | { view: "analysis"; sessionId?: string }
   | { view: "compare"; beforeId?: string; afterId?: string }
   | { view: "timer" }
   | { view: "settings" };
+
+function sanitizeSessionId(raw: string | undefined): string | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed || trimmed === "preview") {
+    return undefined;
+  }
+  return trimmed;
+}
 
 function parseLocation(pathname: string, search = ""): RouteState {
   if (pathname.startsWith("/upload")) {
@@ -47,10 +55,14 @@ function parseLocation(pathname: string, search = ""): RouteState {
   if (pathname.startsWith("/settings")) {
     return { view: "settings" };
   }
+  if (pathname === "/sessions" || pathname === "/sessions/") {
+    return { view: "analysis" };
+  }
   const sessionMatch = pathname.match(/^\/sessions\/([^/]+)/);
   if (sessionMatch?.[1]) {
     try {
-      return { view: "analysis", sessionId: decodeURIComponent(sessionMatch[1]) };
+      const decoded = sanitizeSessionId(decodeURIComponent(sessionMatch[1]));
+      return decoded ? { view: "analysis", sessionId: decoded } : { view: "analysis" };
     } catch {
       return { view: "calendar" };
     }
@@ -65,7 +77,7 @@ function routeToPath(route: RouteState): string {
     case "upload":
       return "/upload";
     case "analysis":
-      return `/sessions/${encodeURIComponent(route.sessionId)}`;
+      return route.sessionId ? `/sessions/${encodeURIComponent(route.sessionId)}` : "/sessions";
     case "compare": {
       const sp = new URLSearchParams();
       if (route.beforeId) sp.set("before", route.beforeId);
@@ -108,7 +120,7 @@ export function App() {
     useState<ActiveUploadJobSummary | null>(null);
   const [lastAnalysisSessionId, setLastAnalysisSessionId] = useState<string | null>(() => {
     const initial = parseLocation(window.location.pathname, window.location.search);
-    return initial.view === "analysis" ? initial.sessionId : null;
+    return initial.view === "analysis" ? (sanitizeSessionId(initial.sessionId) ?? null) : null;
   });
   const [aiStatusLabel, setAiStatusLabel] = useState<string>("Gemma 4 E4B (비전)");
   const [timerQueue, setTimerQueue] = useState<DrillConfig[] | undefined>(undefined);
@@ -117,14 +129,18 @@ export function App() {
   useEffect(() => {
     if (route.view === "upload") {
       setUploadMounted(true);
-    } else if (route.view === "analysis" && route.sessionId) {
-      setLastAnalysisSessionId(route.sessionId);
+    } else if (route.view === "analysis") {
+      const safeId = sanitizeSessionId(route.sessionId);
+      if (safeId) {
+        setLastAnalysisSessionId(safeId);
+      }
     }
   }, [route]);
 
   useEffect(() => {
-    if (activeUploadJob?.sessionId) {
-      setLastAnalysisSessionId(activeUploadJob.sessionId);
+    const safeId = sanitizeSessionId(activeUploadJob?.sessionId);
+    if (safeId) {
+      setLastAnalysisSessionId(safeId);
     }
   }, [activeUploadJob?.sessionId]);
 
@@ -136,7 +152,10 @@ export function App() {
         const analyzeJob = jobs.find((j) => j.kind === "analyze");
         if (analyzeJob) {
           setUploadMounted(true);
-          setLastAnalysisSessionId((prev) => prev ?? analyzeJob.session_id);
+          const safeId = sanitizeSessionId(analyzeJob.session_id);
+          if (safeId) {
+            setLastAnalysisSessionId((prev) => prev ?? safeId);
+          }
         }
       })
       .catch(() => {
@@ -150,8 +169,11 @@ export function App() {
   const navigate = useCallback((next: RouteState) => {
     if (next.view === "upload") {
       setUploadMounted(true);
-    } else if (next.view === "analysis" && next.sessionId) {
-      setLastAnalysisSessionId(next.sessionId);
+    } else if (next.view === "analysis") {
+      const safeId = sanitizeSessionId(next.sessionId);
+      if (safeId) {
+        setLastAnalysisSessionId(safeId);
+      }
     }
     setRoute(next);
     const targetPath = routeToPath(next);
@@ -294,7 +316,7 @@ export function App() {
                 sessionId:
                   route.view === "analysis"
                     ? route.sessionId
-                    : (lastAnalysisSessionId ?? "preview"),
+                    : (lastAnalysisSessionId ?? undefined),
               })
             }
           >
@@ -386,8 +408,10 @@ export function App() {
           />
         ) : route.view === "upload" ? null : route.view === "analysis" ? (
           <AnalysisPage
-            key={route.sessionId}
+            key={route.sessionId ?? "empty"}
             sessionId={route.sessionId}
+            onSelectSession={openSession}
+            onNavigateUpload={() => navigate({ view: "upload" })}
             onBackToCalendar={() => navigate({ view: "calendar" })}
             onNavigateSettings={() => navigate({ view: "settings" })}
             onCompareWithSession={(sid) => openCompare({ afterId: sid })}

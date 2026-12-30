@@ -540,4 +540,38 @@ describe("AnalysisPage", () => {
     );
     await waitFor(() => expect(detailCalls).toBe(2));
   });
+
+  it("treats sessionId='preview' as unset, checks /api/sessions, and renders empty state when empty", async () => {
+    const requestedUrls: string[] = [];
+    const onNavigateUpload = vi.fn();
+
+    fetchMock.mockImplementation((input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      requestedUrls.push(url);
+      if (url === "/api/sessions") {
+        return Promise.resolve(
+          new Response(JSON.stringify([]), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ code: "NOT_FOUND", error: url }), {
+          status: 404,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    });
+
+    const user = userEvent.setup();
+    render(
+      <AnalysisPage sessionId="preview" onNavigateUpload={onNavigateUpload} />,
+    );
+
+    expect(await screen.findByTestId("analysis-empty-state")).toBeInTheDocument();
+    expect(requestedUrls).not.toContain("/api/sessions/preview");
+    await user.click(screen.getByRole("button", { name: "영상 업로드 & 분석하기" }));
+    expect(onNavigateUpload).toHaveBeenCalledTimes(1);
+  });
 });

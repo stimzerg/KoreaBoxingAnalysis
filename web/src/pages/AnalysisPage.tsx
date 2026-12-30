@@ -5,6 +5,7 @@ import {
   getSessionDetail,
   getSessionPoses,
   listJobs,
+  listSessions,
   recoachSession,
 } from "../api/client";
 import { CoachingPanel } from "../components/CoachingPanel";
@@ -27,19 +28,48 @@ import type {
   RingCalibration,
   RoleModelEntry,
   SessionDetailResponse,
+  SessionRow,
   SwapCornersResponse,
 } from "../types/api";
 
 export interface AnalysisPageProps {
-  sessionId: string;
+  sessionId?: string;
+  onSelectSession?: (sessionId: string) => void;
+  onNavigateUpload?: () => void;
   onBackToCalendar?: () => void;
   onNavigateSettings?: () => void;
   onCompareWithSession?: (sessionId: string) => void;
   onStartDrillTimer?: (drills: DrillPrescription[], contextLabel?: string) => void;
 }
 
+function normalizeSessionId(raw: string | undefined): string | null {
+  const trimmed = raw?.trim();
+  if (!trimmed || trimmed === "preview") {
+    return null;
+  }
+  return trimmed;
+}
+
+function sortSessionsNewestFirst(sessions: SessionRow[]): SessionRow[] {
+  return [...sessions].sort((a, b) =>
+    (b.created_at ?? "").localeCompare(a.created_at ?? ""),
+  );
+}
+
+function pickDefaultSession(sortedSessions: SessionRow[]): SessionRow | null {
+  if (sortedSessions.length === 0) return null;
+  return (
+    sortedSessions.find((s) => s.status === "completed") ??
+    sortedSessions.find((s) => s.status === "analyzing") ??
+    sortedSessions[0] ??
+    null
+  );
+}
+
 export function AnalysisPage({
   sessionId,
+  onSelectSession,
+  onNavigateUpload,
   onBackToCalendar,
   onNavigateSettings,
   onCompareWithSession,
@@ -47,8 +77,16 @@ export function AnalysisPage({
 }: AnalysisPageProps) {
   const loadSeqRef = useRef(0);
   const mountedRef = useRef(true);
+  const onSelectSessionRef = useRef(onSelectSession);
+  onSelectSessionRef.current = onSelectSession;
+
+  const effectivePropSessionId = normalizeSessionId(sessionId);
+  const [autoPickedId, setAutoPickedId] = useState<string | null>(null);
+  const targetSessionId = effectivePropSessionId ?? autoPickedId;
 
   const [detail, setDetail] = useState<SessionDetailResponse | null>(null);
+  const [availableSessions, setAvailableSessions] = useState<SessionRow[]>([]);
+  const [noSessionsFound, setNoSessionsFound] = useState(false);
   const [poses, setPoses] = useState<PoseFrame[]>([]);
   const [poseDims, setPoseDims] = useState<{ width: number; height: number; fps: number }>({
     width: 1280,
@@ -83,23 +121,60 @@ export function AnalysisPage({
     const seq = ++loadSeqRef.current;
     setLoading(true);
     setError(null);
+
+    if (!targetSessionId) {
+      setNoSessionsFound(false);
+      try {
+        const listRes = await listSessions();
+        if (!mountedRef.current || seq !== loadSeqRef.current) return;
+        const sorted = Array.isArray(listRes) ? sortSessionsNewestFirst(listRes) : [];
+        setAvailableSessions(sorted);
+        const picked = pickDefaultSession(sorted);
+        if (!picked) {
+          setNoSessionsFound(true);
+          setDetail(null);
+          setLoading(false);
+          return;
+        }
+        if (onSelectSessionRef.current) {
+          onSelectSessionRef.current(picked.id);
+        } else {
+          setAutoPickedId(picked.id);
+        }
+      } catch (err) {
+        if (!mountedRef.current || seq !== loadSeqRef.current) return;
+        if (err instanceof ApiClientError) {
+          setError(`세션 목록 불러오기 실패 (${err.code}): ${err.message}`);
+        } else {
+          setError("세션 목록을 불러오지 못했습니다.");
+        }
+        setLoading(false);
+      }
+      return;
+    }
+
+    setNoSessionsFound(false);
     try {
-      const [sessionDetail, posesRes, modelsRes, activeJobs] = await Promise.all([
-        getSessionDetail(sessionId),
-        getSessionPoses(sessionId).catch((err) => {
+      const [sessionDetail, posesRes, modelsRes, activeJobs, sessionsRes] = await Promise.all([
+        getSessionDetail(targetSessionId),
+        getSessionPoses(targetSessionId).catch((err) => {
           if (err instanceof ApiClientError && err.status === 404) {
             return null;
           }
           throw err;
         }),
         getRoleModels().catch(() => [] as RoleModelEntry[]),
-        listJobs({ session_id: sessionId, active_only: true }).catch(() => []),
+        listJobs({ session_id: targetSessionId, active_only: true }).catch(() => []),
+        listSessions().catch(() => [] as SessionRow[]),
       ]);
 
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
 
       setDetail(sessionDetail);
       setRoleModels(modelsRes);
+      if (Array.isArray(sessionsRes)) {
+        setAvailableSessions(sortSessionsNewestFirst(sessionsRes));
+      }
       if (Array.isArray(activeJobs) && activeJobs.length > 0) {
         const running = activeJobs[0]!;
         setActiveJob((prev) =>
@@ -141,7 +216,7 @@ export function AnalysisPage({
         setLoading(false);
       }
     }
-  }, [sessionId]);
+  }, [targetSessionId]);
 
   useEffect(() => {
     void loadAll();
@@ -191,10 +266,11 @@ export function AnalysisPage({
   );
 
   const handleRecoach = async () => {
+    if (!targetSessionId) return;
     setRecoachStarting(true);
     setRecoachError(null);
     try {
-      const job = await recoachSession(sessionId, {});
+      const job = await recoachSession(targetSessionId, {});
       setActiveJob({ jobId: job.job_id, stage: job.stage, progressPct: 0 });
     } catch (err) {
       if (err instanceof ApiClientError) {
@@ -206,6 +282,38 @@ export function AnalysisPage({
       setRecoachStarting(false);
     }
   };
+
+  if (noSessionsFound) {
+    return (
+      <div className="page-container">
+        <section
+          className="panel-card"
+          data-testid="analysis-empty-state"
+          aria-label="분석 세션 없음"
+          style={{ textAlign: "center", padding: "3rem 1.5rem" }}
+        >
+          <h1 className="page-title" style={{ marginBottom: "0.5rem" }}>
+            분석할 스파링 세션이 아직 없습니다
+          </h1>
+          <p className="muted-text" style={{ maxWidth: "520px", margin: "0 auto 1.25rem" }}>
+            영상을 업로드하고 분석을 완료하면 이곳에서 스켈레톤 오버레이, 라운드별 지표, AI 코칭 리포트를 바로 확인할 수 있습니다.
+          </p>
+          <div className="panel-footer-actions" style={{ justifyContent: "center" }}>
+            {onNavigateUpload ? (
+              <button type="button" className="btn btn-primary" onClick={onNavigateUpload}>
+                영상 업로드 &amp; 분석하기
+              </button>
+            ) : null}
+            {onBackToCalendar ? (
+              <button type="button" className="btn btn-secondary" onClick={onBackToCalendar}>
+                캘린더로 돌아가기
+              </button>
+            ) : null}
+          </div>
+        </section>
+      </div>
+    );
+  }
 
   if (loading && !detail) {
     return (
@@ -239,7 +347,7 @@ export function AnalysisPage({
     );
   }
 
-  if (!detail) return null;
+  if (!detail || !targetSessionId) return null;
 
   const { session, rounds, round_metrics, key_events, active_report, missions } = detail;
 
@@ -261,6 +369,19 @@ export function AnalysisPage({
           </p>
         </div>
         <div className="header-actions">
+          {availableSessions.length > 1 && onSelectSession ? (
+            <select
+              aria-label="분석 세션 선택"
+              value={targetSessionId}
+              onChange={(e) => onSelectSession(e.target.value)}
+            >
+              {availableSessions.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.recorded_date} · {s.red_display_name} vs {s.blue_display_name}
+                </option>
+              ))}
+            </select>
+          ) : null}
           {onBackToCalendar ? (
             <button type="button" className="btn btn-ghost btn-sm" onClick={onBackToCalendar}>
               캘린더
@@ -270,7 +391,7 @@ export function AnalysisPage({
             <button
               type="button"
               className="btn btn-secondary btn-sm"
-              onClick={() => onCompareWithSession(sessionId)}
+              onClick={() => onCompareWithSession(targetSessionId)}
             >
               Before/After 비교
             </button>
@@ -308,7 +429,7 @@ export function AnalysisPage({
       {activeJob ? (
         <JobProgressBar
           jobId={activeJob.jobId}
-          sessionId={sessionId}
+          sessionId={targetSessionId}
           initialStage={activeJob.stage}
           initialProgressPct={activeJob.progressPct}
           onComplete={() => {
@@ -318,7 +439,7 @@ export function AnalysisPage({
       ) : null}
 
       <SkeletonPlayer
-        sessionId={sessionId}
+        sessionId={targetSessionId}
         poses={poses}
         headerWidth={poseDims.width}
         headerHeight={poseDims.height}
@@ -333,7 +454,7 @@ export function AnalysisPage({
       />
 
       <RoundTimeline
-        sessionId={sessionId}
+        sessionId={targetSessionId}
         rounds={rounds}
         durationMs={session.duration_ms}
         currentTimeMs={currentTimeMs}
@@ -353,7 +474,7 @@ export function AnalysisPage({
       />
 
       <CoachingPanel
-        sessionId={sessionId}
+        sessionId={targetSessionId}
         activeReport={active_report}
         keyEvents={key_events}
         missions={missions}

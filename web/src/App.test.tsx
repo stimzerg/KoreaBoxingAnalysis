@@ -297,4 +297,56 @@ describe("App navigation persistence", () => {
     expect(window.location.pathname).toBe("/sessions/sess-nav-1");
     expect(await screen.findByRole("heading", { name: /홍길동.*청프로/ })).toBeInTheDocument();
   });
+
+  it("shows empty state (never requests /api/sessions/preview) when opening 분석 뷰어 with no sessions", async () => {
+    window.history.replaceState({}, "", "/");
+    const requestedUrls: string[] = [];
+    const baseImpl = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      requestedUrls.push(url);
+      return baseImpl(input, init);
+    });
+
+    const user = userEvent.setup();
+    render(<App />);
+    const nav = within(screen.getByRole("navigation", { name: "주 메뉴" }));
+
+    await user.click(nav.getByRole("button", { name: "분석 뷰어" }));
+
+    expect(await screen.findByTestId("analysis-empty-state")).toBeInTheDocument();
+    expect(requestedUrls).not.toContain("/api/sessions/preview");
+    expect(window.location.pathname).toBe("/sessions");
+
+    await user.click(screen.getByRole("button", { name: "영상 업로드 & 분석하기" }));
+    expect(window.location.pathname).toBe("/upload");
+    expect(await screen.findByTestId("upload-dropzone")).toBeInTheDocument();
+  });
+
+  it("auto-selects latest completed session when clicking 분석 뷰어 from calendar", async () => {
+    window.history.replaceState({}, "", "/");
+    const requestedUrls: string[] = [];
+    const baseImpl = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      requestedUrls.push(url);
+      if (url === "/api/sessions") {
+        return new Response(JSON.stringify([SAMPLE_SESSION]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return baseImpl(input, init);
+    });
+
+    const user = userEvent.setup();
+    render(<App />);
+    const nav = within(screen.getByRole("navigation", { name: "주 메뉴" }));
+
+    await user.click(nav.getByRole("button", { name: "분석 뷰어" }));
+
+    expect(await screen.findByRole("heading", { name: /홍길동.*청프로/ })).toBeInTheDocument();
+    expect(requestedUrls).not.toContain("/api/sessions/preview");
+    expect(window.location.pathname).toBe("/sessions/sess-nav-1");
+  });
 });
