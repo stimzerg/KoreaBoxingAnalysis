@@ -233,19 +233,25 @@ pub fn letterbox_top_left_rgb_nchw(
         out[ch * plane..(ch + 1) * plane].fill(fill);
     }
 
-    for dy in 0..new_h {
-        let sy = ((dy as f32 + 0.5) / scale - 0.5)
-            .round()
-            .clamp(0.0, (height - 1) as f32) as usize;
-        for dx in 0..new_w {
-            let sx = ((dx as f32 + 0.5) / scale - 0.5)
-                .round()
-                .clamp(0.0, (width - 1) as f32) as usize;
-            let src_idx = (sy * width as usize + sx) * 3;
-            let dst_idx = dy as usize * dst_size as usize + dx as usize;
+    let max_sx = (width - 1) as f32;
+    let max_sy = (height - 1) as f32;
+    let sx_lut: Vec<usize> = (0..new_w)
+        .map(|dx| ((dx as f32 + 0.5) / scale - 0.5).round().clamp(0.0, max_sx) as usize * 3)
+        .collect();
+    let sy_lut: Vec<usize> = (0..new_h)
+        .map(|dy| ((dy as f32 + 0.5) / scale - 0.5).round().clamp(0.0, max_sy) as usize)
+        .collect();
+    let row_stride = width as usize * 3;
+    let dst_w = dst_size as usize;
+
+    for (dy, &sy) in sy_lut.iter().enumerate() {
+        let row_out_base = dy * dst_w;
+        let src_row = &rgb[sy * row_stride..];
+        for (dx, &src_x) in sx_lut.iter().enumerate() {
+            let dst_idx = row_out_base + dx;
             for ch in 0..3 {
                 out[ch * plane + dst_idx] =
-                    preprocess_channel(rgb[src_idx + ch] as f32, ch, preprocess);
+                    preprocess_channel(src_row[src_x + ch] as f32, ch, preprocess);
             }
         }
     }

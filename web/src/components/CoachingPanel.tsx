@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import { ApiClientError, exportSessionClip } from "../api/client";
 import type {
   CoachingReportRow,
@@ -148,7 +148,7 @@ function EvidencedPointCard({
   );
 }
 
-export function CoachingPanel({
+function CoachingPanelInner({
   sessionId,
   activeReport,
   keyEvents,
@@ -568,3 +568,6 @@ export function CoachingPanel({
     </section>
   );
 }
+
+export const CoachingPanel = memo(CoachingPanelInner);
+

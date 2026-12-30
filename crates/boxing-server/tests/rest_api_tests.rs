@@ -2689,4 +2689,141 @@ async fn normalized_calibration_scales_on_patch_rounds_and_swap_corners() {
     assert!((s_blue.distance_moved_m - exp_red.distance_moved_m).abs() < 1e-4);
 }
 
+#[tokio::test]
+async fn gzip_compresses_poses_and_leaves_video_range_uncompressed() {
+    let (app, state, _secrets, tmp) = setup_test_app().await;
+    let videos_dir = tmp.path().join("videos");
+    let poses_dir = tmp.path().join("poses");
+    std::fs::create_dir_all(&videos_dir).unwrap();
+    std::fs::create_dir_all(&poses_dir).unwrap();
 
+    let video_path = videos_dir.join("gzip-check.mp4");
+    std::fs::write(&video_path, vec![0x42u8; 4096]).unwrap();
+
+    let kpts = [Keypoint {
+        x: 320.0,
+        y: 240.0,
+        conf: 0.9,
+    }; 17];
+    let frames: Vec<PoseFrame> = (0..120u32)
+        .map(|i| PoseFrame {
+            frame_idx: i,
+            pts_ms: u64::from(i) * 200,
+            persons: vec![DetectedPerson {
+                corner: Some(Corner::Red),
+                track_id: 1,
+                bbox: [200.0, 100.0, 400.0, 600.0],
+                conf: 0.95,
+                kpts,
+                smooth_kpts: kpts,
+            }],
+        })
+        .collect();
+    let bpose_path = poses_dir.join("sess-gzip.bpose");
+    write_bpose(
+        &bpose_path,
+        &BposeFile {
+            header: BposeHeader {
+                version: BPOSE_VERSION,
+                fps: 30.0,
+                width: 1280,
+                height: 720,
+                model_id: "mock".to_string(),
+                frame_count: frames.len() as u32,
+                ring_json: "{}".to_string(),
+            },
+            frames,
+        },
+    )
+    .unwrap();
+
+    state
+        .repo
+        .create_session(&NewSession {
+            id: "sess-gzip".to_string(),
+            video_path: video_path.to_string_lossy().to_string(),
+            proxy_path: None,
+            video_hash: None,
+            recorded_date: "2026-12-30".to_string(),
+            date_source: DateSource::Manual,
+            duration_ms: 24_000,
+            fps: 30.0,
+            width: 1280,
+            height: 720,
+            red_profile_id: None,
+            blue_profile_id: None,
+            red_display_name: Some("홍".to_string()),
+            blue_display_name: Some("청".to_string()),
+            primary_corner: None,
+            ring_preset_id: None,
+            calibration_json: None,
+            pose_cache_path: Some(bpose_path.to_string_lossy().to_string()),
+            pose_model_id: Some("mock".to_string()),
+            status: "completed".to_string(),
+        })
+        .await
+        .unwrap();
+
+    // 1. /poses with Accept-Encoding: gzip returns gzip-compressed body smaller than raw JSON.
+    let raw_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/sessions/sess-gzip/poses")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(raw_resp.status(), StatusCode::OK);
+    let raw_bytes = raw_resp.into_body().collect().await.unwrap().to_bytes();
+
+    let gz_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/sessions/sess-gzip/poses")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(gz_resp.status(), StatusCode::OK);
+    assert_eq!(
+        gz_resp
+            .headers()
+            .get(header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok()),
+        Some("gzip")
+    );
+    let gz_bytes = gz_resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(gz_bytes.len() >= 2 && gz_bytes[0] == 0x1f && gz_bytes[1] == 0x8b);
+    assert!(
+        gz_bytes.len() < raw_bytes.len() / 2,
+        "expected gzip payload ({}) << raw ({})",
+        gz_bytes.len(),
+        raw_bytes.len()
+    );
+
+    // 2. /video Range request with Accept-Encoding: gzip remains 206 uncompressed.
+    let video_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/sessions/sess-gzip/video")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .header(header::RANGE, "bytes=0-1023")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(video_resp.status(), StatusCode::PARTIAL_CONTENT);
+    assert!(video_resp.headers().get(header::CONTENT_ENCODING).is_none());
+    let video_bytes = video_resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(video_bytes.len(), 1024);
+    assert!(video_bytes.iter().all(|&b| b == 0x42));
+}

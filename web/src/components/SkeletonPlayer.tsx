@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ApiClientError,
   getSessionVideoUrl,
@@ -126,6 +126,22 @@ function findNearestIndex(frames: PoseFrame[], ptsMs: number): number {
   return lo;
 }
 
+function computeGuardDropKey(
+  guardDropEvents: KeyEvent[],
+  timeMs: number,
+): { set: Set<Corner>; key: string } {
+  const set = new Set<Corner>();
+  for (const ev of guardDropEvents) {
+    if (timeMs >= ev.start_ms && timeMs <= ev.end_ms) {
+      set.add(ev.corner);
+    }
+  }
+  const hasRed = set.has("Red");
+  const hasBlue = set.has("Blue");
+  const key = hasRed && hasBlue ? "RB" : hasRed ? "R" : hasBlue ? "B" : "";
+  return { set, key };
+}
+
 export function drawSkeletonOverlay(
   canvas: HTMLCanvasElement,
   activeFrame: PoseFrame | null,
@@ -179,7 +195,10 @@ export function drawSkeletonOverlay(
     }
   }
 
+  const hasAssignedFighter = activeFrame.persons.some((p) => p.corner !== null);
+
   for (const person of activeFrame.persons) {
+    if (hasAssignedFighter && person.corner === null) continue;
     const kpts = getEffectiveKpts(person.smooth_kpts, person.kpts);
     const strokeColor = person.corner ? CORNER_COLORS[person.corner] : "#94a3b8";
     const leftShoulder = kpts[5];
@@ -242,10 +261,28 @@ export function drawSkeletonOverlay(
       const kp = kpts[i];
       if (!kp || kp.conf < KPT_CONF_THRESHOLD) continue;
       const isWrist = i === 9 || i === 10;
-      const wristDropped =
-        isWrist &&
-        (isGuardDropEvent ||
-          (shoulderMidY !== null && kp.y * scaleY > shoulderMidY + 30));
+      let wristDropped = false;
+      if (isWrist) {
+        if (isGuardDropEvent) {
+          wristDropped = true;
+        } else {
+          const elbow = kpts[i === 9 ? 7 : 8];
+          const shoulder = kpts[i === 9 ? 5 : 6];
+          const aboveElbow =
+            elbow !== undefined &&
+            elbow.conf >= KPT_CONF_THRESHOLD &&
+            kp.y <= elbow.y;
+          if (!aboveElbow) {
+            const refShoulderY =
+              shoulder !== undefined && shoulder.conf >= KPT_CONF_THRESHOLD
+                ? shoulder.y * scaleY
+                : shoulderMidY;
+            if (refShoulderY !== null && kp.y * scaleY > refShoulderY + 30) {
+              wristDropped = true;
+            }
+          }
+        }
+      }
 
       ctx.save();
       ctx.beginPath();
@@ -338,7 +375,7 @@ type VideoWithRVFC = HTMLVideoElement & {
   cancelVideoFrameCallback?: (handle: number) => void;
 };
 
-export function SkeletonPlayer({
+function SkeletonPlayerInner({
   sessionId,
   videoUrl,
   poses,
@@ -362,6 +399,55 @@ export function SkeletonPlayer({
   );
   const probeAbortRef = useRef<AbortController | null>(null);
   const activeUrlRef = useRef<string>("");
+  const onTimeChangeRef = useRef(onTimeChange);
+  onTimeChangeRef.current = onTimeChange;
+  const lastUiSyncRef = useRef(0);
+  const latestDrawParamsRef = useRef<{
+    sortedPoses: PoseFrame[];
+    guardDropEvents: KeyEvent[];
+    mediaWidth: number;
+    mediaHeight: number;
+    poseSourceWidth: number;
+    poseSourceHeight: number;
+    redDisplayName: string;
+    blueDisplayName: string;
+    showSkeleton: boolean;
+  }>({
+    sortedPoses: [],
+    guardDropEvents: [],
+    mediaWidth: 1280,
+    mediaHeight: 720,
+    poseSourceWidth: 1280,
+    poseSourceHeight: 720,
+    redDisplayName: DEFAULT_RED_NAME,
+    blueDisplayName: DEFAULT_BLUE_NAME,
+    showSkeleton: true,
+  });
+  const lastDrawSigRef = useRef<{
+    initialized: boolean;
+    allFrames: PoseFrame[];
+    frame: PoseFrame | null;
+    guardKey: string;
+    width: number;
+    height: number;
+    poseSourceWidth: number;
+    poseSourceHeight: number;
+    showSkeleton: boolean;
+    redName: string;
+    blueName: string;
+  }>({
+    initialized: false,
+    allFrames: [],
+    frame: null,
+    guardKey: "",
+    width: 0,
+    height: 0,
+    poseSourceWidth: 0,
+    poseSourceHeight: 0,
+    showSkeleton: true,
+    redName: "",
+    blueName: "",
+  });
 
   const [currentTimeMs, setCurrentTimeMs] = useState(0);
   const [playbackRate, setPlaybackRate] = useState(1);
@@ -470,19 +556,27 @@ export function SkeletonPlayer({
     [sortedPoses, currentTimeMs],
   );
 
-  const guardDropCorners = useMemo(() => {
-    const corners = new Set<Corner>();
-    for (const ev of keyEvents) {
-      if (
-        ev.event_type === "guard_drop" &&
-        currentTimeMs >= ev.start_ms &&
-        currentTimeMs <= ev.end_ms
-      ) {
-        corners.add(ev.corner);
-      }
-    }
-    return corners;
-  }, [keyEvents, currentTimeMs]);
+  const guardDropEvents = useMemo(
+    () => keyEvents.filter((ev) => ev.event_type === "guard_drop"),
+    [keyEvents],
+  );
+
+  const guardDropState = useMemo(
+    () => computeGuardDropKey(guardDropEvents, currentTimeMs),
+    [guardDropEvents, currentTimeMs],
+  );
+
+  latestDrawParamsRef.current = {
+    sortedPoses,
+    guardDropEvents,
+    mediaWidth,
+    mediaHeight,
+    poseSourceWidth,
+    poseSourceHeight,
+    redDisplayName,
+    blueDisplayName,
+    showSkeleton,
+  };
 
   useEffect(() => {
     setVideoMissing(null);
@@ -499,29 +593,59 @@ export function SkeletonPlayer({
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
+    const sig = lastDrawSigRef.current;
+    if (
+      sig.initialized &&
+      sig.allFrames === sortedPoses &&
+      sig.frame === activeFrame &&
+      sig.guardKey === guardDropState.key &&
+      sig.width === mediaWidth &&
+      sig.height === mediaHeight &&
+      sig.poseSourceWidth === poseSourceWidth &&
+      sig.poseSourceHeight === poseSourceHeight &&
+      sig.showSkeleton === showSkeleton &&
+      sig.redName === redDisplayName &&
+      sig.blueName === blueDisplayName
+    ) {
+      return;
+    }
+
     if (canvas.width !== mediaWidth) canvas.width = mediaWidth;
     if (canvas.height !== mediaHeight) canvas.height = mediaHeight;
 
     if (!showSkeleton) {
       const ctx = canvas.getContext("2d");
       ctx?.clearRect(0, 0, canvas.width, canvas.height);
-      return;
+    } else {
+      drawSkeletonOverlay(
+        canvas,
+        activeFrame,
+        sortedPoses,
+        poseSourceWidth,
+        poseSourceHeight,
+        redDisplayName,
+        blueDisplayName,
+        guardDropState.set,
+      );
     }
 
-    drawSkeletonOverlay(
-      canvas,
-      activeFrame,
-      sortedPoses,
+    lastDrawSigRef.current = {
+      initialized: true,
+      allFrames: sortedPoses,
+      frame: activeFrame,
+      guardKey: guardDropState.key,
+      width: mediaWidth,
+      height: mediaHeight,
       poseSourceWidth,
       poseSourceHeight,
-      redDisplayName,
-      blueDisplayName,
-      guardDropCorners,
-    );
+      showSkeleton,
+      redName: redDisplayName,
+      blueName: blueDisplayName,
+    };
   }, [
     activeFrame,
     blueDisplayName,
-    guardDropCorners,
+    guardDropState,
     mediaHeight,
     mediaWidth,
     poseSourceHeight,
@@ -637,13 +761,64 @@ export function SkeletonPlayer({
       }
     };
 
-    const syncNow = (mediaTimeSec?: number) => {
+    const syncNow = (mediaTimeSec?: number, forceUi = false) => {
       if (cancelled) return;
       const ms = Math.round(
         (mediaTimeSec !== undefined ? mediaTimeSec : video.currentTime) * 1000,
       );
-      setCurrentTimeMs(ms);
-      onTimeChange?.(ms);
+      const params = latestDrawParamsRef.current;
+      const canvas = canvasRef.current;
+      if (canvas && params.showSkeleton) {
+        const nearest = findNearestPoseFrame(params.sortedPoses, ms);
+        const gd = computeGuardDropKey(params.guardDropEvents, ms);
+        const sig = lastDrawSigRef.current;
+        if (
+          !sig.initialized ||
+          sig.allFrames !== params.sortedPoses ||
+          nearest !== sig.frame ||
+          gd.key !== sig.guardKey ||
+          params.mediaWidth !== sig.width ||
+          params.mediaHeight !== sig.height ||
+          params.poseSourceWidth !== sig.poseSourceWidth ||
+          params.poseSourceHeight !== sig.poseSourceHeight ||
+          params.showSkeleton !== sig.showSkeleton ||
+          params.redDisplayName !== sig.redName ||
+          params.blueDisplayName !== sig.blueName
+        ) {
+          if (canvas.width !== params.mediaWidth) canvas.width = params.mediaWidth;
+          if (canvas.height !== params.mediaHeight) canvas.height = params.mediaHeight;
+          drawSkeletonOverlay(
+            canvas,
+            nearest,
+            params.sortedPoses,
+            params.poseSourceWidth,
+            params.poseSourceHeight,
+            params.redDisplayName,
+            params.blueDisplayName,
+            gd.set,
+          );
+          lastDrawSigRef.current = {
+            initialized: true,
+            allFrames: params.sortedPoses,
+            frame: nearest,
+            guardKey: gd.key,
+            width: params.mediaWidth,
+            height: params.mediaHeight,
+            poseSourceWidth: params.poseSourceWidth,
+            poseSourceHeight: params.poseSourceHeight,
+            showSkeleton: params.showSkeleton,
+            redName: params.redDisplayName,
+            blueName: params.blueDisplayName,
+          };
+        }
+      }
+      const now =
+        typeof performance !== "undefined" ? performance.now() : Date.now();
+      if (forceUi || now - lastUiSyncRef.current >= 120) {
+        lastUiSyncRef.current = now;
+        setCurrentTimeMs(ms);
+        onTimeChangeRef.current?.(ms);
+      }
     };
 
     const scheduleNext = () => {
@@ -669,7 +844,7 @@ export function SkeletonPlayer({
     };
     const onPauseOrEnd = () => {
       cancelPending();
-      syncNow();
+      syncNow(undefined, true);
     };
 
     video.addEventListener("play", onPlay);
@@ -686,7 +861,7 @@ export function SkeletonPlayer({
       video.removeEventListener("pause", onPauseOrEnd);
       video.removeEventListener("ended", onPauseOrEnd);
     };
-  }, [onTimeChange, resolvedVideoUrl]);
+  }, [resolvedVideoUrl]);
 
   const stepFrame = useCallback(
     (deltaFrames: number) => {
@@ -964,3 +1139,6 @@ export function SkeletonPlayer({
     </section>
   );
 }
+
+export const SkeletonPlayer = memo(SkeletonPlayerInner);
+

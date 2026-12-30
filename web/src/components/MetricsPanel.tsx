@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import type {
   Corner,
   PoseFrame,
@@ -593,7 +593,7 @@ function CornerMetricsCard({
   );
 }
 
-export function MetricsPanel({
+function MetricsPanelInner({
   rounds,
   roundMetrics,
   redDisplayName,
@@ -764,3 +764,6 @@ export function MetricsPanel({
     </section>
   );
 }
+
+export const MetricsPanel = memo(MetricsPanelInner);
+

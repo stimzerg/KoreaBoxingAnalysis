@@ -1349,6 +1349,176 @@ fn assign_corners_falls_back_to_full_round_span_when_fighters_enter_late() {
     }
 }
 
+#[test]
+fn recover_missing_round_corners_fills_fragmented_track_ignoring_edge_spectator() {
+    let calib = RingCalibration {
+        corners: [
+            Point2D { x: 0.0, y: 0.0 },
+            Point2D { x: 1280.0, y: 0.0 },
+            Point2D { x: 1280.0, y: 720.0 },
+            Point2D { x: 0.0, y: 720.0 },
+        ],
+        width_m: 5.5,
+        height_m: 5.5,
+        red_post: Point2D { x: 192.0, y: 360.0 },
+        blue_post: Point2D { x: 1088.0, y: 360.0 },
+    };
+
+    let rounds = vec![
+        RoundSegment {
+            id: "r1".to_string(),
+            round_number: 1,
+            label: "1라운드".to_string(),
+            start_ms: 0,
+            end_ms: 20_000,
+            is_partial: true,
+            detect_source: "audio".to_string(),
+            confidence: 0.9,
+            corner_swapped: false,
+        },
+        RoundSegment {
+            id: "rest1".to_string(),
+            round_number: 1,
+            label: "REST".to_string(),
+            start_ms: 20_000,
+            end_ms: 30_000,
+            is_partial: false,
+            detect_source: "audio".to_string(),
+            confidence: 0.9,
+            corner_swapped: false,
+        },
+    ];
+
+    let mut frames = Vec::new();
+    // Frames 0..8: Red is tid=2, fragmented Blue is tid=3 (unassigned during REST),
+    // and a far-edge bystander tid=99 stands at x=1220 (farther away than tid=3).
+    for i in 0..8u32 {
+        frames.push(PoseFrame {
+            frame_idx: i,
+            pts_ms: u64::from(i) * 1_000,
+            persons: vec![
+                make_person(2, [500.0, 200.0, 600.0, 500.0], 0.95, (530.0, 495.0, 0.9), (570.0, 495.0, 0.9)),
+                make_person(3, [640.0, 200.0, 740.0, 500.0], 0.92, (670.0, 495.0, 0.9), (710.0, 495.0, 0.9)),
+                make_person(99, [1180.0, 120.0, 1270.0, 620.0], 0.85, (1210.0, 615.0, 0.9), (1240.0, 615.0, 0.9)),
+            ],
+        });
+    }
+    // Frames 8..10: Blue re-appears as tid=9 before REST.
+    for i in 8..10u32 {
+        frames.push(PoseFrame {
+            frame_idx: i,
+            pts_ms: u64::from(i) * 1_000,
+            persons: vec![
+                make_person(2, [480.0, 200.0, 580.0, 500.0], 0.95, (510.0, 495.0, 0.9), (550.0, 495.0, 0.9)),
+                make_person(9, [720.0, 200.0, 820.0, 500.0], 0.94, (750.0, 495.0, 0.9), (790.0, 495.0, 0.9)),
+            ],
+        });
+    }
+    // REST window (20..30s): tid=2 at Red post, tid=9 at Blue post.
+    frames.push(PoseFrame {
+        frame_idx: 10,
+        pts_ms: 25_000,
+        persons: vec![
+            make_person(2, [150.0, 200.0, 250.0, 500.0], 0.95, (180.0, 495.0, 0.9), (220.0, 495.0, 0.9)),
+            make_person(9, [1030.0, 200.0, 1130.0, 500.0], 0.95, (1060.0, 495.0, 0.9), (1100.0, 495.0, 0.9)),
+        ],
+    });
+
+    let warnings = assign_corners_and_backpropagate(&mut frames, &rounds, &calib);
+    assert!(warnings.is_empty());
+
+    for frame in &frames[0..8] {
+        let p2 = frame.persons.iter().find(|p| p.track_id == 2).unwrap();
+        let p3 = frame.persons.iter().find(|p| p.track_id == 3).unwrap();
+        let p99 = frame.persons.iter().find(|p| p.track_id == 99).unwrap();
+        assert_eq!(p2.corner, Some(Corner::Red), "frame {}", frame.pts_ms);
+        assert_eq!(p3.corner, Some(Corner::Blue), "fragmented tid=3 must recover as Blue at {}", frame.pts_ms);
+        assert_eq!(p99.corner, None, "edge spectator tid=99 must stay unassigned at {}", frame.pts_ms);
+    }
+}
+
+#[test]
+fn assign_corners_uncalibrated_ignores_edge_spectators_in_rest_window() {
+    use boxing_vision::assign_corners_uncalibrated;
+
+    let rounds = vec![
+        RoundSegment {
+            id: "r1".to_string(),
+            round_number: 1,
+            label: "1라운드".to_string(),
+            start_ms: 0,
+            end_ms: 10_000,
+            is_partial: false,
+            detect_source: "audio".to_string(),
+            confidence: 0.9,
+            corner_swapped: false,
+        },
+        RoundSegment {
+            id: "rest1".to_string(),
+            round_number: 1,
+            label: "REST".to_string(),
+            start_ms: 10_000,
+            end_ms: 20_000,
+            is_partial: false,
+            detect_source: "audio".to_string(),
+            confidence: 0.9,
+            corner_swapped: false,
+        },
+    ];
+
+    let mut frames = vec![
+        PoseFrame {
+            frame_idx: 0,
+            pts_ms: 1_000,
+            persons: vec![
+                // Real fighters inside frame
+                make_person(1, [400.0, 200.0, 500.0, 520.0], 0.95, (430.0, 515.0, 0.9), (470.0, 515.0, 0.9)),
+                make_person(2, [760.0, 200.0, 860.0, 520.0], 0.94, (790.0, 515.0, 0.9), (830.0, 515.0, 0.9)),
+                // Edge spectator pinned at x=1220 (> 92% of 1280 = 1177.6)
+                make_person(22, [1190.0, 180.0, 1260.0, 560.0], 0.96, (1215.0, 555.0, 0.9), (1235.0, 555.0, 0.9)),
+            ],
+        },
+        // REST window where edge spectator appears more times than tid=2
+        PoseFrame {
+            frame_idx: 1,
+            pts_ms: 12_000,
+            persons: vec![
+                make_person(1, [350.0, 200.0, 450.0, 520.0], 0.95, (380.0, 515.0, 0.9), (420.0, 515.0, 0.9)),
+                make_person(22, [1190.0, 180.0, 1260.0, 560.0], 0.96, (1215.0, 555.0, 0.9), (1235.0, 555.0, 0.9)),
+            ],
+        },
+        PoseFrame {
+            frame_idx: 2,
+            pts_ms: 14_000,
+            persons: vec![
+                make_person(1, [350.0, 200.0, 450.0, 520.0], 0.95, (380.0, 515.0, 0.9), (420.0, 515.0, 0.9)),
+                make_person(2, [820.0, 200.0, 920.0, 520.0], 0.94, (850.0, 515.0, 0.9), (890.0, 515.0, 0.9)),
+                make_person(22, [1190.0, 180.0, 1260.0, 560.0], 0.96, (1215.0, 555.0, 0.9), (1235.0, 555.0, 0.9)),
+            ],
+        },
+        PoseFrame {
+            frame_idx: 3,
+            pts_ms: 16_000,
+            persons: vec![
+                make_person(1, [350.0, 200.0, 450.0, 520.0], 0.95, (380.0, 515.0, 0.9), (420.0, 515.0, 0.9)),
+                make_person(22, [1190.0, 180.0, 1260.0, 560.0], 0.96, (1215.0, 555.0, 0.9), (1235.0, 555.0, 0.9)),
+            ],
+        },
+    ];
+
+    let warnings = assign_corners_uncalibrated(&mut frames, &rounds, 1280, 720);
+    assert!(warnings.is_empty());
+    for frame in &frames {
+        let p1 = frame.persons.iter().find(|p| p.track_id == 1).unwrap();
+        let p22 = frame.persons.iter().find(|p| p.track_id == 22).unwrap();
+        assert_eq!(p1.corner, Some(Corner::Red));
+        assert_eq!(p22.corner, None, "edge spectator tid=22 must be ignored");
+        if let Some(p2) = frame.persons.iter().find(|p| p.track_id == 2) {
+            assert_eq!(p2.corner, Some(Corner::Blue));
+        }
+    }
+}
+
 #[cfg(feature = "onnx-dynamic")]
 #[test]
 #[ignore = "requires KBA_TEST_ORT_LIB and KBA_TEST_YOLO26_DIR pointing to real ONNX Runtime 1.20.1 and yolo26n/s/m-pose.onnx files"]

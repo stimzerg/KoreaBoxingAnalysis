@@ -328,6 +328,19 @@ export function AnalysisPage({
     [loadAll],
   );
 
+  const handleOpenWorkbench = useCallback(
+    () => changeViewMode("workbench"),
+    [changeViewMode],
+  );
+
+  const handleJobComplete = useCallback(() => {
+    void loadAll();
+  }, [loadAll]);
+
+  const handleSelectMetricsTab = useCallback(() => {
+    setSidebarTab("metrics");
+  }, []);
+
   const handleRecoach = async () => {
     if (!targetSessionId) return;
     setRecoachStarting(true);
@@ -511,9 +524,7 @@ export function AnalysisPage({
           sessionId={targetSessionId}
           initialStage={activeJob.stage}
           initialProgressPct={activeJob.progressPct}
-          onComplete={() => {
-            void loadAll();
-          }}
+          onComplete={handleJobComplete}
         />
       ) : null}
 
@@ -533,7 +544,7 @@ export function AnalysisPage({
           poseWidth={poseDims.width}
           poseHeight={poseDims.height}
           onSelectSession={onSelectSession}
-          onOpenWorkbench={() => changeViewMode("workbench")}
+          onOpenWorkbench={handleOpenWorkbench}
           onJumpToWorkbenchScene={handleJumpFromDashboard}
           onStartDrillTimer={onStartDrillTimer}
         />
@@ -578,7 +589,7 @@ export function AnalysisPage({
                 <button
                   type="button"
                   className="btn btn-secondary btn-sm score-strip-cta"
-                  onClick={() => setSidebarTab("metrics")}
+                  onClick={handleSelectMetricsTab}
                 >
                   상세 지표 →
                 </button>

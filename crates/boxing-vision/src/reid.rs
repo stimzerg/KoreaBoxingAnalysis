@@ -151,12 +151,20 @@ pub(crate) fn blend_embed(
 }
 
 fn srgb_to_linear(c: u8) -> f32 {
-    let s = c as f32 / 255.0;
-    if s <= 0.04045 {
-        s / 12.92
-    } else {
-        ((s + 0.055) / 1.055).powf(2.4)
-    }
+    static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    let table = LUT.get_or_init(|| {
+        let mut arr = [0.0_f32; 256];
+        for (i, slot) in arr.iter_mut().enumerate() {
+            let s = i as f32 / 255.0;
+            *slot = if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            };
+        }
+        arr
+    });
+    table[c as usize]
 }
 
 fn lab_f(t: f32) -> f32 {

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { ApiClientError, patchSessionRounds } from "../api/client";
 import type { RecomputeResponse, RoundSegment } from "../types/api";
 import { formatTimeMs } from "./labels";
@@ -50,7 +50,7 @@ interface DragState {
   edge: "start" | "end";
 }
 
-export function RoundTimeline({
+function RoundTimelineInner({
   sessionId,
   rounds,
   durationMs,
@@ -341,3 +341,6 @@ export function RoundTimeline({
     </section>
   );
 }
+
+export const RoundTimeline = memo(RoundTimelineInner);
+

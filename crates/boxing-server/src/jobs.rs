@@ -22,13 +22,13 @@ use boxing_media::{
 };
 use boxing_metrics::{compute_session_metrics, smooth_pose_frames};
 use boxing_storage::{
-    read_bpose, write_bpose, AiProviderConfigRow, BposeFile, BposeHeader, MissionEvalUpdate,
-    NewCoachingReport, NewMission, SecretStore, SessionPoseUpdate, SessionRow, StorageError,
-    StorageRepo, BPOSE_VERSION, DEFAULT_TENANT_ID,
+    lookup_frame_by_pts, read_bpose, write_bpose, AiProviderConfigRow, BposeFile, BposeHeader,
+    MissionEvalUpdate, NewCoachingReport, NewMission, SecretStore, SessionPoseUpdate, SessionRow,
+    StorageError, StorageRepo, BPOSE_VERSION, DEFAULT_TENANT_ID,
 };
 use boxing_vision::{
-    assign_corners_and_backpropagate, extract_appearance_embed, filter_inside_ring, FighterTracker,
-    PoseDetector,
+    assign_corners_and_backpropagate, assign_corners_uncalibrated, extract_appearance_embed,
+    filter_inside_ring, FighterTracker, PoseDetector,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1008,7 +1008,53 @@ fn resolve_max_keyframes(
         .unwrap_or(MAX_KEYFRAMES_TOTAL)
 }
 
-struct DefaultMediaPipeline;
+const MAX_CACHED_PROBES: usize = 32;
+
+type ProbeCacheKey = (PathBuf, u64, Option<std::time::SystemTime>);
+
+#[derive(Default)]
+struct DefaultMediaPipeline {
+    probe_cache: Mutex<HashMap<ProbeCacheKey, VideoProbeInfo>>,
+}
+
+impl DefaultMediaPipeline {
+    async fn cached_probe(
+        &self,
+        ffprobe_bin: &Path,
+        video_path: &Path,
+    ) -> std::result::Result<VideoProbeInfo, String> {
+        let key = tokio::fs::metadata(video_path).await.ok().map(|meta| {
+            (
+                video_path.to_path_buf(),
+                meta.len(),
+                meta.modified().ok(),
+            )
+        });
+        if let Some(ref k) = key {
+            let guard = self
+                .probe_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(cached) = guard.get(k) {
+                return Ok(cached.clone());
+            }
+        }
+        let info = probe_video(ffprobe_bin, video_path)
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Some(k) = key {
+            let mut guard = self
+                .probe_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.len() >= MAX_CACHED_PROBES {
+                guard.clear();
+            }
+            guard.insert(k, info.clone());
+        }
+        Ok(info)
+    }
+}
 
 fn scaled_even_dims(width: u32, height: u32, max_dim: u32) -> (u32, u32) {
     let w = width.max(2);
@@ -1033,9 +1079,7 @@ impl MediaPipeline for DefaultMediaPipeline {
         ffprobe_bin: &Path,
         video_path: &Path,
     ) -> std::result::Result<VideoProbeInfo, String> {
-        probe_video(ffprobe_bin, video_path)
-            .await
-            .map_err(|e| e.to_string())
+        self.cached_probe(ffprobe_bin, video_path).await
     }
 
     async fn transcode_proxy(
@@ -1073,7 +1117,8 @@ impl MediaPipeline for DefaultMediaPipeline {
         } else {
             DEFAULT_SAMPLE_FPS
         };
-        let probe = probe_video(ffprobe_bin, video_path)
+        let probe = self
+            .cached_probe(ffprobe_bin, video_path)
             .await
             .map_err(|e| format!("probe before frame decode failed: {e}"))?;
         let (out_w, out_h) = scaled_even_dims(probe.width, probe.height, MAX_DECODE_DIM);
@@ -1191,7 +1236,8 @@ impl MediaPipeline for DefaultMediaPipeline {
         video_path: &Path,
         pts_ms: u64,
     ) -> std::result::Result<Option<DecodedVideoFrame>, String> {
-        let probe = probe_video(ffprobe_bin, video_path)
+        let probe = self
+            .cached_probe(ffprobe_bin, video_path)
             .await
             .map_err(|e| format!("probe before keyframe decode failed: {e}"))?;
         let (out_w, out_h) = scaled_even_dims(probe.width, probe.height, KEYFRAME_MAX_DIM);
@@ -1267,6 +1313,7 @@ struct SchedulerInner {
     jobs: Arc<Mutex<HashMap<String, JobEntry>>>,
     next_job_seq: Arc<std::sync::atomic::AtomicU64>,
     session_locks: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
+    bpose_cache: crate::state::BposeCache,
     detector_factory: Arc<dyn PoseDetectorFactory>,
     coach_factory: Arc<dyn CoachProviderFactory>,
     media_pipeline: Arc<dyn MediaPipeline>,
@@ -1322,11 +1369,12 @@ impl JobScheduler {
                 jobs: Arc::new(Mutex::new(HashMap::new())),
                 next_job_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
                 session_locks,
+                bpose_cache: Arc::new(Mutex::new(Vec::new())),
                 detector_factory: Arc::new(DefaultPoseDetectorFactory {
                     data_dir: data_dir.clone(),
                 }),
                 coach_factory: Arc::new(DefaultCoachProviderFactory { data_dir }),
-                media_pipeline: Arc::new(DefaultMediaPipeline),
+                media_pipeline: Arc::new(DefaultMediaPipeline::default()),
             },
         }
     }
@@ -1336,6 +1384,10 @@ impl JobScheduler {
         session_locks: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
     ) {
         self.inner.session_locks = session_locks;
+    }
+
+    pub(crate) fn share_bpose_cache(&mut self, cache: crate::state::BposeCache) {
+        self.inner.bpose_cache = cache;
     }
 
     pub fn with_media_bins(
@@ -2250,7 +2302,7 @@ async fn run_analyze_job(
     } else {
         0
     };
-    let (frame_tx, mut frame_rx) = mpsc::channel::<DecodedVideoFrame>(2);
+    let (frame_tx, mut frame_rx) = mpsc::channel::<DecodedVideoFrame>(8);
     let media_pipeline = ctx.media_pipeline.clone();
     let ffmpeg_for_stream = ffmpeg_bin.clone();
     let ffprobe_for_stream = ffprobe_bin.clone();
@@ -2426,36 +2478,8 @@ async fn run_analyze_job(
     if let Some(c) = scaled_calib.as_ref() {
         let _suspected_swaps = assign_corners_and_backpropagate(&mut pose_frames, &rounds, c);
     } else {
-        let w = if pose_width > 0 {
-            pose_width as f32
-        } else {
-            1280.0
-        };
-        let h = if pose_height > 0 {
-            pose_height as f32
-        } else {
-            720.0
-        };
-        let fallback_calib = RingCalibration {
-            corners: [
-                boxing_domain::Point2D { x: 0.0, y: 0.0 },
-                boxing_domain::Point2D { x: w, y: 0.0 },
-                boxing_domain::Point2D { x: w, y: h },
-                boxing_domain::Point2D { x: 0.0, y: h },
-            ],
-            width_m: 5.5,
-            height_m: 5.5,
-            red_post: boxing_domain::Point2D {
-                x: w * 0.15,
-                y: h * 0.5,
-            },
-            blue_post: boxing_domain::Point2D {
-                x: w * 0.85,
-                y: h * 0.5,
-            },
-        };
         let _suspected_swaps =
-            assign_corners_and_backpropagate(&mut pose_frames, &rounds, &fallback_calib);
+            assign_corners_uncalibrated(&mut pose_frames, &rounds, pose_width, pose_height);
     }
 
     let poses_dir = ctx.data_dir.join("poses");
@@ -2510,6 +2534,7 @@ async fn run_analyze_job(
             Ok::<_, StorageError>((prior_bpose, bpose.frames, metrics))
         })
         .await;
+        crate::state::invalidate_bpose_cache_entry(&ctx.bpose_cache, &bpose_path);
 
         let (prior_bpose, frames, metrics) = match compute_res {
             Ok(Ok(triple)) => triple,
@@ -2570,6 +2595,7 @@ async fn run_analyze_job(
                 },
             })
             .await;
+            crate::state::invalidate_bpose_cache_entry(&ctx.bpose_cache, &bpose_path);
             let msg = match rollback_res {
                 Ok(Ok(())) => format!("지표/포즈 DB 저장 실패 (이전 .bpose 복원 완료): {e}"),
                 Ok(Err(io_err)) => {
@@ -2652,11 +2678,7 @@ async fn run_analyze_job(
             return;
         }
         let peak_ms = key_events[ev_idx].peak_ms;
-        let Some(nearest_pose) = pose_frames
-            .iter()
-            .min_by_key(|f| f.pts_ms.abs_diff(peak_ms))
-            .cloned()
-        else {
+        let Some(nearest_pose) = lookup_frame_by_pts(&pose_frames, peak_ms).cloned() else {
             continue;
         };
         let decoded = tokio::select! {

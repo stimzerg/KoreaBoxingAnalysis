@@ -6,7 +6,9 @@ pub mod rtmpose_ort;
 pub mod tracker;
 pub mod yolo_ort;
 
-pub use corner::{assign_corners_and_backpropagate, swap_corners_in_frames};
+pub use corner::{
+    assign_corners_and_backpropagate, assign_corners_uncalibrated, swap_corners_in_frames,
+};
 pub use detector::{MockPoseDetector, PoseDetector};
 pub use filter::{ankle_midpoint, filter_inside_ring, point_in_polygon};
 pub use reid::{appearance_distance, extract_appearance_embed, AppearanceEmbed};

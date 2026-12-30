@@ -1018,3 +1018,139 @@ fn single_punch_type_diversity_entropy_is_not_negative_zero() {
         "diversity_entropy must be +0.0, got {div:?}"
     );
 }
+
+#[test]
+fn hanging_arm_is_rejected_while_outward_body_shot_is_classified_as_body() {
+    let foot_y = 600.0;
+    let sh_y = foot_y - 310.0; // 290.0, hip_y = 410.0 (torso_h = 120.0)
+    let left_sh_x = 425.0;
+
+    // Case A: arm swings straight downward (dx ~ 10px, dy = 110px > 0.55 * 120 = 66px) -> rejected.
+    let mut frames_hang = Vec::new();
+    for step in 0..=40u32 {
+        let pts_ms = u64::from(step) * 30;
+        let alpha = {
+            let d = (pts_ms as f32 - 540.0).abs();
+            if d < 180.0 { 1.0 - d / 180.0 } else { 0.0 }
+        };
+        let lx = left_sh_x + 10.0;
+        let ly = sh_y + 10.0 + 100.0 * alpha;
+        let red = make_orthodox_person(Corner::Red, 1, 400.0, foot_y, (lx, ly), (395.0, sh_y - 10.0), (0.0, 0.0));
+        let blue = make_southpaw_person(Corner::Blue, 2, 750.0, foot_y);
+        frames_hang.push(PoseFrame { frame_idx: step, pts_ms, persons: vec![red, blue] });
+    }
+    let out_hang = compute_session_metrics(&frames_hang, &[make_round("r1", 1, 0, 1200)], Some(&sample_calibration()));
+    let red_hang = out_hang.round_metrics.iter().find(|m| m.corner == Corner::Red).unwrap();
+    assert_eq!(red_hang.punch_total, 0, "hanging arm must not be counted as a punch");
+
+    // Case B: outward body shot (dx = 125px, dy = 70px > 0.45 * 120 = 54px, dx >= 0.85 * dy) -> Body.
+    let mut frames_body = Vec::new();
+    for step in 0..=40u32 {
+        let pts_ms = u64::from(step) * 30;
+        let alpha = {
+            let d = (pts_ms as f32 - 540.0).abs();
+            if d < 180.0 { 1.0 - d / 180.0 } else { 0.0 }
+        };
+        let lx = left_sh_x + 25.0 + 100.0 * alpha;
+        let ly = sh_y - 10.0 + 80.0 * alpha; // peaks at sh_y + 70 (+0.58 * torso_h)
+        let red = make_orthodox_person(Corner::Red, 1, 400.0, foot_y, (lx, ly), (395.0, sh_y - 10.0), (0.0, 0.0));
+        let blue = make_southpaw_person(Corner::Blue, 2, 750.0, foot_y);
+        frames_body.push(PoseFrame { frame_idx: step, pts_ms, persons: vec![red, blue] });
+    }
+    let out_body = compute_session_metrics(&frames_body, &[make_round("r1", 1, 0, 1200)], Some(&sample_calibration()));
+    let red_body = out_body.round_metrics.iter().find(|m| m.corner == Corner::Red).unwrap();
+    assert_eq!(red_body.punch_total, 1);
+    assert_eq!(red_body.punch_breakdown.get(&PunchType::Body).copied().unwrap_or(0), 1);
+}
+
+#[test]
+fn elevated_camera_high_guard_keeps_100_pct_while_dropped_guard_triggers_drop() {
+    let foot_y = 600.0;
+    let sh_y = foot_y - 310.0; // 290.0, hip_y = 410.0 (torso_h = 120.0)
+
+    // Case A: Hands at +0.18 * torso_h (21.6px below shoulder) with elbows clearly lower (wr.y < el.y).
+    let mut frames_high = Vec::new();
+    for step in 0..=30u32 {
+        let pts_ms = u64::from(step) * 30;
+        let mut red = make_orthodox_person(
+            Corner::Red,
+            1,
+            400.0,
+            foot_y,
+            (450.0, sh_y + 21.6),
+            (395.0, sh_y + 21.6),
+            (0.0, 0.0),
+        );
+        // Realistic elbow below wrist when hands are raised to guard chin/cheeks
+        red.kpts[7].y = sh_y + 65.0;
+        red.smooth_kpts[7].y = sh_y + 65.0;
+        red.kpts[8].y = sh_y + 65.0;
+        red.smooth_kpts[8].y = sh_y + 65.0;
+        let blue = make_southpaw_person(Corner::Blue, 2, 750.0, foot_y);
+        frames_high.push(PoseFrame { frame_idx: step, pts_ms, persons: vec![red, blue] });
+    }
+    let out_high = compute_session_metrics(&frames_high, &[make_round("r1", 1, 0, 900)], Some(&sample_calibration()));
+    let red_high = out_high.round_metrics.iter().find(|m| m.corner == Corner::Red).unwrap();
+    assert!((red_high.guard_keep_pct - 100.0).abs() < 1e-3, "got {}", red_high.guard_keep_pct);
+    assert_eq!(red_high.guard_drop_count, 0);
+
+    // Case B: Rear wrist drops to +0.45 * torso_h (54px below shoulder, below elbow) during jab.
+    let mut frames_drop = Vec::new();
+    for step in 0..=60u32 {
+        let pts_ms = u64::from(step) * 20;
+        let alpha = {
+            let d = (pts_ms as f32 - 500.0).abs();
+            if d < 160.0 { 1.0 - d / 160.0 } else { 0.0 }
+        };
+        let lx = 450.0 + 150.0 * alpha;
+        let ly = sh_y - 10.0 + 10.0 * alpha;
+        let ry = if (340..=600).contains(&pts_ms) { sh_y + 54.0 } else { sh_y - 10.0 };
+        let red = make_orthodox_person(Corner::Red, 1, 400.0, foot_y, (lx, ly), (395.0, ry), (0.0, 0.0));
+        let blue = make_southpaw_person(Corner::Blue, 2, 750.0, foot_y);
+        frames_drop.push(PoseFrame { frame_idx: step, pts_ms, persons: vec![red, blue] });
+    }
+    let out_drop = compute_session_metrics(&frames_drop, &[make_round("r1", 1, 0, 1200)], Some(&sample_calibration()));
+    let red_drop = out_drop.round_metrics.iter().find(|m| m.corner == Corner::Red).unwrap();
+    assert_eq!(red_drop.punch_total, 1);
+    assert_eq!(red_drop.guard_drop_count, 1);
+}
+
+#[test]
+fn bladed_stance_defender_registers_near_exchange_while_distant_punch_does_not() {
+    let foot_y = 600.0;
+    let sh_y = foot_y - 310.0;
+
+    let build_scene = |blue_x: f32| {
+        let mut frames = Vec::new();
+        for step in 0..=8u32 {
+            let pts_ms = u64::from(step) * 200; // 5fps cadence
+            let alpha = match step {
+                3 => 1.0, // peak at 600ms
+                _ => 0.0,
+            };
+            let lx = 450.0 + 160.0 * alpha; // peaks at x=610
+            let ly = sh_y + 10.0;
+            let red = make_orthodox_person(Corner::Red, 1, 425.0, foot_y, (lx, ly), (400.0, sh_y - 15.0), (0.0, 0.0));
+            // Collapse defender head/shoulder/hip X tightly to simulate a bladed side-on stance.
+            let mut blue = make_southpaw_person(Corner::Blue, 2, blue_x, foot_y);
+            for i in [0, 1, 2, 3, 4, 5, 6, 11, 12] {
+                blue.kpts[i].x = blue_x;
+                blue.smooth_kpts[i].x = blue_x;
+            }
+            frames.push(PoseFrame { frame_idx: step, pts_ms, persons: vec![red, blue] });
+        }
+        compute_session_metrics(&frames, &[make_round("r1", 1, 0, 1600)], Some(&sample_calibration()))
+    };
+
+    // Defender at x=665 (55px away from x=610 punch peak; min hw floor = 400*0.16 = 64px).
+    let out_close = build_scene(665.0);
+    let red_close = out_close.round_metrics.iter().find(|m| m.corner == Corner::Red).unwrap();
+    assert_eq!(red_close.punch_total, 1);
+    assert!(red_close.near_exchange_rate > 90.0, "expected near_exchange hit, got {}", red_close.near_exchange_rate);
+
+    // Distant shadow punch (defender at x=900).
+    let out_far = build_scene(900.0);
+    let red_far = out_far.round_metrics.iter().find(|m| m.corner == Corner::Red).unwrap();
+    assert_eq!(red_far.punch_total, 1);
+    assert!(red_far.near_exchange_rate.abs() < 1e-3, "distant punch must not register near_exchange");
+}

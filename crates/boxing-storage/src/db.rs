@@ -245,6 +245,21 @@ pub struct CalendarDaySummary {
     pub sessions: Vec<CalendarSessionSummary>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionCornerTrendAggregate {
+    pub session_id: String,
+    pub recorded_date: String,
+    pub corner: Corner,
+    pub display_name: String,
+    pub round_count: u32,
+    pub avg_offense_score: f32,
+    pub avg_defense_score: f32,
+    pub avg_total_score: f32,
+    pub total_punches: u32,
+    pub avg_guard_keep_pct: f32,
+    pub avg_wrist_speed_mps: f32,
+}
+
 #[derive(Debug, Clone)]
 pub struct StorageRepo {
     pool: SqlitePool,
@@ -956,23 +971,32 @@ impl StorageRepo {
                 s.blue_display_name,
                 s.primary_corner,
                 s.status,
-                (
-                    SELECT AVG(rm.total_score)
-                    FROM round_metrics rm
-                    INNER JOIN rounds r ON r.id = rm.round_id
-                    WHERE r.session_id = s.id AND rm.corner = 'red'
-                ) AS red_avg_score,
-                (
-                    SELECT AVG(rm.total_score)
-                    FROM round_metrics rm
-                    INNER JOIN rounds r ON r.id = rm.round_id
-                    WHERE r.session_id = s.id AND rm.corner = 'blue'
-                ) AS blue_avg_score,
-                (SELECT COUNT(*) FROM training_missions m WHERE m.session_id = s.id AND m.status = 'pending') AS pending_cnt,
-                (SELECT COUNT(*) FROM training_missions m WHERE m.session_id = s.id AND m.status = 'achieved') AS achieved_cnt,
-                (SELECT COUNT(*) FROM training_missions m WHERE m.session_id = s.id AND m.status = 'partial') AS partial_cnt,
-                (SELECT COUNT(*) FROM training_missions m WHERE m.session_id = s.id AND m.status = 'missed') AS missed_cnt
+                rm_agg.red_avg_score AS red_avg_score,
+                rm_agg.blue_avg_score AS blue_avg_score,
+                COALESCE(m_agg.pending_cnt, 0) AS pending_cnt,
+                COALESCE(m_agg.achieved_cnt, 0) AS achieved_cnt,
+                COALESCE(m_agg.partial_cnt, 0) AS partial_cnt,
+                COALESCE(m_agg.missed_cnt, 0) AS missed_cnt
             FROM sparring_sessions s
+            LEFT JOIN (
+                SELECT
+                    r.session_id,
+                    AVG(CASE WHEN rm.corner = 'red' THEN rm.total_score END) AS red_avg_score,
+                    AVG(CASE WHEN rm.corner = 'blue' THEN rm.total_score END) AS blue_avg_score
+                FROM rounds r
+                INNER JOIN round_metrics rm ON rm.round_id = r.id
+                GROUP BY r.session_id
+            ) rm_agg ON rm_agg.session_id = s.id
+            LEFT JOIN (
+                SELECT
+                    session_id,
+                    SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending_cnt,
+                    SUM(CASE WHEN status = 'achieved' THEN 1 ELSE 0 END) AS achieved_cnt,
+                    SUM(CASE WHEN status = 'partial' THEN 1 ELSE 0 END) AS partial_cnt,
+                    SUM(CASE WHEN status = 'missed' THEN 1 ELSE 0 END) AS missed_cnt
+                FROM training_missions
+                GROUP BY session_id
+            ) m_agg ON m_agg.session_id = s.id
             WHERE s.tenant_id = ?
               AND s.recorded_date LIKE ?
             ORDER BY s.recorded_date ASC, s.created_at ASC, s.id ASC
@@ -1017,6 +1041,72 @@ impl StorageRepo {
                 sessions,
             })
             .collect())
+    }
+
+    /// Aggregates per-(session, corner) trend metrics across `[from_date, to_date]`
+    /// in a single SQL query without loading or parsing JSON breakdown columns.
+    pub async fn list_session_trend_aggregates(
+        &self,
+        from_date: &str,
+        to_date: &str,
+        profile_id: Option<&str>,
+    ) -> Result<Vec<SessionCornerTrendAggregate>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                s.id AS session_id,
+                s.recorded_date,
+                rm.corner AS corner,
+                CASE rm.corner WHEN 'red' THEN s.red_display_name ELSE s.blue_display_name END AS display_name,
+                COUNT(*) AS round_count,
+                AVG(rm.offense_score) AS avg_offense_score,
+                AVG(rm.defense_score) AS avg_defense_score,
+                AVG(rm.total_score) AS avg_total_score,
+                SUM(rm.punch_total) AS total_punches,
+                AVG(rm.guard_keep_pct) AS avg_guard_keep_pct,
+                AVG(rm.wrist_speed_avg_mps) AS avg_wrist_speed_mps
+            FROM sparring_sessions s
+            INNER JOIN rounds r ON r.session_id = s.id
+            INNER JOIN round_metrics rm ON rm.round_id = r.id
+            WHERE s.tenant_id = ?
+              AND s.recorded_date >= ?
+              AND s.recorded_date <= ?
+              AND (
+                ? IS NULL
+                OR (rm.corner = 'red' AND s.red_profile_id = ?)
+                OR (rm.corner = 'blue' AND s.blue_profile_id = ?)
+              )
+            GROUP BY s.id, rm.corner
+            ORDER BY s.recorded_date ASC, s.created_at ASC, s.id ASC,
+                     CASE rm.corner WHEN 'red' THEN 0 ELSE 1 END ASC
+            "#,
+        )
+        .bind(DEFAULT_TENANT_ID)
+        .bind(from_date)
+        .bind(to_date)
+        .bind(profile_id)
+        .bind(profile_id)
+        .bind(profile_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.iter()
+            .map(|row| {
+                Ok(SessionCornerTrendAggregate {
+                    session_id: row.get("session_id"),
+                    recorded_date: row.get("recorded_date"),
+                    corner: corner_from_db(row.get::<String, _>("corner").as_str())?,
+                    display_name: row.get("display_name"),
+                    round_count: i64_to_u32(row.get("round_count"), "round_count")?,
+                    avg_offense_score: row.get::<f64, _>("avg_offense_score") as f32,
+                    avg_defense_score: row.get::<f64, _>("avg_defense_score") as f32,
+                    avg_total_score: row.get::<f64, _>("avg_total_score") as f32,
+                    total_punches: i64_to_u32(row.get("total_punches"), "total_punches")?,
+                    avg_guard_keep_pct: row.get::<f64, _>("avg_guard_keep_pct") as f32,
+                    avg_wrist_speed_mps: row.get::<f64, _>("avg_wrist_speed_mps") as f32,
+                })
+            })
+            .collect()
     }
 }
 

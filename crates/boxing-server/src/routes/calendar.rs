@@ -1,7 +1,7 @@
 use axum::extract::State;
 use axum::Json;
 use boxing_coach::RoleModelEntry;
-use boxing_domain::{Corner, RoundMetrics};
+use boxing_domain::Corner;
 use boxing_storage::CalendarDaySummary;
 use serde::{Deserialize, Serialize};
 
@@ -55,37 +55,6 @@ pub async fn get_calendar(
     Ok(Json(days))
 }
 
-fn aggregate_corner_trend(
-    session_id: &str,
-    recorded_date: &str,
-    corner: Corner,
-    display_name: &str,
-    metrics: &[RoundMetrics],
-) -> Option<TrendPoint> {
-    let corner_rows: Vec<&RoundMetrics> = metrics.iter().filter(|m| m.corner == corner).collect();
-    if corner_rows.is_empty() {
-        return None;
-    }
-    let n = corner_rows.len() as f32;
-    Some(TrendPoint {
-        session_id: session_id.to_string(),
-        recorded_date: recorded_date.to_string(),
-        corner,
-        display_name: display_name.to_string(),
-        round_count: corner_rows.len() as u32,
-        avg_offense_score: corner_rows.iter().map(|m| m.offense_score).sum::<f32>() / n,
-        avg_defense_score: corner_rows.iter().map(|m| m.defense_score).sum::<f32>() / n,
-        avg_total_score: corner_rows.iter().map(|m| m.total_score).sum::<f32>() / n,
-        total_punches: corner_rows.iter().map(|m| m.punch_total).sum(),
-        avg_guard_keep_pct: corner_rows.iter().map(|m| m.guard_keep_pct).sum::<f32>() / n,
-        avg_wrist_speed_mps: corner_rows
-            .iter()
-            .map(|m| m.wrist_speed_avg_mps)
-            .sum::<f32>()
-            / n,
-    })
-}
-
 pub async fn get_trends(
     State(state): State<AppState>,
     AppQuery(query): AppQuery<TrendsQuery>,
@@ -111,41 +80,26 @@ pub async fn get_trends(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    let sessions = state.repo.list_sessions_by_date_range(&from, &to).await?;
-    let mut points = Vec::new();
-
-    for session in sessions {
-        let mut corners = Vec::new();
-        match profile_id.as_deref() {
-            Some(pid) => {
-                if session.red_profile_id.as_deref() == Some(pid) {
-                    corners.push((Corner::Red, session.red_display_name.as_str()));
-                }
-                if session.blue_profile_id.as_deref() == Some(pid) {
-                    corners.push((Corner::Blue, session.blue_display_name.as_str()));
-                }
-            }
-            None => {
-                corners.push((Corner::Red, session.red_display_name.as_str()));
-                corners.push((Corner::Blue, session.blue_display_name.as_str()));
-            }
-        }
-        if corners.is_empty() {
-            continue;
-        }
-        let metrics = state.repo.list_round_metrics(&session.id).await?;
-        for (corner, display_name) in corners {
-            if let Some(point) = aggregate_corner_trend(
-                &session.id,
-                &session.recorded_date,
-                corner,
-                display_name,
-                &metrics,
-            ) {
-                points.push(point);
-            }
-        }
-    }
+    let rows = state
+        .repo
+        .list_session_trend_aggregates(&from, &to, profile_id.as_deref())
+        .await?;
+    let points = rows
+        .into_iter()
+        .map(|row| TrendPoint {
+            session_id: row.session_id,
+            recorded_date: row.recorded_date,
+            corner: row.corner,
+            display_name: row.display_name,
+            round_count: row.round_count,
+            avg_offense_score: row.avg_offense_score,
+            avg_defense_score: row.avg_defense_score,
+            avg_total_score: row.avg_total_score,
+            total_punches: row.total_punches,
+            avg_guard_keep_pct: row.avg_guard_keep_pct,
+            avg_wrist_speed_mps: row.avg_wrist_speed_mps,
+        })
+        .collect();
 
     Ok(Json(TrendsResponse {
         profile_id,

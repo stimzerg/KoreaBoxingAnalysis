@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import { ApiClientError, exportSessionClip } from "../api/client";
 import type { Corner, KeyEvent, RoundSegment } from "../types/api";
 import { EVENT_TYPE_LABELS, formatTimeMs } from "./labels";
@@ -24,7 +24,7 @@ interface ClipFeedback {
   error?: string;
 }
 
-export function SceneEventsPanel({
+function SceneEventsPanelInner({
   sessionId,
   keyEvents,
   rounds,
@@ -338,3 +338,6 @@ export function SceneEventsPanel({
     </section>
   );
 }
+
+export const SceneEventsPanel = memo(SceneEventsPanelInner);
+

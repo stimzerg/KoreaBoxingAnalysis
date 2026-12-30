@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import type {
   CoachingReportRow,
   Corner,
@@ -67,7 +67,7 @@ function countWarnings(events: KeyEvent[], corner: Corner): number {
   ).length;
 }
 
-export function VideoDashboard({
+function VideoDashboardInner({
   session,
   rounds,
   roundMetrics,
@@ -594,3 +594,6 @@ export function VideoDashboard({
     </div>
   );
 }
+
+export const VideoDashboard = memo(VideoDashboardInner);
+

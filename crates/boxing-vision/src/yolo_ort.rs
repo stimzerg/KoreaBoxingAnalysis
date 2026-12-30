@@ -252,25 +252,32 @@ pub(crate) fn letterbox_rgb_nchw(
     let pad_x_i = pad_x.floor() as u32;
     let pad_y_i = pad_y.floor() as u32;
 
+    const INV_255: f32 = 1.0 / 255.0;
     let plane = (dst_size as usize) * (dst_size as usize);
-    let fill = 114.0_f32 / 255.0;
+    let fill = 114.0_f32 * INV_255;
     let mut out = vec![fill; 3 * plane];
 
-    for dy in 0..new_h {
-        let sy = ((dy as f32 + 0.5) / scale - 0.5)
-            .round()
-            .clamp(0.0, (height - 1) as f32) as usize;
-        let out_y = (dy + pad_y_i).min(dst_size - 1) as usize;
-        for dx in 0..new_w {
-            let sx = ((dx as f32 + 0.5) / scale - 0.5)
-                .round()
-                .clamp(0.0, (width - 1) as f32) as usize;
-            let out_x = (dx + pad_x_i).min(dst_size - 1) as usize;
-            let src_idx = (sy * width as usize + sx) * 3;
-            let dst_idx = out_y * dst_size as usize + out_x;
-            out[dst_idx] = rgb[src_idx] as f32 / 255.0;
-            out[plane + dst_idx] = rgb[src_idx + 1] as f32 / 255.0;
-            out[2 * plane + dst_idx] = rgb[src_idx + 2] as f32 / 255.0;
+    let max_sx = (width - 1) as f32;
+    let max_sy = (height - 1) as f32;
+    let sx_lut: Vec<usize> = (0..new_w)
+        .map(|dx| ((dx as f32 + 0.5) / scale - 0.5).round().clamp(0.0, max_sx) as usize * 3)
+        .collect();
+    let sy_lut: Vec<usize> = (0..new_h)
+        .map(|dy| ((dy as f32 + 0.5) / scale - 0.5).round().clamp(0.0, max_sy) as usize)
+        .collect();
+    let row_stride = width as usize * 3;
+    let dst_w = dst_size as usize;
+
+    for (dy, &sy) in sy_lut.iter().enumerate() {
+        let out_y = (dy + pad_y_i as usize).min(dst_w - 1);
+        let row_out_base = out_y * dst_w;
+        let src_row = &rgb[sy * row_stride..];
+        for (dx, &src_x) in sx_lut.iter().enumerate() {
+            let out_x = (dx + pad_x_i as usize).min(dst_w - 1);
+            let dst_idx = row_out_base + out_x;
+            out[dst_idx] = src_row[src_x] as f32 * INV_255;
+            out[plane + dst_idx] = src_row[src_x + 1] as f32 * INV_255;
+            out[2 * plane + dst_idx] = src_row[src_x + 2] as f32 * INV_255;
         }
     }
 

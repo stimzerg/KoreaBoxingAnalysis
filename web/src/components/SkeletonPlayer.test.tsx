@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   computeContainedRect,
+  drawSkeletonOverlay,
   findNearestPoseFrame,
   SkeletonPlayer,
 } from "./SkeletonPlayer";
@@ -467,5 +468,160 @@ describe("SkeletonPlayer", () => {
     expect(moveToCalls.some(([x, y]) => Math.abs(x - 200) < 0.01 && Math.abs(y - 240) < 0.01)).toBe(
       true,
     );
+  });
+
+  it("skips corner:null spectators when a fighter is assigned, and draws them when all are unassigned", () => {
+    const fillTextCalls: string[] = [];
+    const mockCtx = {
+      clearRect: vi.fn(),
+      save: vi.fn(),
+      restore: vi.fn(),
+      beginPath: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      stroke: vi.fn(),
+      setLineDash: vi.fn(),
+      arc: vi.fn(),
+      fill: vi.fn(),
+      measureText: vi.fn(() => ({ width: 40 })),
+      fillRect: vi.fn(),
+      fillText: vi.fn((text: string) => {
+        fillTextCalls.push(text);
+      }),
+      strokeStyle: "",
+      fillStyle: "",
+      lineWidth: 1,
+      lineCap: "butt",
+      globalAlpha: 1,
+      font: "",
+    } as unknown as CanvasRenderingContext2D;
+    const canvas = document.createElement("canvas");
+    canvas.width = 640;
+    canvas.height = 360;
+    vi.spyOn(canvas, "getContext").mockReturnValue(mockCtx);
+
+    const kpts = Array.from({ length: 17 }, (_, i) => ({
+      x: 100 + i * 2,
+      y: 120 + i * 3,
+      conf: 0.9,
+    }));
+    const spectator = {
+      corner: null,
+      track_id: 13,
+      bbox: [500, 100, 560, 300] as [number, number, number, number],
+      conf: 0.85,
+      kpts: kpts.map((k) => ({ ...k, x: k.x + 400 })),
+      smooth_kpts: kpts.map((k) => ({ ...k, x: k.x + 400 })),
+    };
+
+    const mixedFrame: PoseFrame = {
+      frame_idx: 0,
+      pts_ms: 0,
+      persons: [
+        {
+          corner: "Red",
+          track_id: 1,
+          bbox: [90, 110, 180, 320],
+          conf: 0.95,
+          kpts,
+          smooth_kpts: kpts,
+        },
+        spectator,
+      ],
+    };
+
+    drawSkeletonOverlay(canvas, mixedFrame, [mixedFrame], 640, 360, "홍팀", "청팀", new Set());
+    expect(fillTextCalls).toEqual(["홍팀"]);
+
+    fillTextCalls.length = 0;
+    const unassignedOnlyFrame: PoseFrame = {
+      frame_idx: 1,
+      pts_ms: 200,
+      persons: [spectator],
+    };
+    drawSkeletonOverlay(
+      canvas,
+      unassignedOnlyFrame,
+      [unassignedOnlyFrame],
+      640,
+      360,
+      "홍팀",
+      "청팀",
+      new Set(),
+    );
+    expect(fillTextCalls).toEqual(["#13"]);
+  });
+
+  it("does not highlight high-guard wrists above elbows as dropped unless guard_drop event is active", () => {
+    const arcs: Array<{ r: number; fillStyle: string }> = [];
+    let currentFillStyle = "";
+    const mockCtx = {
+      clearRect: vi.fn(),
+      save: vi.fn(),
+      restore: vi.fn(),
+      beginPath: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      stroke: vi.fn(),
+      setLineDash: vi.fn(),
+      arc: vi.fn((_x: number, _y: number, r: number) => {
+        arcs.push({ r, fillStyle: currentFillStyle });
+      }),
+      fill: vi.fn(() => {
+        if (arcs.length > 0) {
+          arcs[arcs.length - 1]!.fillStyle = currentFillStyle;
+        }
+      }),
+      measureText: vi.fn(() => ({ width: 40 })),
+      fillRect: vi.fn(),
+      fillText: vi.fn(),
+      strokeStyle: "",
+      get fillStyle() {
+        return currentFillStyle;
+      },
+      set fillStyle(v: string) {
+        currentFillStyle = v;
+      },
+      lineWidth: 1,
+      lineCap: "butt",
+      globalAlpha: 1,
+      font: "",
+    } as unknown as CanvasRenderingContext2D;
+    const canvas = document.createElement("canvas");
+    canvas.width = 640;
+    canvas.height = 360;
+    vi.spyOn(canvas, "getContext").mockReturnValue(mockCtx);
+
+    // Shoulder y=100, elbow y=190, wrist y=145 -> wrist is > shoulder+30 BUT above elbow (high guard from elevated camera)
+    const kpts = Array.from({ length: 17 }, () => ({ x: 200, y: 120, conf: 0.9 }));
+    kpts[0] = { x: 200, y: 70, conf: 0.9 };
+    kpts[5] = { x: 180, y: 100, conf: 0.9 };
+    kpts[6] = { x: 220, y: 100, conf: 0.9 };
+    kpts[7] = { x: 175, y: 190, conf: 0.9 };
+    kpts[8] = { x: 225, y: 190, conf: 0.9 };
+    kpts[9] = { x: 185, y: 145, conf: 0.9 };
+    kpts[10] = { x: 215, y: 145, conf: 0.9 };
+
+    const frame: PoseFrame = {
+      frame_idx: 0,
+      pts_ms: 0,
+      persons: [
+        {
+          corner: "Red",
+          track_id: 1,
+          bbox: [150, 50, 260, 320],
+          conf: 0.95,
+          kpts,
+          smooth_kpts: kpts,
+        },
+      ],
+    };
+
+    drawSkeletonOverlay(canvas, frame, [frame], 640, 360, "홍팀", "청팀", new Set());
+    expect(arcs.some((a) => a.fillStyle === "#ff2e4c")).toBe(false);
+
+    arcs.length = 0;
+    drawSkeletonOverlay(canvas, frame, [frame], 640, 360, "홍팀", "청팀", new Set(["Red"]));
+    expect(arcs.some((a) => a.fillStyle === "#ff2e4c" && a.r === 7)).toBe(true);
   });
 });

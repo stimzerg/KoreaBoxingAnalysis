@@ -1,12 +1,32 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use crate::jobs::{JobRuntimeOverrides, JobScheduler};
 use crate::runtime_mgr::{default_manifest, RuntimeManager, RuntimeManifest};
 use boxing_coach::RoleModelCatalog;
-use boxing_storage::{SecretStore, StorageRepo};
+use boxing_storage::{read_bpose, BposeFile, SecretStore, StorageError, StorageRepo};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+
+const MAX_CACHED_BPOSE_ENTRIES: usize = 3;
+
+#[derive(Clone)]
+pub(crate) struct CachedBposeEntry {
+    path: PathBuf,
+    file_len: u64,
+    modified: Option<SystemTime>,
+    data: Arc<BposeFile>,
+}
+
+pub(crate) type BposeCache = Arc<Mutex<Vec<CachedBposeEntry>>>;
+
+pub(crate) fn invalidate_bpose_cache_entry(cache: &BposeCache, path: &Path) {
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.retain(|entry| entry.path != path);
+}
 
 pub(crate) fn resolve_effective_media_bin(
     data_dir: &Path,
@@ -45,6 +65,7 @@ pub struct AppState {
     pub scheduler: JobScheduler,
     pub runtime: RuntimeManager,
     session_locks: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
+    bpose_cache: BposeCache,
 }
 
 impl AppState {
@@ -55,13 +76,15 @@ impl AppState {
         catalog: Arc<RoleModelCatalog>,
     ) -> Self {
         let session_locks = Arc::new(Mutex::new(HashMap::new()));
-        let scheduler = JobScheduler::new_with_session_locks(
+        let bpose_cache: BposeCache = Arc::new(Mutex::new(Vec::new()));
+        let mut scheduler = JobScheduler::new_with_session_locks(
             repo.clone(),
             secrets.clone(),
             data_dir.clone(),
             catalog.clone(),
             session_locks.clone(),
         );
+        scheduler.share_bpose_cache(bpose_cache.clone());
         let runtime = RuntimeManager::new(data_dir.clone(), default_manifest(), scheduler.clone());
         Self {
             repo,
@@ -74,11 +97,13 @@ impl AppState {
             scheduler,
             runtime,
             session_locks,
+            bpose_cache,
         }
     }
 
     pub fn with_scheduler(mut self, mut scheduler: JobScheduler) -> Self {
         scheduler.share_session_locks(self.session_locks.clone());
+        scheduler.share_bpose_cache(self.bpose_cache.clone());
         self.runtime.set_scheduler(scheduler.clone());
         self.scheduler = scheduler;
         self
@@ -122,5 +147,59 @@ impl AppState {
                 .clone()
         };
         mutex.lock_owned().await
+    }
+
+    pub async fn read_bpose_cached(
+        &self,
+        path: &Path,
+    ) -> std::result::Result<Arc<BposeFile>, StorageError> {
+        let meta = tokio::fs::metadata(path).await?;
+        let file_len = meta.len();
+        let modified = meta.modified().ok();
+        let key_path = path.to_path_buf();
+
+        {
+            let mut guard = self
+                .bpose_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(pos) = guard.iter().position(|e| {
+                e.path == key_path && e.file_len == file_len && e.modified == modified
+            }) {
+                let entry = guard.remove(pos);
+                let data = entry.data.clone();
+                guard.push(entry);
+                return Ok(data);
+            }
+        }
+
+        let read_path = key_path.clone();
+        let loaded = tokio::task::spawn_blocking(move || read_bpose(&read_path))
+            .await
+            .map_err(|e| StorageError::InvalidBpose(format!("pose read task failed: {e}")))??;
+        let data = Arc::new(loaded);
+
+        {
+            let mut guard = self
+                .bpose_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.retain(|e| e.path != key_path);
+            if guard.len() >= MAX_CACHED_BPOSE_ENTRIES {
+                guard.remove(0);
+            }
+            guard.push(CachedBposeEntry {
+                path: key_path,
+                file_len,
+                modified,
+                data: data.clone(),
+            });
+        }
+
+        Ok(data)
+    }
+
+    pub fn invalidate_bpose_cache(&self, path: &Path) {
+        invalidate_bpose_cache_entry(&self.bpose_cache, path);
     }
 }

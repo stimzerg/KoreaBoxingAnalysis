@@ -907,9 +907,7 @@ pub async fn get_session_poses(
         .await?
         .ok_or_else(|| ApiError::not_found("SESSION_NOT_FOUND", format!("Session '{id}' not found")))?;
     let pose_path = resolve_pose_cache_path(&state, &session).await?;
-    let bpose = tokio::task::spawn_blocking(move || read_bpose(&pose_path))
-        .await
-        .map_err(|e| ApiError::internal(format!("pose read task failed: {e}")))??;
+    let bpose = state.read_bpose_cached(&pose_path).await?;
 
     let frames = if let Some(round_id) = query
         .round_id
@@ -923,15 +921,16 @@ pub async fn get_session_poses(
         })?;
         bpose
             .frames
-            .into_iter()
+            .iter()
             .filter(|f| f.pts_ms >= round.start_ms && f.pts_ms <= round.end_ms)
+            .cloned()
             .collect()
     } else {
-        bpose.frames
+        bpose.frames.clone()
     };
 
     Ok(Json(PosesResponse {
-        header: bpose.header,
+        header: bpose.header.clone(),
         frames,
     }))
 }
@@ -991,19 +990,19 @@ pub async fn patch_session_rounds(
     // Validate pose cache and calibration and compute metrics before mutating DB rounds.
     let pose_path = resolve_pose_cache_path(&state, &session).await?;
     let calib = parse_session_calibration(&session)?;
+    let bpose = state.read_bpose_cached(&pose_path).await?;
     let rounds_for_compute = req.rounds.clone();
     let metrics = tokio::task::spawn_blocking(move || {
-        let bpose = read_bpose(&pose_path)?;
         let scaled_calib = calib
             .map(|c| c.to_pixel_space(u32::from(bpose.header.width), u32::from(bpose.header.height)));
-        Ok::<_, boxing_storage::StorageError>(compute_session_metrics(
+        compute_session_metrics(
             &bpose.frames,
             &rounds_for_compute,
             scaled_calib.as_ref(),
-        ))
+        )
     })
     .await
-    .map_err(|e| ApiError::internal(format!("recompute task failed: {e}")))??;
+    .map_err(|e| ApiError::internal(format!("recompute task failed: {e}")))?;
 
     state
         .repo
@@ -1065,6 +1064,7 @@ pub async fn swap_session_corners(
     })
     .await
     .map_err(|e| ApiError::internal(format!("swap-corners task failed: {e}")))??;
+    state.invalidate_bpose_cache(&pose_path);
 
     if let Err(db_err) = state
         .repo
@@ -1076,9 +1076,11 @@ pub async fn swap_session_corners(
         )
         .await
     {
+        let pose_path_rb = pose_path.clone();
         let restore_res =
-            tokio::task::spawn_blocking(move || restore_file_atomic(&pose_path, &original_bpose_bytes))
+            tokio::task::spawn_blocking(move || restore_file_atomic(&pose_path_rb, &original_bpose_bytes))
                 .await;
+        state.invalidate_bpose_cache(&pose_path);
         match restore_res {
             Ok(Ok(())) => return Err(db_err.into()),
             Ok(Err(io_err)) => {

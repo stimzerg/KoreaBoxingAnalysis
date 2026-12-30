@@ -4,6 +4,8 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
 use axum::Router;
+use tower_http::compression::predicate::{NotForContentType, Predicate};
+use tower_http::compression::{CompressionLayer, DefaultPredicate};
 use tower_http::cors::CorsLayer;
 
 use crate::{ApiError, AppState};
@@ -112,6 +114,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/sessions/upload", post(sessions::upload_session_video))
         .layer(DefaultBodyLimit::disable());
 
+    let compression_predicate = DefaultPredicate::new().and(NotForContentType::new("video/"));
+    let compression_layer = CompressionLayer::new()
+        .gzip(true)
+        .compress_when(compression_predicate);
+
     Router::new()
         .route(
             "/api/sessions",
@@ -159,5 +166,6 @@ pub fn build_router(state: AppState) -> Router {
         .method_not_allowed_fallback(api_method_not_allowed)
         .layer(middleware::from_fn(enforce_loopback_origin))
         .layer(build_cors_layer())
+        .layer(compression_layer)
         .with_state(state)
 }

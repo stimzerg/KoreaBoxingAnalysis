@@ -306,10 +306,27 @@ export function ComparePage({
     );
   }, [sessions, boxerFilter]);
 
+  const beforeGuardDrops = useMemo(
+    () =>
+      (beforeSide.detail?.key_events ?? []).filter(
+        (ev) => ev.event_type === "guard_drop",
+      ),
+    [beforeSide.detail?.key_events],
+  );
+
+  const afterGuardDrops = useMemo(
+    () =>
+      (afterSide.detail?.key_events ?? []).filter(
+        (ev) => ev.event_type === "guard_drop",
+      ),
+    [afterSide.detail?.key_events],
+  );
+
   const drawSide = useCallback(
     (
       canvas: HTMLCanvasElement | null,
       side: LoadedSide,
+      guardDrops: NonNullable<LoadedSide["detail"]>["key_events"],
       timeMs: number,
     ) => {
       if (!canvas) return;
@@ -317,12 +334,8 @@ export function ComparePage({
       if (!d) return;
       const nearest = findNearestPoseFrame(side.poses, timeMs);
       const guardDropCorners = new Set<Corner>();
-      for (const ev of d.key_events) {
-        if (
-          ev.event_type === "guard_drop" &&
-          timeMs >= ev.start_ms &&
-          timeMs <= ev.end_ms
-        ) {
+      for (const ev of guardDrops) {
+        if (timeMs >= ev.start_ms && timeMs <= ev.end_ms) {
           guardDropCorners.add(ev.corner);
         }
       }
@@ -341,12 +354,12 @@ export function ComparePage({
   );
 
   useEffect(() => {
-    drawSide(beforeCanvasRef.current, beforeSide, beforeTimeMs);
-  }, [beforeSide, beforeTimeMs, drawSide]);
+    drawSide(beforeCanvasRef.current, beforeSide, beforeGuardDrops, beforeTimeMs);
+  }, [beforeSide, beforeGuardDrops, beforeTimeMs, drawSide]);
 
   useEffect(() => {
-    drawSide(afterCanvasRef.current, afterSide, afterTimeMs);
-  }, [afterSide, afterTimeMs, drawSide]);
+    drawSide(afterCanvasRef.current, afterSide, afterGuardDrops, afterTimeMs);
+  }, [afterSide, afterGuardDrops, afterTimeMs, drawSide]);
 
   useEffect(() => {
     if (beforeVideoRef.current) {
@@ -478,17 +491,33 @@ export function ComparePage({
     const grids = computeHeatmapGridsFromPoses(
       beforeSide.poses,
       parseCalibration(beforeSide.detail?.session.calibration_json),
+      beforeSide.poseWidth,
+      beforeSide.poseHeight,
     );
     return beforeCorner === "Red" ? grids.red : grids.blue;
-  }, [beforeSide.poses, beforeSide.detail?.session.calibration_json, beforeCorner]);
+  }, [
+    beforeSide.poses,
+    beforeSide.detail?.session.calibration_json,
+    beforeSide.poseWidth,
+    beforeSide.poseHeight,
+    beforeCorner,
+  ]);
 
   const afterHeatmap = useMemo(() => {
     const grids = computeHeatmapGridsFromPoses(
       afterSide.poses,
       parseCalibration(afterSide.detail?.session.calibration_json),
+      afterSide.poseWidth,
+      afterSide.poseHeight,
     );
     return afterCorner === "Red" ? grids.red : grids.blue;
-  }, [afterSide.poses, afterSide.detail?.session.calibration_json, afterCorner]);
+  }, [
+    afterSide.poses,
+    afterSide.detail?.session.calibration_json,
+    afterSide.poseWidth,
+    afterSide.poseHeight,
+    afterCorner,
+  ]);
 
   const beforeMissions = useMemo(
     () => (beforeSide.detail?.missions ?? []).filter((m) => m.corner === beforeCorner),

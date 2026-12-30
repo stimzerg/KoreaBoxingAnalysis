@@ -31,7 +31,7 @@ const MIN_PUNCH_INTERVAL_MS: u64 = 180;
 const GUARD_DROP_MIN_MS: u64 = 120;
 const RECOIL_DELAY_MS: u64 = 350;
 const NEAR_EXCHANGE_EXPAND: f32 = 1.15;
-const NEAR_EXCHANGE_WINDOW_MS: u64 = 100;
+const NEAR_EXCHANGE_WINDOW_MS: u64 = 200;
 const EVASION_PRE_MS: u64 = 100;
 const EVASION_POST_MS: u64 = 300;
 const EXPOSURE_PRE_MS: u64 = 100;
@@ -717,26 +717,28 @@ fn detect_punches(samples: &[FighterSample], stance: Stance, calibrated: bool) -
                 let peak_wrist = kpt_pt(&samples[peak_idx].kpts[wr_idx]);
                 let start_wrist = kpt_pt(&samples[start_idx].kpts[wr_idx]);
 
-                let punch_type = classify_punch(
-                    &samples[peak_idx],
-                    side,
-                    lead_side,
-                    sh_idx,
-                    start_wrist,
-                    peak_wrist,
-                );
+                if !is_downward_hanging_arm(&samples[peak_idx], side) {
+                    let punch_type = classify_punch(
+                        &samples[peak_idx],
+                        side,
+                        lead_side,
+                        sh_idx,
+                        start_wrist,
+                        peak_wrist,
+                    );
 
-                candidates.push(PunchEvent {
-                    side,
-                    punch_type,
-                    start_ms,
-                    peak_ms,
-                    end_ms,
-                    peak_ext,
-                    peak_speed,
-                    recoil_ms,
-                    peak_wrist,
-                });
+                    candidates.push(PunchEvent {
+                        side,
+                        punch_type,
+                        start_ms,
+                        peak_ms,
+                        end_ms,
+                        peak_ext,
+                        peak_speed,
+                        recoil_ms,
+                        peak_wrist,
+                    });
+                }
             }
 
             i = j + 1;
@@ -767,6 +769,23 @@ fn detect_punches(samples: &[FighterSample], stance: Stance, calibrated: bool) -
     accepted
 }
 
+fn is_downward_hanging_arm(sample: &FighterSample, side: ArmSide) -> bool {
+    let (sh_idx, _, wr_idx) = side.joints();
+    let sh = &sample.kpts[sh_idx];
+    let wr = &sample.kpts[wr_idx];
+    let dx = (wr.x - sh.x).abs();
+    let dy = wr.y - sh.y; // image coords: positive = downward
+    if dy <= 0.0 {
+        return false;
+    }
+    if let Some(hip) = sample.hip_mid {
+        let torso_h = (hip.y - sh.y).max(1e-3);
+        dy > 0.55 * torso_h && dx < 0.85 * dy
+    } else {
+        dy > 0.18 * sample.body_height_px && dx < 0.85 * dy
+    }
+}
+
 fn classify_punch(
     peak: &FighterSample,
     side: ArmSide,
@@ -778,7 +797,7 @@ fn classify_punch(
     let sh_y = peak.kpts[sh_idx].y;
     if let Some(hip) = peak.hip_mid {
         let torso_h = (hip.y - sh_y).max(1e-3);
-        if peak_wrist.y > sh_y + 0.25 * torso_h {
+        if peak_wrist.y > sh_y + 0.45 * torso_h {
             return PunchType::Body;
         }
     }
@@ -845,7 +864,8 @@ fn expanded_head_torso_bbox(sample: &FighterSample) -> Option<[f32; 4]> {
 
     let cx = (min_x + max_x) * 0.5;
     let cy = (min_y + max_y) * 0.5;
-    let hw = (max_x - min_x).max(1e-3) * 0.5 * NEAR_EXCHANGE_EXPAND;
+    let hw = ((max_x - min_x).max(1e-3) * 0.5 * NEAR_EXCHANGE_EXPAND)
+        .max(sample.body_height_px * 0.16);
     let hh = (max_y - min_y).max(1e-3) * 0.5 * NEAR_EXCHANGE_EXPAND;
     Some([cx - hw, cy - hh, cx + hw, cy + hh])
 }
@@ -920,6 +940,25 @@ fn detect_near_exchange_hits(
         .collect()
 }
 
+fn arm_guard_drop_px(sample: &FighterSample, side: ArmSide) -> Option<f32> {
+    let (sh, el, wr) = side.joints();
+    if !is_valid_kpt(&sample.kpts[sh]) || !is_valid_kpt(&sample.kpts[wr]) {
+        return None;
+    }
+    let guard_limit_y = if let Some(hip) = sample.hip_mid {
+        sample.kpts[sh].y + 0.35 * (hip.y - sample.kpts[sh].y).max(1e-3)
+    } else {
+        sample.kpts[sh].y + 0.105 * sample.body_height_px
+    };
+    let below_guard_zone = sample.kpts[wr].y > guard_limit_y;
+    let below_elbow = !is_valid_kpt(&sample.kpts[el]) || sample.kpts[wr].y > sample.kpts[el].y;
+    Some(if below_guard_zone && below_elbow {
+        sample.kpts[wr].y - guard_limit_y
+    } else {
+        0.0
+    })
+}
+
 fn non_attacking_guard_open(sample: &FighterSample, active_side: Option<ArmSide>) -> Option<bool> {
     let mut checked = false;
     let mut any_drop = false;
@@ -927,10 +966,9 @@ fn non_attacking_guard_open(sample: &FighterSample, active_side: Option<ArmSide>
         if active_side == Some(side) {
             continue;
         }
-        let (sh, _, wr) = side.joints();
-        if is_valid_kpt(&sample.kpts[sh]) && is_valid_kpt(&sample.kpts[wr]) {
+        if let Some(drop_px) = arm_guard_drop_px(sample, side) {
             checked = true;
-            if sample.kpts[wr].y > sample.kpts[sh].y {
+            if drop_px > 0.0 {
                 any_drop = true;
             }
         }
@@ -1251,8 +1289,8 @@ fn analyze_corner(
             });
         }
 
-        // Opposite-hand guard drop during punch (wrist.y > shoulder.y for > 120 ms).
-        let (opp_sh, _, opp_wr) = p.side.opposite().joints();
+        // Opposite-hand guard drop during punch (below guard zone and elbow for > 120 ms).
+        let opp_side = p.side.opposite();
         let mut run_start: Option<u64> = None;
         let mut run_end: u64 = 0;
         let mut max_drop: f32 = -1.0;
@@ -1280,8 +1318,7 @@ fn analyze_corner(
             .iter()
             .filter(|s| s.pts_ms >= p.start_ms && s.pts_ms <= p.end_ms)
         {
-            if is_valid_kpt(&s.kpts[opp_sh]) && is_valid_kpt(&s.kpts[opp_wr]) {
-                let drop = s.kpts[opp_wr].y - s.kpts[opp_sh].y;
+            if let Some(drop) = arm_guard_drop_px(s, opp_side) {
                 if drop > 0.0 {
                     if run_start.is_none() {
                         run_start = Some(s.pts_ms);
