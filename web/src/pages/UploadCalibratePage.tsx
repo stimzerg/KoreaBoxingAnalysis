@@ -23,6 +23,7 @@ import { JobProgressBar } from "../components/JobProgressBar";
 import { DATE_SOURCE_LABELS, formatBytes, formatDurationMs } from "../components/labels";
 import {
   getArtifactFriendlyLabel,
+  getEffectiveDefaultPoseModelId,
   getMissingEssentialArtifactIds,
   isPoseModelSelectable,
   normalizeSelectablePoseModelId,
@@ -42,6 +43,7 @@ import {
 } from "../types/api";
 
 export { POSE_MODEL_OPTIONS, POSE_MODEL_STORAGE_KEY };
+export const AUTO_ANALYZE_STORAGE_KEY = "kba_auto_analyze_on_upload";
 
 async function extractVideoFirstFrameUrl(file: File): Promise<string | null> {
   if (
@@ -295,6 +297,13 @@ export function UploadCalibratePage({
       return "";
     }
   });
+  const [autoAnalyzeOnUpload, setAutoAnalyzeOnUpload] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(AUTO_ANALYZE_STORAGE_KEY) === "1";
+    } catch {
+      return false;
+    }
+  });
 
   const svgRef = useRef<SVGSVGElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -351,6 +360,8 @@ export function UploadCalibratePage({
     };
   };
 
+  const runAnalyzeRef = useRef<(session: SessionRow) => Promise<void>>(async () => {});
+
   const handleNativePick = async () => {
     setError(null);
     setNotice(null);
@@ -378,9 +389,16 @@ export function UploadCalibratePage({
           });
           setRegisteredSession(session);
           setActiveJob(null);
-          setNotice(
-            `세션 등록 완료: ${session.red_display_name} vs ${session.blue_display_name} — '분석 시작'을 눌러 바로 분석하세요.`,
-          );
+          if (autoAnalyzeOnUpload) {
+            setNotice(
+              `세션 등록 완료: ${session.red_display_name} vs ${session.blue_display_name} — 자동 분석을 시작합니다…`,
+            );
+            await runAnalyzeRef.current(session);
+          } else {
+            setNotice(
+              `세션 등록 완료: ${session.red_display_name} vs ${session.blue_display_name} — '분석 시작'을 눌러 바로 분석하세요.`,
+            );
+          }
         } catch (regErr) {
           if (regErr instanceof ApiClientError) {
             setError(`자동 세션 등록 실패 (${regErr.code}): ${regErr.message}`);
@@ -398,7 +416,7 @@ export function UploadCalibratePage({
         (err.status === 501 || err.code === "NATIVE_DIALOG_UNSUPPORTED")
       ) {
         setNotice(
-          "Windows 환경에서만 네이티브 파일 선택창을 지원합니다. 아래 영상 파일 경로 입력 또는 드래그&드롭 업로드를 이용해 주세요.",
+          "Windows 환경에서만 네이티브 파일 선택창을 지원합니다. 영상 파일 선택 버튼 또는 드래그&드롭 업로드를 이용해 주세요.",
         );
       } else if (err instanceof ApiClientError) {
         setError(`파일 선택 실패 (${err.code}): ${err.message}`);
@@ -429,7 +447,6 @@ export function UploadCalibratePage({
       setRegisteredSession(session);
       setActiveJob(null);
       setPendingUploadFile(null);
-      setNotice(`업로드 완료: ${file.name}`);
       if (!activePreviewUrlRef.current) {
         void extractVideoFirstFrameUrl(file).then((previewUrl) => {
           if (
@@ -441,6 +458,12 @@ export function UploadCalibratePage({
             setFramePreviewUrl(previewUrl);
           }
         });
+      }
+      if (autoAnalyzeOnUpload) {
+        setNotice(`업로드 완료: ${file.name} — 자동 분석을 시작합니다…`);
+        await runAnalyzeRef.current(session);
+      } else {
+        setNotice(`업로드 완료: ${file.name}`);
       }
     } catch (err) {
       if (err instanceof ApiClientError) {
@@ -683,8 +706,7 @@ export function UploadCalibratePage({
     }
   };
 
-  const handleAnalyze = async () => {
-    if (!registeredSession) return;
+  const runAnalyzeForSession = async (session: SessionRow) => {
     let effectiveRt = runtimeStatus;
     if (!effectiveRt) {
       const fresh = await getRuntimeStatus().catch(() => null);
@@ -703,12 +725,18 @@ export function UploadCalibratePage({
     const missing = getMissingEssentialArtifactIds(effectiveRt, effectiveModelId);
     if (missing.length > 0) {
       await installEssentials(missing, {
-        thenAnalyzeSessionId: registeredSession.id,
+        thenAnalyzeSessionId: session.id,
         poseModelId: effectiveModelId,
       });
       return;
     }
-    await startAnalyzeNow(registeredSession.id, effectiveModelId);
+    await startAnalyzeNow(session.id, effectiveModelId);
+  };
+  runAnalyzeRef.current = runAnalyzeForSession;
+
+  const handleAnalyze = async () => {
+    if (!registeredSession) return;
+    await runAnalyzeForSession(registeredSession);
   };
 
   const handleSelectPreset = (presetId: string) => {
@@ -911,164 +939,141 @@ export function UploadCalibratePage({
     ? autoSetupTargets
     : missingEssentialIds;
 
+  const effectiveDefaultPoseId = getEffectiveDefaultPoseModelId(runtimeStatus);
+  const activePresetName = selectedPresetId
+    ? presets.find((p) => p.id === selectedPresetId)?.name ?? ""
+    : "";
+
   return (
     <div className="page-container">
-      <header className="page-header">
-        <div>
-          <h1 className="page-title">영상 업로드 & 링 설정</h1>
-          <p className="page-subtitle">
-            스파링 영상을 등록하고 링 바닥 4코너 및 홍·청 기둥 좌표를 보정한 뒤 분석을 시작합니다.
-          </p>
-        </div>
-      </header>
-
-      {notice ? <div className="notice-banner">{notice}</div> : null}
-      {error ? <div className="error-banner">{error}</div> : null}
-
-      {setupCardIds.length > 0 ? (
-        <section
-          className="panel-card"
-          aria-label="필수 분석 구성 자동 준비"
-          data-testid="auto-setup-card"
-          style={{ marginBottom: "1rem", borderColor: "var(--blue-border)" }}
-        >
-          <div className="settings-card-head">
-            <div>
-              <h2 className="panel-title" style={{ marginBottom: "0.2rem" }}>
-                필수 분석 구성 자동 준비
-              </h2>
-              <p className="muted-text" style={{ margin: 0 }}>
-                수동 설치가 필요 없습니다. 아래 버튼을 누르거나 곧바로 &lsquo;분석 시작&rsquo;을 누르면
-                누락된 구성을 SHA-256 검증과 함께 자동 다운로드·설치합니다.
-              </p>
-            </div>
-            <button
-              type="button"
-              className="btn btn-primary btn-sm"
-              data-testid="auto-setup-essentials-btn"
-              disabled={autoSetupBusy}
-              onClick={() => void installEssentials(missingEssentialIds)}
-            >
-              {autoSetupBusy ? "자동 설치 중…" : "필수 구성 원클릭 자동 설치"}
-            </button>
+      <div className="upload-simple-shell">
+        <header className="page-header" style={{ marginBottom: "0.25rem" }}>
+          <div>
+            <h1 className="page-title">영상 업로드 &amp; 분석</h1>
+            <p className="page-subtitle">
+              영상을 끌어다 놓거나 선택한 뒤 &lsquo;분석 시작&rsquo;만 누르면 바로 분석합니다.
+            </p>
           </div>
-          <div style={{ display: "grid", gap: "0.5rem", marginTop: "0.75rem" }}>
-            {setupCardIds.map((id) => {
-              const art = runtimeStatus?.artifacts.find((a) => a.id === id);
-              const jobId = autoSetupJobs[id] ?? art?.active_job_id ?? null;
-              return (
-                <div
-                  key={id}
-                  style={{
-                    padding: "0.55rem 0.75rem",
-                    borderRadius: "8px",
-                    background: "var(--bg-sunken)",
-                    border: "1px solid rgba(148, 163, 184, 0.18)",
-                  }}
-                >
-                  <div
-                    style={{
-                      display: "flex",
-                      justifyContent: "space-between",
-                      alignItems: "center",
-                      gap: "0.5rem",
-                      flexWrap: "wrap",
-                    }}
-                  >
-                    <span>
-                      <strong>{getArtifactFriendlyLabel(id)}</strong>{" "}
-                      <code className="muted-text">{id}</code>
-                    </span>
-                    <span className="muted-text">
-                      {art?.installed
-                        ? "설치 완료"
-                        : art && art.size_bytes > 0
-                          ? formatBytes(art.size_bytes)
-                          : "대기 중"}
-                    </span>
-                  </div>
-                  {jobId ? (
-                    <div style={{ marginTop: "0.4rem" }}>
-                      <JobProgressBar
-                        jobId={jobId}
-                        allowCancel={false}
-                        variant="download"
-                      />
-                    </div>
-                  ) : null}
-                </div>
-              );
-            })}
-          </div>
-        </section>
-      ) : runtimeStatus ? (
-        <section
-          className="panel-card"
-          data-testid="upload-ready-strip"
-          aria-label="분석 준비 완료 상태"
-          style={{ marginBottom: "1rem", padding: "0.75rem 1rem" }}
-        >
-          <div className="settings-card-head">
-            <div style={{ display: "flex", alignItems: "center", gap: "0.65rem", flexWrap: "wrap" }}>
-              <span className="mission-pill pill-achieved">분석 준비 완료</span>
-              <span className="muted-text">
-                포즈 모델:{" "}
-                <strong>
-                  {selectedPoseModelId || "자동 선택 (yolo11n-pose)"}
-                </strong>
-                {aiStatusLabel ? (
-                  <>
-                    {" · "}AI 코치: <strong>{aiStatusLabel}</strong>
-                  </>
-                ) : null}
-              </span>
-            </div>
-            {onNavigateSettings ? (
+        </header>
+
+        {notice ? <div className="notice-banner">{notice}</div> : null}
+        {error ? <div className="error-banner">{error}</div> : null}
+
+        {setupCardIds.length > 0 ? (
+          <section
+            className="panel-card"
+            aria-label="필수 분석 구성 자동 준비"
+            data-testid="auto-setup-card"
+            style={{ borderColor: "var(--blue-border)" }}
+          >
+            <div className="settings-card-head">
+              <div>
+                <h2 className="panel-title" style={{ marginBottom: "0.2rem" }}>
+                  필수 분석 구성 자동 준비
+                </h2>
+                <p className="muted-text" style={{ margin: 0 }}>
+                  수동 설치가 필요 없습니다. 아래 버튼을 누르거나 곧바로 &lsquo;분석 시작&rsquo;을 누르면
+                  누락된 구성을 SHA-256 검증과 함께 자동 다운로드·설치합니다.
+                </p>
+              </div>
               <button
                 type="button"
-                className="btn btn-ghost btn-sm"
-                onClick={onNavigateSettings}
+                className="btn btn-primary btn-sm"
+                data-testid="auto-setup-essentials-btn"
+                disabled={autoSetupBusy}
+                onClick={() => void installEssentials(missingEssentialIds)}
               >
-                설정 변경
+                {autoSetupBusy ? "자동 설치 중…" : "필수 구성 원클릭 자동 설치"}
               </button>
-            ) : null}
-          </div>
-        </section>
-      ) : null}
+            </div>
+            <div style={{ display: "grid", gap: "0.5rem", marginTop: "0.75rem" }}>
+              {setupCardIds.map((id) => {
+                const art = runtimeStatus?.artifacts.find((a) => a.id === id);
+                const jobId = autoSetupJobs[id] ?? art?.active_job_id ?? null;
+                return (
+                  <div
+                    key={id}
+                    style={{
+                      padding: "0.55rem 0.75rem",
+                      borderRadius: "8px",
+                      background: "var(--bg-sunken)",
+                      border: "1px solid var(--border)",
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        gap: "0.5rem",
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <span>
+                        <strong>{getArtifactFriendlyLabel(id)}</strong>{" "}
+                        <code className="muted-text">{id}</code>
+                      </span>
+                      <span className="muted-text">
+                        {art?.installed
+                          ? "설치 완료"
+                          : art && art.size_bytes > 0
+                            ? formatBytes(art.size_bytes)
+                            : "대기 중"}
+                      </span>
+                    </div>
+                    {jobId ? (
+                      <div style={{ marginTop: "0.4rem" }}>
+                        <JobProgressBar
+                          jobId={jobId}
+                          allowCancel={false}
+                          variant="download"
+                        />
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        ) : runtimeStatus ? (
+          <section
+            className="panel-card"
+            data-testid="upload-ready-strip"
+            aria-label="분석 준비 완료 상태"
+            style={{ padding: "0.75rem 1rem" }}
+          >
+            <div className="settings-card-head">
+              <div style={{ display: "flex", alignItems: "center", gap: "0.65rem", flexWrap: "wrap" }}>
+                <span className="mission-pill pill-achieved">분석 준비 완료</span>
+                <span className="muted-text">
+                  포즈 모델:{" "}
+                  <strong>
+                    {selectedPoseModelId || `자동 선택 (${effectiveDefaultPoseId})`}
+                  </strong>
+                  {aiStatusLabel ? (
+                    <>
+                      {" · "}AI 코치: <strong>{aiStatusLabel}</strong>
+                    </>
+                  ) : null}
+                </span>
+              </div>
+              {onNavigateSettings ? (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={onNavigateSettings}
+                >
+                  설정 변경
+                </button>
+              ) : null}
+            </div>
+          </section>
+        ) : null}
 
-      <div className="upload-layout">
-        <section className="panel-card" aria-label="영상 등록">
-          <h2 className="panel-title">1. 영상 등록 및 선수 정보</h2>
-
-          <div className="form-row-inline">
-            <button
-              type="button"
-              className="btn btn-secondary"
-              onClick={handleNativePick}
-              disabled={busy}
-            >
-              네이티브 파일 선택
-            </button>
-            <button
-              type="button"
-              className="btn btn-ghost"
-              onClick={() => fileInputRef.current?.click()}
-              disabled={busy}
-            >
-              브라우저에서 파일 선택
-            </button>
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="video/*"
-              className="sr-only"
-              onChange={handleFileInputChange}
-            />
-          </div>
-
+        <section className="panel-card upload-hero-card" aria-label="영상 업로드 및 분석">
           <div
             data-testid="upload-dropzone"
-            className={`dropzone ${isDragOver ? "is-dragover" : ""}`}
+            className={`dropzone upload-dropzone-hero ${isDragOver ? "is-dragover" : ""}`}
             onDragOver={(e) => {
               e.preventDefault();
               setIsDragOver(true);
@@ -1085,13 +1090,80 @@ export function UploadCalibratePage({
               }
             }}
           >
-            <strong>여기에 영상 파일을 드래그&드롭하거나 클릭하여 업로드</strong>
-            <span className="muted-text">MP4, MOV, MKV, AVI, WebM 지원</span>
+            <span className="upload-hero-icon" aria-hidden="true">
+              <svg
+                width="26"
+                height="26"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="17 8 12 3 7 8" />
+                <line x1="12" y1="3" x2="12" y2="15" />
+              </svg>
+            </span>
+            <strong>스파링 영상을 여기에 끌어다 놓거나 클릭하세요</strong>
+            <span className="muted-text">
+              MP4, MOV, MKV, AVI, WebM · 링 보정·선수 입력 없이 바로 분석 가능
+            </span>
             {calibrationDirty ? (
               <span className="dropzone-hint">
                 수정된 링 좌표가 아직 저장되지 않았습니다. 업로드 시 프리셋 저장 확인 안내가 표시됩니다.
               </span>
             ) : null}
+          </div>
+
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="video/*"
+            className="sr-only"
+            onChange={handleFileInputChange}
+          />
+
+          <div className="upload-hero-actions">
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={busy}
+            >
+              영상 파일 선택
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={handleNativePick}
+              disabled={busy}
+              title="Windows에서 대용량 원본 복사 없이 바로 열기"
+            >
+              네이티브 파일 선택
+            </button>
+            <label className="upload-auto-toggle">
+              <input
+                type="checkbox"
+                data-testid="auto-analyze-toggle"
+                checked={autoAnalyzeOnUpload}
+                onChange={(e) => {
+                  const next = e.target.checked;
+                  setAutoAnalyzeOnUpload(next);
+                  try {
+                    if (next) {
+                      window.localStorage.setItem(AUTO_ANALYZE_STORAGE_KEY, "1");
+                    } else {
+                      window.localStorage.removeItem(AUTO_ANALYZE_STORAGE_KEY);
+                    }
+                  } catch {
+                    // Ignore storage failures
+                  }
+                }}
+              />
+              <span>파일 선택 시 바로 분석 시작</span>
+            </label>
           </div>
 
           {pendingUploadFile ? (
@@ -1146,18 +1218,138 @@ export function UploadCalibratePage({
             </div>
           ) : null}
 
-          <div className="field-grid">
-            <div className="field-group field-full">
-              <label htmlFor="video-path-input">영상 파일 경로</label>
-              <input
-                id="video-path-input"
-                type="text"
-                value={videoPath}
-                onChange={(e) => setVideoPath(e.target.value)}
-                placeholder="예: D:\Sparring\2026-12-28_sparring.mp4"
-              />
-            </div>
+          {registeredSession ? (
+            <div className="registered-card registered-card-hero" aria-label="등록된 세션 정보">
+              <div className="registered-header">
+                <div className="registered-matchup">
+                  <span className="corner-pill pill-red">
+                    {registeredSession.red_display_name}
+                  </span>
+                  <span className="muted-text">vs</span>
+                  <span className="corner-pill pill-blue">
+                    {registeredSession.blue_display_name}
+                  </span>
+                </div>
+                <span className="status-badge status-registered">
+                  {DATE_SOURCE_LABELS[registeredSession.date_source]}
+                </span>
+              </div>
 
+              <dl className="meta-dl">
+                <div>
+                  <dt>촬영일</dt>
+                  <dd>{registeredSession.recorded_date}</dd>
+                </div>
+                <div>
+                  <dt>길이</dt>
+                  <dd>{formatDurationMs(registeredSession.duration_ms)}</dd>
+                </div>
+                <div>
+                  <dt>해상도</dt>
+                  <dd>
+                    {registeredSession.width > 0 && registeredSession.height > 0
+                      ? `${registeredSession.width}×${registeredSession.height}`
+                      : "자동 감지 대기"}
+                  </dd>
+                </div>
+              </dl>
+
+              <div className="pose-model-box">
+                <div className="field-group">
+                  <label htmlFor="pose-model-select">포즈 추정 모델</label>
+                  <select
+                    id="pose-model-select"
+                    value={selectedPoseModelId}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      setSelectedPoseModelId(next);
+                      try {
+                        if (next) {
+                          window.localStorage.setItem(POSE_MODEL_STORAGE_KEY, next);
+                        } else {
+                          window.localStorage.removeItem(POSE_MODEL_STORAGE_KEY);
+                        }
+                      } catch {
+                        // Ignore storage failures
+                      }
+                    }}
+                  >
+                    {POSE_MODEL_OPTIONS.map((opt) => {
+                      const selectable = isPoseModelSelectable(runtimeStatus, opt.id);
+                      const installed = opt.id
+                        ? Boolean(
+                            runtimeStatus?.artifacts.some(
+                              (a) => a.id === opt.id && a.installed,
+                            ),
+                          )
+                        : false;
+                      return (
+                        <option
+                          key={opt.id || "default"}
+                          value={opt.id}
+                          disabled={!selectable}
+                        >
+                          {opt.label}
+                          {installed ? " (설치됨)" : !selectable ? " (수동 배치 필요)" : ""}
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+                {selectedPoseModelId === "rtmpose-m" ? (
+                  <p className="pose-model-hint">
+                    동반 사람 검출 모델(<code>yolox-s-person.onnx</code> 또는{" "}
+                    <code>rtmdet-m-person.onnx</code>)이 함께 사용되며, 미설치 시 분석 시작과 함께 자동 설치됩니다.
+                  </p>
+                ) : null}
+              </div>
+
+              <div className="registered-actions">
+                <button
+                  type="button"
+                  className="btn btn-primary btn-lg"
+                  onClick={handleAnalyze}
+                  disabled={busy || autoSetupBusy}
+                >
+                  {autoSetupBusy ? "필수 구성 설치 후 자동 분석…" : "분석 시작"}
+                </button>
+                {onOpenSession ? (
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => onOpenSession(registeredSession.id)}
+                  >
+                    세션 화면 이동
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={busy || autoSetupBusy}
+                >
+                  다른 영상 선택
+                </button>
+              </div>
+            </div>
+          ) : null}
+
+          {activeJob && registeredSession ? (
+            <JobProgressBar
+              jobId={activeJob.jobId}
+              sessionId={registeredSession.id}
+              initialStage={activeJob.stage}
+              onOpenSession={onOpenSession}
+            />
+          ) : null}
+        </section>
+
+        <details
+          className="optional-details upload-drawer"
+          data-testid="upload-options-drawer"
+        >
+          <summary>선택 설정 · 선수 이름 · 촬영일 · 경로 직접 입력</summary>
+          <div className="field-grid">
             <div className="field-group">
               <label htmlFor="red-name-input" className="label-red">
                 홍코너 이름
@@ -1209,491 +1401,393 @@ export function UploadCalibratePage({
                 <option value="Blue">청코너 중심</option>
               </select>
             </div>
-          </div>
 
-          <details className="optional-details">
-            <summary>선택: 선수 프로필 ID 연결 (미션 자동 채점용)</summary>
-            <div className="field-grid">
-              <div className="field-group">
-                <label htmlFor="red-profile-input">홍코너 프로필 ID</label>
-                <input
-                  id="red-profile-input"
-                  type="text"
-                  value={redProfileId}
-                  onChange={(e) => setRedProfileId(e.target.value)}
-                  placeholder="선택 입력"
-                />
-              </div>
-              <div className="field-group">
-                <label htmlFor="blue-profile-input">청코너 프로필 ID</label>
-                <input
-                  id="blue-profile-input"
-                  type="text"
-                  value={blueProfileId}
-                  onChange={(e) => setBlueProfileId(e.target.value)}
-                  placeholder="선택 입력"
-                />
-              </div>
+            <div className="field-group">
+              <label htmlFor="red-profile-input">홍코너 프로필 ID</label>
+              <input
+                id="red-profile-input"
+                type="text"
+                value={redProfileId}
+                onChange={(e) => setRedProfileId(e.target.value)}
+                placeholder="선택 입력 (미션 자동 채점용)"
+              />
             </div>
-          </details>
+
+            <div className="field-group">
+              <label htmlFor="blue-profile-input">청코너 프로필 ID</label>
+              <input
+                id="blue-profile-input"
+                type="text"
+                value={blueProfileId}
+                onChange={(e) => setBlueProfileId(e.target.value)}
+                placeholder="선택 입력 (미션 자동 채점용)"
+              />
+            </div>
+
+            <div className="field-group field-full">
+              <label htmlFor="video-path-input">영상 파일 경로</label>
+              <input
+                id="video-path-input"
+                type="text"
+                value={videoPath}
+                onChange={(e) => setVideoPath(e.target.value)}
+                placeholder="예: D:\Sparring\2026-12-28_sparring.mp4"
+              />
+            </div>
+          </div>
 
           <div className="panel-footer-actions">
             <button
               type="button"
-              className="btn btn-primary"
+              className="btn btn-secondary btn-sm"
               onClick={handleRegisterPath}
               disabled={busy}
             >
               경로로 세션 등록
             </button>
           </div>
+        </details>
 
-          {registeredSession ? (
-            <div className="registered-card" aria-label="등록된 세션 정보">
-              <div className="registered-header">
-                <strong>등록된 세션</strong>
-                <span className="status-badge status-registered">
-                  {DATE_SOURCE_LABELS[registeredSession.date_source]}
-                </span>
-              </div>
-              <div className="registered-matchup">
-                <span className="corner-pill pill-red">
-                  {registeredSession.red_display_name}
-                </span>
-                <span className="muted-text">vs</span>
-                <span className="corner-pill pill-blue">
-                  {registeredSession.blue_display_name}
-                </span>
-              </div>
-              <dl className="meta-dl">
-                <div>
-                  <dt>촬영일</dt>
-                  <dd>{registeredSession.recorded_date}</dd>
-                </div>
-                <div>
-                  <dt>길이</dt>
-                  <dd>{formatDurationMs(registeredSession.duration_ms)}</dd>
-                </div>
-                <div>
-                  <dt>해상도</dt>
-                  <dd>
-                    {registeredSession.width > 0 && registeredSession.height > 0
-                      ? `${registeredSession.width}×${registeredSession.height}`
-                      : "자동 감지 대기"}
-                  </dd>
-                </div>
-              </dl>
-              <div className="pose-model-box">
-                <div className="field-group">
-                  <label htmlFor="pose-model-select">포즈 추정 모델</label>
-                  <select
-                    id="pose-model-select"
-                    value={selectedPoseModelId}
-                    onChange={(e) => {
-                      const next = e.target.value;
-                      setSelectedPoseModelId(next);
-                      try {
-                        if (next) {
-                          window.localStorage.setItem(POSE_MODEL_STORAGE_KEY, next);
-                        } else {
-                          window.localStorage.removeItem(POSE_MODEL_STORAGE_KEY);
-                        }
-                      } catch {
-                        // Ignore storage failures
-                      }
-                    }}
-                  >
-                    {POSE_MODEL_OPTIONS.map((opt) => {
-                      const selectable = isPoseModelSelectable(runtimeStatus, opt.id);
-                      const installed = opt.id
-                        ? Boolean(
-                            runtimeStatus?.artifacts.some(
-                              (a) => a.id === opt.id && a.installed,
-                            ),
-                          )
-                        : false;
-                      return (
-                        <option
-                          key={opt.id || "default"}
-                          value={opt.id}
-                          disabled={!selectable}
-                        >
-                          {opt.label}
-                          {installed ? " (설치됨)" : !selectable ? " (수동 배치 필요)" : ""}
-                        </option>
-                      );
-                    })}
-                  </select>
-                </div>
-                {selectedPoseModelId === "rtmpose-m" ? (
-                  <p className="pose-model-hint">
-                    Apache-2.0 상업용 포즈 파이프라인: <code>models/pose/rtmdet-m-person.onnx</code>{" "}
-                    (또는 <code>yolox-s-person.onnx</code> · 원클릭 자동 설치 지원) 동반 사람 검출 모델이 필요합니다.
-                  </p>
-                ) : null}
-              </div>
-              <div className="registered-actions">
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={handleAnalyze}
-                  disabled={busy || autoSetupBusy}
+        <details
+          className="optional-details upload-drawer"
+          data-testid="ring-calibration-drawer"
+        >
+          <summary>
+            선택 설정 · 링 4코너 보정 &amp; 프리셋
+            {activePresetName
+              ? ` (적용: ${activePresetName})`
+              : presets.length > 0
+                ? ` (프리셋 ${presets.length}개)`
+                : ""}
+          </summary>
+
+          <div aria-label="링 캘리브레이션">
+            <div className="preset-bar">
+              <div className="field-group">
+                <label htmlFor="preset-select">링 프리셋 불러오기</label>
+                <select
+                  id="preset-select"
+                  value={selectedPresetId}
+                  onChange={(e) => handleSelectPreset(e.target.value)}
                 >
-                  {autoSetupBusy ? "필수 구성 설치 후 자동 분석…" : "분석 시작"}
-                </button>
-                {onOpenSession ? (
-                  <button
-                    type="button"
-                    className="btn btn-secondary"
-                    onClick={() => onOpenSession(registeredSession.id)}
-                  >
-                    세션 화면 이동
-                  </button>
-                ) : null}
+                  <option value="">프리셋 선택…</option>
+                  {presets.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="field-group">
+                <label htmlFor="preset-name-input">프리셋 이름</label>
+                <input
+                  id="preset-name-input"
+                  type="text"
+                  value={presetName}
+                  onChange={(e) => setPresetName(e.target.value)}
+                  placeholder="예: A관 중앙링"
+                />
               </div>
             </div>
-          ) : null}
 
-          {activeJob && registeredSession ? (
-            <JobProgressBar
-              jobId={activeJob.jobId}
-              sessionId={registeredSession.id}
-              initialStage={activeJob.stage}
-              onOpenSession={onOpenSession}
-            />
-          ) : null}
-        </section>
-
-        <section className="panel-card" aria-label="링 캘리브레이션">
-          <h2 className="panel-title">2. 링 바닥 4코너 & 홍·청 기둥 보정</h2>
-
-          <div className="preset-bar">
-            <div className="field-group">
-              <label htmlFor="preset-select">링 프리셋 불러오기</label>
-              <select
-                id="preset-select"
-                value={selectedPresetId}
-                onChange={(e) => handleSelectPreset(e.target.value)}
+            <div className="form-row-inline">
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={handleSaveNewPreset}
+                disabled={busy}
               >
-                <option value="">프리셋 선택…</option>
-                {presets.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name}
-                  </option>
-                ))}
-              </select>
+                새 프리셋 저장
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={handleUpdatePreset}
+                disabled={busy || !selectedPresetId}
+              >
+                선택 프리셋 업데이트
+              </button>
+              <label className="btn btn-ghost btn-sm file-btn-label">
+                대표 프레임 이미지 불러오기
+                <input
+                  type="file"
+                  accept="image/*"
+                  className="sr-only"
+                  onChange={handleFrameImageChange}
+                />
+              </label>
             </div>
-            <div className="field-group">
-              <label htmlFor="preset-name-input">프리셋 이름</label>
-              <input
-                id="preset-name-input"
-                type="text"
-                value={presetName}
-                onChange={(e) => setPresetName(e.target.value)}
-                placeholder="예: A관 중앙링"
-              />
+
+            <div className="tool-toggle-bar" role="group" aria-label="캘리브레이션 도구">
+              <button
+                type="button"
+                className={`tool-btn ${toolMode === "drag" ? "is-active" : ""}`}
+                onClick={() => setToolMode("drag")}
+              >
+                꼭짓점 드래그
+              </button>
+              <button
+                type="button"
+                className={`tool-btn ${toolMode === "sequentialCorners" ? "is-active" : ""}`}
+                onClick={() => {
+                  setNextCornerIdx(0);
+                  setToolMode("sequentialCorners");
+                }}
+              >
+                4코너 순차 클릭
+              </button>
+              <button
+                type="button"
+                className={`tool-btn tool-red ${toolMode === "redPost" ? "is-active" : ""}`}
+                onClick={() => setToolMode("redPost")}
+              >
+                홍 기둥 지정
+              </button>
+              <button
+                type="button"
+                className={`tool-btn tool-blue ${toolMode === "bluePost" ? "is-active" : ""}`}
+                onClick={() => setToolMode("bluePost")}
+              >
+                청 기둥 지정
+              </button>
             </div>
-          </div>
 
-          <div className="form-row-inline">
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              onClick={handleSaveNewPreset}
-              disabled={busy}
-            >
-              새 프리셋 저장
-            </button>
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              onClick={handleUpdatePreset}
-              disabled={busy || !selectedPresetId}
-            >
-              선택 프리셋 업데이트
-            </button>
-            <label className="btn btn-ghost btn-sm file-btn-label">
-              대표 프레임 이미지 불러오기
-              <input
-                type="file"
-                accept="image/*"
-                className="sr-only"
-                onChange={handleFrameImageChange}
-              />
-            </label>
-          </div>
+            <p className="field-hint">
+              {toolMode === "redPost"
+                ? "화면 위 홍코너 기둥 위치를 클릭하세요."
+                : toolMode === "bluePost"
+                  ? "화면 위 청코너 기둥 위치를 클릭하세요."
+                  : toolMode === "sequentialCorners"
+                    ? `순서대로 링 바닥 코너를 클릭하세요 (다음: ${CORNER_LABELS[nextCornerIdx]}).`
+                    : "4개의 꼭짓점을 드래그하여 원근 보정 영역을 미세 조정하세요."}
+            </p>
 
-          <div className="tool-toggle-bar" role="group" aria-label="캘리브레이션 도구">
-            <button
-              type="button"
-              className={`tool-btn ${toolMode === "drag" ? "is-active" : ""}`}
-              onClick={() => setToolMode("drag")}
-            >
-              꼭짓점 드래그
-            </button>
-            <button
-              type="button"
-              className={`tool-btn ${toolMode === "sequentialCorners" ? "is-active" : ""}`}
-              onClick={() => {
-                setNextCornerIdx(0);
-                setToolMode("sequentialCorners");
-              }}
-            >
-              4코너 순차 클릭
-            </button>
-            <button
-              type="button"
-              className={`tool-btn tool-red ${toolMode === "redPost" ? "is-active" : ""}`}
-              onClick={() => setToolMode("redPost")}
-            >
-              홍 기둥 지정
-            </button>
-            <button
-              type="button"
-              className={`tool-btn tool-blue ${toolMode === "bluePost" ? "is-active" : ""}`}
-              onClick={() => setToolMode("bluePost")}
-            >
-              청 기둥 지정
-            </button>
-          </div>
+            <div className="calibration-stage">
+              <svg
+                ref={svgRef}
+                data-testid="ring-calibration-svg"
+                className={`calibration-svg mode-${toolMode}`}
+                viewBox={`0 0 ${svgW} ${svgH}`}
+                preserveAspectRatio="xMidYMid meet"
+                style={{
+                  aspectRatio: `${svgW} / ${svgH}`,
+                  width: "100%",
+                  maxWidth: `${Math.round((520 * svgW) / svgH)}px`,
+                }}
+                onPointerMove={handleSvgPointerMove}
+                onPointerUp={handleSvgPointerUp}
+                onPointerLeave={handleSvgPointerUp}
+                onClick={handleSvgClick}
+                aria-label="링 4코너 캘리브레이션 캔버스"
+              >
+                {framePreviewUrl ? (
+                  <image
+                    href={framePreviewUrl}
+                    x="0"
+                    y="0"
+                    width={svgW}
+                    height={svgH}
+                    preserveAspectRatio="none"
+                    onLoad={handleSvgImageLoad}
+                  />
+                ) : (
+                  <g className="ring-backdrop">
+                    <rect x="0" y="0" width={svgW} height={svgH} fill="#0e1524" />
+                    {[1, 2, 3, 4, 5].map((i) => (
+                      <line
+                        key={`h-${i}`}
+                        x1="0"
+                        y1={(svgH / 6) * i}
+                        x2={svgW}
+                        y2={(svgH / 6) * i}
+                        stroke="#1f2c44"
+                        strokeWidth={unitScale}
+                        strokeDasharray={`${6 * unitScale} ${6 * unitScale}`}
+                      />
+                    ))}
+                    {[1, 2, 3, 4, 5, 6, 7, 8, 9].map((i) => (
+                      <line
+                        key={`v-${i}`}
+                        x1={(svgW / 10) * i}
+                        y1="0"
+                        x2={(svgW / 10) * i}
+                        y2={svgH}
+                        stroke="#1f2c44"
+                        strokeWidth={unitScale}
+                        strokeDasharray={`${6 * unitScale} ${6 * unitScale}`}
+                      />
+                    ))}
+                    <text
+                      x={svgW / 2}
+                      y={svgH / 2}
+                      textAnchor="middle"
+                      fill="#64748b"
+                      fontSize={18 * unitScale}
+                    >
+                      링 바닥 4코너 가이드 (대표 프레임을 불러오거나 좌표를 직접 보정)
+                    </text>
+                  </g>
+                )}
 
-          <p className="field-hint">
-            {toolMode === "redPost"
-              ? "화면 위 홍코너 기둥 위치를 클릭하세요."
-              : toolMode === "bluePost"
-                ? "화면 위 청코너 기둥 위치를 클릭하세요."
-                : toolMode === "sequentialCorners"
-                  ? `순서대로 링 바닥 코너를 클릭하세요 (다음: ${CORNER_LABELS[nextCornerIdx]}).`
-                  : "4개의 꼭짓점을 드래그하여 원근 보정 영역을 미세 조정하세요."}
-          </p>
-
-          <div className="calibration-stage">
-            <svg
-              ref={svgRef}
-              data-testid="ring-calibration-svg"
-              className={`calibration-svg mode-${toolMode}`}
-              viewBox={`0 0 ${svgW} ${svgH}`}
-              preserveAspectRatio="xMidYMid meet"
-              style={{
-                aspectRatio: `${svgW} / ${svgH}`,
-                width: "100%",
-                maxWidth: `${Math.round((520 * svgW) / svgH)}px`,
-              }}
-              onPointerMove={handleSvgPointerMove}
-              onPointerUp={handleSvgPointerUp}
-              onPointerLeave={handleSvgPointerUp}
-              onClick={handleSvgClick}
-              aria-label="링 4코너 캘리브레이션 캔버스"
-            >
-              {framePreviewUrl ? (
-                <image
-                  href={framePreviewUrl}
-                  x="0"
-                  y="0"
-                  width={svgW}
-                  height={svgH}
-                  preserveAspectRatio="none"
-                  onLoad={handleSvgImageLoad}
+                <polygon
+                  points={polygonPoints}
+                  fill="rgba(59, 130, 246, 0.14)"
+                  stroke="#f8fafc"
+                  strokeWidth={2.5 * unitScale}
+                  strokeDasharray={`${8 * unitScale} ${5 * unitScale}`}
                 />
-              ) : (
-                <g className="ring-backdrop">
-                  <rect x="0" y="0" width={svgW} height={svgH} fill="#0e1524" />
-                  {[1, 2, 3, 4, 5].map((i) => (
-                    <line
-                      key={`h-${i}`}
-                      x1="0"
-                      y1={(svgH / 6) * i}
-                      x2={svgW}
-                      y2={(svgH / 6) * i}
-                      stroke="#1f2c44"
-                      strokeWidth={unitScale}
-                      strokeDasharray={`${6 * unitScale} ${6 * unitScale}`}
-                    />
-                  ))}
-                  {[1, 2, 3, 4, 5, 6, 7, 8, 9].map((i) => (
-                    <line
-                      key={`v-${i}`}
-                      x1={(svgW / 10) * i}
-                      y1="0"
-                      x2={(svgW / 10) * i}
-                      y2={svgH}
-                      stroke="#1f2c44"
-                      strokeWidth={unitScale}
-                      strokeDasharray={`${6 * unitScale} ${6 * unitScale}`}
-                    />
-                  ))}
-                  <text
-                    x={svgW / 2}
-                    y={svgH / 2}
-                    textAnchor="middle"
-                    fill="#64748b"
-                    fontSize={18 * unitScale}
-                  >
-                    링 바닥 4코너 가이드 (대표 프레임을 불러오거나 좌표를 직접 보정)
-                  </text>
-                </g>
-              )}
 
-              <polygon
-                points={polygonPoints}
-                fill="rgba(59, 130, 246, 0.14)"
-                stroke="#f8fafc"
-                strokeWidth={2.5 * unitScale}
-                strokeDasharray={`${8 * unitScale} ${5 * unitScale}`}
-              />
-
-              {/* Red & Blue corner post markers */}
-              <g data-testid="red-post-marker" className="post-marker">
-                <circle
-                  cx={calibration.red_post.x * svgW}
-                  cy={calibration.red_post.y * svgH}
-                  r={14 * unitScale}
-                  fill="rgba(239, 68, 68, 0.35)"
-                  stroke="#ef4444"
-                  strokeWidth={3 * unitScale}
-                />
-                <text
-                  x={calibration.red_post.x * svgW}
-                  y={calibration.red_post.y * svgH + 5 * unitScale}
-                  textAnchor="middle"
-                  fill="#ffffff"
-                  fontSize={11 * unitScale}
-                  fontWeight="700"
-                >
-                  홍
-                </text>
-              </g>
-
-              <g data-testid="blue-post-marker" className="post-marker">
-                <circle
-                  cx={calibration.blue_post.x * svgW}
-                  cy={calibration.blue_post.y * svgH}
-                  r={14 * unitScale}
-                  fill="rgba(59, 130, 246, 0.35)"
-                  stroke="#3b82f6"
-                  strokeWidth={3 * unitScale}
-                />
-                <text
-                  x={calibration.blue_post.x * svgW}
-                  y={calibration.blue_post.y * svgH + 5 * unitScale}
-                  textAnchor="middle"
-                  fill="#ffffff"
-                  fontSize={11 * unitScale}
-                  fontWeight="700"
-                >
-                  청
-                </text>
-              </g>
-
-              {/* Draggable 4 corner vertices */}
-              {calibration.corners.map((pt, idx) => (
-                <g key={idx}>
+                <g data-testid="red-post-marker" className="post-marker">
                   <circle
-                    data-testid={`corner-handle-${idx}`}
-                    cx={pt.x * svgW}
-                    cy={pt.y * svgH}
-                    r={11 * unitScale}
-                    fill={draggingIdx === idx ? "#f59e0b" : "#f8fafc"}
-                    stroke="#0f172a"
-                    strokeWidth={2.5 * unitScale}
-                    className="corner-handle"
-                    onPointerDown={(e) => handleCornerPointerDown(idx, e)}
+                    cx={calibration.red_post.x * svgW}
+                    cy={calibration.red_post.y * svgH}
+                    r={14 * unitScale}
+                    fill="rgba(239, 68, 68, 0.35)"
+                    stroke="#ef4444"
+                    strokeWidth={3 * unitScale}
                   />
                   <text
-                    x={pt.x * svgW}
-                    y={pt.y * svgH - 16 * unitScale}
+                    x={calibration.red_post.x * svgW}
+                    y={calibration.red_post.y * svgH + 5 * unitScale}
                     textAnchor="middle"
-                    fill="#e2e8f0"
-                    fontSize={12 * unitScale}
-                    fontWeight="600"
-                    className="handle-label"
+                    fill="#ffffff"
+                    fontSize={11 * unitScale}
+                    fontWeight="700"
                   >
-                    {idx + 1}
+                    홍
                   </text>
                 </g>
-              ))}
-            </svg>
-          </div>
 
-          <div className="coords-summary">
-            <div className="dims-row">
-              <div className="field-group">
-                <label htmlFor="ring-width-input">링 가로 (m)</label>
-                <input
-                  id="ring-width-input"
-                  type="number"
-                  step="0.1"
-                  min={MIN_RING_DIM_M}
-                  max={MAX_RING_DIM_M}
-                  value={widthInput}
-                  onChange={(e) => {
-                    const raw = e.target.value;
-                    setWidthInput(raw);
-                    setCalibrationDirty(true);
-                    const check = validateRingDimensions(raw, heightInput);
-                    if (check.ok) {
-                      setDimError(null);
-                      setCalibration((prev) => ({ ...prev, width_m: check.width_m }));
-                    } else {
-                      setDimError(check.error);
-                    }
-                  }}
-                />
-              </div>
-              <div className="field-group">
-                <label htmlFor="ring-height-input">링 세로 (m)</label>
-                <input
-                  id="ring-height-input"
-                  type="number"
-                  step="0.1"
-                  min={MIN_RING_DIM_M}
-                  max={MAX_RING_DIM_M}
-                  value={heightInput}
-                  onChange={(e) => {
-                    const raw = e.target.value;
-                    setHeightInput(raw);
-                    setCalibrationDirty(true);
-                    const check = validateRingDimensions(widthInput, raw);
-                    if (check.ok) {
-                      setDimError(null);
-                      setCalibration((prev) => ({ ...prev, height_m: check.height_m }));
-                    } else {
-                      setDimError(check.error);
-                    }
-                  }}
-                />
-              </div>
+                <g data-testid="blue-post-marker" className="post-marker">
+                  <circle
+                    cx={calibration.blue_post.x * svgW}
+                    cy={calibration.blue_post.y * svgH}
+                    r={14 * unitScale}
+                    fill="rgba(59, 130, 246, 0.35)"
+                    stroke="#3b82f6"
+                    strokeWidth={3 * unitScale}
+                  />
+                  <text
+                    x={calibration.blue_post.x * svgW}
+                    y={calibration.blue_post.y * svgH + 5 * unitScale}
+                    textAnchor="middle"
+                    fill="#ffffff"
+                    fontSize={11 * unitScale}
+                    fontWeight="700"
+                  >
+                    청
+                  </text>
+                </g>
+
+                {calibration.corners.map((pt, idx) => (
+                  <g key={idx}>
+                    <circle
+                      data-testid={`corner-handle-${idx}`}
+                      cx={pt.x * svgW}
+                      cy={pt.y * svgH}
+                      r={11 * unitScale}
+                      fill={draggingIdx === idx ? "#f59e0b" : "#f8fafc"}
+                      stroke="#0f172a"
+                      strokeWidth={2.5 * unitScale}
+                      className="corner-handle"
+                      onPointerDown={(e) => handleCornerPointerDown(idx, e)}
+                    />
+                    <text
+                      x={pt.x * svgW}
+                      y={pt.y * svgH - 16 * unitScale}
+                      textAnchor="middle"
+                      fill="#e2e8f0"
+                      fontSize={12 * unitScale}
+                      fontWeight="600"
+                      className="handle-label"
+                    >
+                      {idx + 1}
+                    </text>
+                  </g>
+                ))}
+              </svg>
             </div>
-            {dimError ? (
-              <p className="inline-error" role="alert">
-                {dimError}
-              </p>
-            ) : null}
 
-            <div className="coords-grid">
-              {calibration.corners.map((c, idx) => (
-                <div key={idx} className="coord-chip">
-                  <span>{CORNER_LABELS[idx]}</span>
+            <div className="coords-summary">
+              <div className="dims-row">
+                <div className="field-group">
+                  <label htmlFor="ring-width-input">링 가로 (m)</label>
+                  <input
+                    id="ring-width-input"
+                    type="number"
+                    step="0.1"
+                    min={MIN_RING_DIM_M}
+                    max={MAX_RING_DIM_M}
+                    value={widthInput}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setWidthInput(raw);
+                      setCalibrationDirty(true);
+                      const check = validateRingDimensions(raw, heightInput);
+                      if (check.ok) {
+                        setDimError(null);
+                        setCalibration((prev) => ({ ...prev, width_m: check.width_m }));
+                      } else {
+                        setDimError(check.error);
+                      }
+                    }}
+                  />
+                </div>
+                <div className="field-group">
+                  <label htmlFor="ring-height-input">링 세로 (m)</label>
+                  <input
+                    id="ring-height-input"
+                    type="number"
+                    step="0.1"
+                    min={MIN_RING_DIM_M}
+                    max={MAX_RING_DIM_M}
+                    value={heightInput}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setHeightInput(raw);
+                      setCalibrationDirty(true);
+                      const check = validateRingDimensions(widthInput, raw);
+                      if (check.ok) {
+                        setDimError(null);
+                        setCalibration((prev) => ({ ...prev, height_m: check.height_m }));
+                      } else {
+                        setDimError(check.error);
+                      }
+                    }}
+                  />
+                </div>
+              </div>
+              {dimError ? (
+                <p className="inline-error" role="alert">
+                  {dimError}
+                </p>
+              ) : null}
+
+              <div className="coords-grid">
+                {calibration.corners.map((c, idx) => (
+                  <div key={idx} className="coord-chip">
+                    <span>{CORNER_LABELS[idx]}</span>
+                    <code>
+                      ({c.x.toFixed(2)}, {c.y.toFixed(2)})
+                    </code>
+                  </div>
+                ))}
+                <div className="coord-chip chip-red">
+                  <span>홍 기둥</span>
                   <code>
-                    ({c.x.toFixed(2)}, {c.y.toFixed(2)})
+                    ({calibration.red_post.x.toFixed(2)}, {calibration.red_post.y.toFixed(2)})
                   </code>
                 </div>
-              ))}
-              <div className="coord-chip chip-red">
-                <span>홍 기둥</span>
-                <code>
-                  ({calibration.red_post.x.toFixed(2)}, {calibration.red_post.y.toFixed(2)})
-                </code>
-              </div>
-              <div className="coord-chip chip-blue">
-                <span>청 기둥</span>
-                <code>
-                  ({calibration.blue_post.x.toFixed(2)}, {calibration.blue_post.y.toFixed(2)})
-                </code>
+                <div className="coord-chip chip-blue">
+                  <span>청 기둥</span>
+                  <code>
+                    ({calibration.blue_post.x.toFixed(2)}, {calibration.blue_post.y.toFixed(2)})
+                  </code>
+                </div>
               </div>
             </div>
           </div>
-        </section>
+        </details>
       </div>
     </div>
   );

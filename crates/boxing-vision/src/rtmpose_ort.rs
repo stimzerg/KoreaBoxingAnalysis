@@ -665,9 +665,7 @@ mod onnx_impl {
             det_preprocess: PersonDetectorPreprocess,
             conf_thresh: f32,
         ) -> Result<Self> {
-            let env = ort::init()
-                .build()
-                .map_err(|e| VisionError::OnnxRuntime(e.to_string()))?;
+            let env = crate::ort_env::get_or_init_default()?;
             Self::build_from_env(
                 env,
                 detector_model_path.as_ref(),
@@ -688,10 +686,7 @@ mod onnx_impl {
             det_preprocess: PersonDetectorPreprocess,
             conf_thresh: f32,
         ) -> Result<Self> {
-            let env = ort::init_from(runtime_lib_path.as_ref())
-                .map_err(|e| VisionError::OnnxRuntime(e.to_string()))?
-                .build()
-                .map_err(|e| VisionError::OnnxRuntime(e.to_string()))?;
+            let env = crate::ort_env::get_or_init_from(runtime_lib_path.as_ref())?;
             Self::build_from_env(
                 env,
                 detector_model_path.as_ref(),

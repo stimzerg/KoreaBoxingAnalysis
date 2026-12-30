@@ -1349,5 +1349,40 @@ fn assign_corners_falls_back_to_full_round_span_when_fighters_enter_late() {
     }
 }
 
+#[cfg(feature = "onnx-dynamic")]
+#[test]
+#[ignore = "requires KBA_TEST_ORT_LIB and KBA_TEST_YOLO26_DIR pointing to real ONNX Runtime 1.20.1 and yolo26n/s/m-pose.onnx files"]
+fn real_ort_loads_and_runs_yolo26_onnx_models_from_env() {
+    use boxing_vision::{PoseDetector, YoloPoseOnnxDetector};
+    use std::path::PathBuf;
 
+    let ort_lib = PathBuf::from(
+        std::env::var("KBA_TEST_ORT_LIB").expect("KBA_TEST_ORT_LIB env var required"),
+    );
+    let model_dir = PathBuf::from(
+        std::env::var("KBA_TEST_YOLO26_DIR").expect("KBA_TEST_YOLO26_DIR env var required"),
+    );
 
+    let rgb = vec![127u8; 640 * 360 * 3];
+    let target_model = std::env::var("KBA_TEST_YOLO26_MODEL").ok();
+    let models: Vec<&str> = match target_model.as_deref() {
+        Some(m) if !m.trim().is_empty() => vec![m.trim()],
+        _ => vec!["yolo26n-pose", "yolo26s-pose", "yolo26m-pose"],
+    };
+    for model_id in models {
+        let model_path = model_dir.join(format!("{model_id}.onnx"));
+        assert!(
+            model_path.is_file(),
+            "missing model file: {}",
+            model_path.display()
+        );
+        let mut detector =
+            YoloPoseOnnxDetector::load_with_runtime(&ort_lib, &model_path, model_id, 640, 0.25)
+                .unwrap_or_else(|e| panic!("failed to load {model_id}: {e}"));
+        let dets = detector
+            .detect(&rgb, 640, 360)
+            .unwrap_or_else(|e| panic!("failed to run {model_id}: {e}"));
+        eprintln!("{model_id}: loaded & ran cleanly (detections={})", dets.len());
+        drop(detector);
+    }
+}

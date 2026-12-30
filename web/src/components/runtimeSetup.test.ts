@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { RuntimeArtifactStatus, RuntimeStatusResponse } from "../types/api";
 import {
   getArtifactFriendlyLabel,
+  getEffectiveDefaultPoseModelId,
   getInstalledBundledGemmaModels,
   getMissingEssentialArtifactIds,
   getMissingLocalVisionAiIds,
@@ -165,5 +166,30 @@ describe("runtimeSetup helpers", () => {
       },
     ]);
     expect(getMissingLocalVisionAiIds(rt, "12b")).toEqual(["gemma4-12b-mmproj"]);
+  });
+
+  it("prefers yolo26n-pose when all pose models are pinned and supports explicit yolo26s-pose selection", () => {
+    const rt = makeRuntime([
+      makeArtifact("ffmpeg-win-x64", "media_tool"),
+      makeArtifact("onnxruntime-cpu", "onnxruntime"),
+      makeArtifact("yolo26n-pose", "pose_model"),
+      makeArtifact("yolo26s-pose", "pose_model"),
+      makeArtifact("yolo26m-pose", "pose_model"),
+      makeArtifact("yolo11n-pose", "pose_model"),
+      makeArtifact("rtmpose-m", "pose_model"),
+      makeArtifact("yolox-s-person", "pose_model"),
+    ]);
+
+    expect(getEffectiveDefaultPoseModelId(rt)).toBe("yolo26n-pose");
+    expect(getMissingEssentialArtifactIds(rt, "")).toEqual([
+      "ffmpeg-win-x64",
+      "onnxruntime-cpu",
+      "yolo26n-pose",
+    ]);
+    expect(getMissingEssentialArtifactIds(rt, "yolo26s-pose")).toEqual([
+      "ffmpeg-win-x64",
+      "onnxruntime-cpu",
+      "yolo26s-pose",
+    ]);
   });
 });

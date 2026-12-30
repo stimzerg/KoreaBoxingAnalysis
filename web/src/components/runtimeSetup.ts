@@ -3,12 +3,12 @@ import type { RuntimeArtifactStatus, RuntimeStatusResponse } from "../types/api"
 export const POSE_MODEL_STORAGE_KEY = "kba_default_pose_model_id";
 
 export const POSE_MODEL_OPTIONS: ReadonlyArray<{ id: string; label: string }> = [
-  { id: "", label: "자동 선택 (기본: yolo11n-pose · 원클릭 설치)" },
-  { id: "yolo11n-pose", label: "yolo11n-pose (기본 원클릭 설치 · AGPL-3.0)" },
-  { id: "yolo26n-pose", label: "yolo26n-pose (경량 CPU · AGPL-3.0)" },
-  { id: "yolo26s-pose", label: "yolo26s-pose (균형 · AGPL-3.0)" },
-  { id: "yolo26m-pose", label: "yolo26m-pose (고정밀 GPU · AGPL-3.0)" },
-  { id: "rtmpose-m", label: "rtmpose-m (상업용 Apache-2.0 · 원클릭 설치 지원)" },
+  { id: "", label: "자동 선택 (기본: yolo26n-pose · 경량 추천)" },
+  { id: "yolo26n-pose", label: "yolo26n-pose (경량 · 빠른 속도 · 자동 설치)" },
+  { id: "yolo26s-pose", label: "yolo26s-pose (균형 · 속도/정확도 · 자동 설치)" },
+  { id: "yolo26m-pose", label: "yolo26m-pose (고정밀 · GPU 권장 · 자동 설치)" },
+  { id: "yolo11n-pose", label: "yolo11n-pose (경량 호환 · 자동 설치)" },
+  { id: "rtmpose-m", label: "rtmpose-m (고정밀 대안 · Apache-2.0 · 자동 설치)" },
 ];
 
 export const LOCAL_VISION_AI_ARTIFACT_IDS = [
@@ -34,13 +34,13 @@ const ARTIFACT_FRIENDLY_LABELS: Readonly<Record<string, string>> = {
   "onnxruntime-cpu": "AI 포즈 실행 엔진 (ONNX Runtime CPU)",
   "onnxruntime-directml": "AI 포즈 GPU 엔진 (ONNX Runtime DirectML)",
   "onnxruntime-cuda": "AI 포즈 CUDA 엔진 (NVIDIA GPU)",
-  "yolo11n-pose": "기본 스켈레톤 모델 (YOLO11n-Pose)",
-  "yolo26n-pose": "경량 스켈레톤 모델 (YOLO26n-Pose)",
+  "yolo26n-pose": "기본 스켈레톤 모델 (YOLO26n-Pose)",
   "yolo26s-pose": "균형 스켈레톤 모델 (YOLO26s-Pose)",
   "yolo26m-pose": "고정밀 스켈레톤 모델 (YOLO26m-Pose)",
-  "rtmpose-m": "상업용 스켈레톤 모델 (RTMPose-M · Apache-2.0)",
-  "yolox-s-person": "상업용 인물 검출 모델 (YOLOX-S · Apache-2.0)",
-  "rtmdet-m-person": "상업용 인물 검출 모델 (RTMDet-M · Apache-2.0)",
+  "yolo11n-pose": "호환 스켈레톤 모델 (YOLO11n-Pose)",
+  "rtmpose-m": "대안 스켈레톤 모델 (RTMPose-M)",
+  "yolox-s-person": "인물 검출 모델 (YOLOX-S)",
+  "rtmdet-m-person": "인물 검출 모델 (RTMDet-M)",
   "llama-server-vulkan-cpu": "로컬 AI 코치 엔진 (llama-server Vulkan/CPU)",
   "llama-server-cuda": "로컬 AI 코치 엔진 (llama-server CUDA)",
   "gemma4-e4b": "무료 로컬 비전 코치 (Gemma 4 E4B)",
@@ -152,6 +152,43 @@ function hasAnyUsablePoseModel(runtime: RuntimeStatusResponse): boolean {
 }
 
 /**
+ * Returns the effective pose model ID that will be used when auto-select ("")
+ * is chosen, matching backend priority: yolo26n-pose -> yolo11n-pose ->
+ * rtmpose-m (with companion detector) -> yolo26s-pose -> yolo26m-pose.
+ */
+export function getEffectiveDefaultPoseModelId(
+  runtime: RuntimeStatusResponse | null,
+): string {
+  if (!runtime) {
+    return "yolo26n-pose";
+  }
+  const hasRtmCompanion =
+    isInstalled(runtime, "rtmdet-m-person") ||
+    isInstalled(runtime, "yolox-s-person");
+  for (const id of [
+    "yolo26n-pose",
+    "yolo11n-pose",
+    "rtmpose-m",
+    "yolo26s-pose",
+    "yolo26m-pose",
+  ]) {
+    if (id === "rtmpose-m" && !hasRtmCompanion) {
+      continue;
+    }
+    if (isInstalled(runtime, id)) {
+      return id;
+    }
+  }
+  for (const id of ["yolo26n-pose", "yolo11n-pose", "rtmpose-m"]) {
+    const art = findArtifact(runtime, id);
+    if (art && art.downloadable === true) {
+      return id;
+    }
+  }
+  return "yolo26n-pose";
+}
+
+/**
  * Returns downloadable, not-yet-installed essential artifact IDs needed to run
  * video analysis with the selected pose model.
  *
@@ -199,7 +236,9 @@ export function getMissingEssentialArtifactIds(
   } else if (modelId) {
     pushUnique(modelId);
   } else if (!hasAnyUsablePoseModel(runtime)) {
-    if (isDownloadableAndMissing(runtime, "yolo11n-pose")) {
+    if (isDownloadableAndMissing(runtime, "yolo26n-pose")) {
+      pushUnique("yolo26n-pose");
+    } else if (isDownloadableAndMissing(runtime, "yolo11n-pose")) {
       pushUnique("yolo11n-pose");
     } else if (
       isDownloadableAndMissing(runtime, "rtmpose-m") ||

@@ -787,4 +787,66 @@ describe("SettingsPage", () => {
     await user.click(screen.getByTestId("settings-go-upload-btn"));
     expect(onNavigateUpload).toHaveBeenCalledTimes(1);
   });
+
+  it("enables all pinned pose models without manual placement labels and collapses manual-only artifacts", async () => {
+    window.localStorage.clear();
+    const rtAllPinned = {
+      ...MOCK_RUNTIME,
+      ffmpeg_found: false,
+      ffprobe_found: false,
+      artifacts: [
+        { ...MOCK_RUNTIME.artifacts[2]!, id: "ffmpeg-win-x64", kind: "media_tool", installed: false, downloadable: true },
+        { ...MOCK_RUNTIME.artifacts[2]!, id: "onnxruntime-cpu", kind: "onnxruntime", installed: false, downloadable: true },
+        { ...MOCK_RUNTIME.artifacts[2]!, id: "yolo26n-pose", kind: "pose_model", installed: false, downloadable: true },
+        { ...MOCK_RUNTIME.artifacts[2]!, id: "yolo26s-pose", kind: "pose_model", installed: false, downloadable: true },
+        { ...MOCK_RUNTIME.artifacts[2]!, id: "yolo26m-pose", kind: "pose_model", installed: false, downloadable: true },
+        { ...MOCK_RUNTIME.artifacts[2]!, id: "yolo11n-pose", kind: "pose_model", installed: false, downloadable: true },
+        { ...MOCK_RUNTIME.artifacts[2]!, id: "rtmpose-m", kind: "pose_model", installed: false, downloadable: true },
+        { ...MOCK_RUNTIME.artifacts[2]!, id: "yolox-s-person", kind: "pose_model", installed: false, downloadable: true },
+        MOCK_RUNTIME.artifacts[1]!, // dory2.0-4b manual_only
+      ],
+    };
+
+    fetchMock.mockImplementation((input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/ai/providers") {
+        return Promise.resolve(
+          new Response(JSON.stringify({ discovered: [], configs: [] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url === "/api/runtime/status") {
+        return Promise.resolve(
+          new Response(JSON.stringify(rtAllPinned), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    });
+
+    const user = userEvent.setup();
+    render(<SettingsPage />);
+
+    const poseSelect = (await screen.findByLabelText("기본 포즈 추정 모델")) as HTMLSelectElement;
+    for (const opt of Array.from(poseSelect.options)) {
+      expect(opt).toBeEnabled();
+      expect(opt.textContent).not.toContain("수동 배치 필요");
+    }
+
+    await user.selectOptions(poseSelect, "yolo26s-pose");
+    expect(screen.getByText(/YOLO26s-Pose/)).toBeInTheDocument();
+
+    const manualDrawer = screen.getByTestId("settings-manual-artifacts-drawer");
+    expect(manualDrawer).not.toHaveAttribute("open");
+    expect(manualDrawer.textContent).toContain("dory2.0-4b");
+  });
 });

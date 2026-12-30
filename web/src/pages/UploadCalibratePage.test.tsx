@@ -162,6 +162,8 @@ describe("UploadCalibratePage", () => {
     render(<UploadCalibratePage />);
 
     await screen.findByText("A관 중앙링");
+    await user.click(screen.getByText(/선택 설정 · 링 4코너 보정/));
+    await user.click(screen.getByText(/선택 설정 · 선수 이름/));
 
     // Drag topLeft handle on SVG canvas (default 16:9 viewBox 1600x900)
     const svg = screen.getByTestId("ring-calibration-svg");
@@ -266,6 +268,8 @@ describe("UploadCalibratePage", () => {
     render(<UploadCalibratePage />);
 
     await screen.findByText("A관 중앙링");
+    await user.click(screen.getByText(/선택 설정 · 링 4코너 보정/));
+    await user.click(screen.getByText(/선택 설정 · 선수 이름/));
     await user.selectOptions(screen.getByLabelText("링 프리셋 불러오기"), "preset-a");
 
     // Verify stored preset values loaded
@@ -373,6 +377,7 @@ describe("UploadCalibratePage", () => {
     const user = userEvent.setup();
     render(<UploadCalibratePage />);
     await screen.findByText("A관 중앙링");
+    await user.click(screen.getByText(/선택 설정 · 링 4코너 보정/));
 
     // Make calibration dirty
     const svg = screen.getByTestId("ring-calibration-svg");
@@ -463,6 +468,7 @@ describe("UploadCalibratePage", () => {
     render(<UploadCalibratePage />);
 
     await screen.findByText("A관 중앙링");
+    await user.click(screen.getByText(/선택 설정 · 선수 이름/));
     await user.type(screen.getByLabelText("홍코너 이름"), "홍길동");
     await user.selectOptions(screen.getByLabelText("주요 분석 코너"), "Red");
 
@@ -509,6 +515,7 @@ describe("UploadCalibratePage", () => {
       const user = userEvent.setup();
       const { unmount } = render(<UploadCalibratePage />);
       await screen.findByText("A관 중앙링");
+      await user.click(screen.getByText(/선택 설정 · 링 4코너 보정/));
 
       const svg = screen.getByTestId("ring-calibration-svg");
       expect(svg).toHaveAttribute("viewBox", "0 0 1600 900");
@@ -610,6 +617,7 @@ describe("UploadCalibratePage", () => {
     const user = userEvent.setup();
     render(<UploadCalibratePage />);
 
+    await user.click(screen.getByText(/선택 설정 · 선수 이름/));
     await user.type(screen.getByLabelText("영상 파일 경로"), "/videos/rtm.mp4");
     await user.click(screen.getByRole("button", { name: "경로로 세션 등록" }));
 
@@ -785,6 +793,7 @@ describe("UploadCalibratePage", () => {
     expect(await screen.findByTestId("auto-setup-card")).toBeInTheDocument();
     expect(screen.getByTestId("auto-setup-essentials-btn")).toBeInTheDocument();
 
+    await user.click(screen.getByText(/선택 설정 · 선수 이름/));
     await user.type(screen.getByLabelText("영상 파일 경로"), "/videos/auto.mp4");
     await user.click(screen.getByRole("button", { name: "경로로 세션 등록" }));
     await user.click(await screen.findByRole("button", { name: "분석 시작" }));
@@ -954,5 +963,204 @@ describe("UploadCalibratePage", () => {
     await user.click(screen.getByRole("button", { name: "설정 변경" }));
     expect(onNavigateSettings).toHaveBeenCalledTimes(1);
     window.localStorage.clear();
+  });
+
+  it("keeps optional drawers collapsed by default for a minimal upload screen", async () => {
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === "/api/ring-presets") {
+        return new Response(JSON.stringify(existingPresets), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    render(<UploadCalibratePage />);
+    expect(await screen.findByTestId("upload-dropzone")).toBeInTheDocument();
+    expect(screen.getByTestId("upload-options-drawer")).not.toHaveAttribute("open");
+    expect(screen.getByTestId("ring-calibration-drawer")).not.toHaveAttribute("open");
+  });
+
+  it("uploads and immediately starts analysis (with auto-install) when auto-analyze toggle is enabled", async () => {
+    window.localStorage.clear();
+    const downloadedIds: string[] = [];
+    let analyzeCalls = 0;
+    let statusChecks = 0;
+
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url === "/api/ring-presets" && method === "GET") {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url === "/api/runtime/status" && method === "GET") {
+        statusChecks += 1;
+        const ready = downloadedIds.length >= 3 && statusChecks >= 2;
+        return new Response(
+          JSON.stringify({
+            schema_version: 1,
+            data_dir: "/data",
+            manifest_path: null,
+            ffmpeg_found: ready,
+            ffprobe_found: ready,
+            artifacts: [
+              { id: "ffmpeg-win-x64", kind: "media_tool", version: "9.1", url: "", sha256: "", size_bytes: 1000, dest_rel_path: "runtime/ffmpeg/ffmpeg.exe", dest_path: "/data/ffmpeg", license_note: "LGPL", manifest_status: "pinned", notes: null, downloadable: true, installed: ready, installed_bytes: ready ? 1000 : null, partial_bytes: 0, quarantined: false, state: ready ? "installed" : "not_installed", downloaded_bytes: 0, total_bytes: 1000, progress_pct: ready ? 100 : 0, last_error: null, active_job_id: null },
+              { id: "onnxruntime-cpu", kind: "onnxruntime", version: "1.20.1", url: "", sha256: "", size_bytes: 1000, dest_rel_path: "runtime/onnxruntime/onnxruntime.dll", dest_path: "/data/ort", license_note: "MIT", manifest_status: "pinned", notes: null, downloadable: true, installed: ready, installed_bytes: ready ? 1000 : null, partial_bytes: 0, quarantined: false, state: ready ? "installed" : "not_installed", downloaded_bytes: 0, total_bytes: 1000, progress_pct: ready ? 100 : 0, last_error: null, active_job_id: null },
+              { id: "yolo26n-pose", kind: "pose_model", version: "8.4.38", url: "", sha256: "", size_bytes: 1000, dest_rel_path: "models/pose/yolo26n-pose.onnx", dest_path: "/data/y26n", license_note: "AGPL-3.0", manifest_status: "pinned", notes: null, downloadable: true, installed: ready, installed_bytes: ready ? 1000 : null, partial_bytes: 0, quarantined: false, state: ready ? "installed" : "not_installed", downloaded_bytes: 0, total_bytes: 1000, progress_pct: ready ? 100 : 0, last_error: null, active_job_id: null },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url === "/api/runtime/download" && method === "POST") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { artifact_id: string };
+        downloadedIds.push(body.artifact_id);
+        return new Response(
+          JSON.stringify({ job_id: `dl-${body.artifact_id}`, artifact_id: body.artifact_id, status: "downloading", dest_path: `/data/${body.artifact_id}` }),
+          { status: 202, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url === "/api/sessions/upload" && method === "POST") {
+        return new Response(
+          JSON.stringify({
+            id: "sess-instant",
+            video_path: "/data/videos/instant.mp4",
+            proxy_path: null,
+            recorded_date: "2026-12-30",
+            date_source: "Filename",
+            duration_ms: 0,
+            fps: 0,
+            width: 0,
+            height: 0,
+            red_display_name: "홍프로",
+            blue_display_name: "청프로",
+            primary_corner: null,
+            ring_preset_id: null,
+            pose_model_id: null,
+            status: "registered",
+          }),
+          { status: 201, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url === "/api/sessions/sess-instant/analyze" && method === "POST") {
+        analyzeCalls += 1;
+        return new Response(
+          JSON.stringify({ job_id: "job-instant", session_id: "sess-instant", stage: "Queued" }),
+          { status: 202, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    const user = userEvent.setup();
+    render(<UploadCalibratePage />);
+
+    const toggle = await screen.findByTestId("auto-analyze-toggle");
+    await user.click(toggle);
+    expect(toggle).toBeChecked();
+    expect(window.localStorage.getItem("kba_auto_analyze_on_upload")).toBe("1");
+
+    const file = new File(["video-bytes"], "instant.mp4", { type: "video/mp4" });
+    fireEvent.drop(screen.getByTestId("upload-dropzone"), {
+      dataTransfer: { files: [file] },
+    });
+
+    await waitFor(() => {
+      expect(downloadedIds).toEqual(["ffmpeg-win-x64", "onnxruntime-cpu", "yolo26n-pose"]);
+      expect(analyzeCalls).toBe(1);
+    });
+    window.localStorage.clear();
+  });
+
+  it("enables all pose model options with zero manual placement labels when pinned", async () => {
+    window.localStorage.clear();
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url === "/api/ring-presets" && method === "GET") {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url === "/api/runtime/status" && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            schema_version: 1,
+            data_dir: "/data",
+            manifest_path: null,
+            ffmpeg_found: true,
+            ffprobe_found: true,
+            artifacts: ["onnxruntime-cpu", "yolo26n-pose", "yolo26s-pose", "yolo26m-pose", "yolo11n-pose", "rtmpose-m", "yolox-s-person"].map((id) => ({
+              id,
+              kind: id.startsWith("onnx") ? "onnxruntime" : "pose_model",
+              version: "1.0",
+              url: "https://example.com/" + id,
+              sha256: "a".repeat(64),
+              size_bytes: 1000,
+              dest_rel_path: "models/pose/" + id,
+              dest_path: "/data/models/pose/" + id,
+              license_note: "test",
+              manifest_status: "pinned",
+              notes: null,
+              downloadable: true,
+              installed: id === "onnxruntime-cpu" || id === "yolo26n-pose",
+              installed_bytes: null,
+              partial_bytes: 0,
+              quarantined: false,
+              state: id === "onnxruntime-cpu" || id === "yolo26n-pose" ? "installed" : "not_installed",
+              downloaded_bytes: 0,
+              total_bytes: 1000,
+              progress_pct: 0,
+              last_error: null,
+              active_job_id: null,
+            })),
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url === "/api/sessions/upload" && method === "POST") {
+        return new Response(
+          JSON.stringify({
+            id: "sess-all",
+            video_path: "/data/videos/all.mp4",
+            proxy_path: null,
+            recorded_date: "2026-12-30",
+            date_source: "Filename",
+            duration_ms: 0,
+            fps: 0,
+            width: 0,
+            height: 0,
+            red_display_name: "홍프로",
+            blue_display_name: "청프로",
+            primary_corner: null,
+            ring_preset_id: null,
+            pose_model_id: null,
+            status: "registered",
+          }),
+          { status: 201, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    render(<UploadCalibratePage />);
+    expect(await screen.findByTestId("upload-ready-strip")).toBeInTheDocument();
+
+    const file = new File(["video-bytes"], "all.mp4", { type: "video/mp4" });
+    fireEvent.drop(screen.getByTestId("upload-dropzone"), {
+      dataTransfer: { files: [file] },
+    });
+
+    const select = (await screen.findByLabelText("포즈 추정 모델")) as HTMLSelectElement;
+    for (const opt of Array.from(select.options)) {
+      expect(opt).toBeEnabled();
+      expect(opt.textContent).not.toContain("수동 배치 필요");
+    }
   });
 });

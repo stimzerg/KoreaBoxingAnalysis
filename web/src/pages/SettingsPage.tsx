@@ -827,10 +827,10 @@ export function SettingsPage({
               </span>
             </div>
 
-            <div className="pose-model-readiness-strip" aria-label="포즈 모델 기본 설정 및 라이선스 준비 상태">
+            <div className="pose-model-readiness-strip" aria-label="포즈 모델 기본 설정 및 준비 상태">
               <div>
                 <div style={{ marginBottom: "0.3rem" }}>
-                  <strong>1단계 · 포즈 모델 기본 선택 &amp; 라이선스 준비 상태</strong>
+                  <strong>1단계 · 포즈 모델 기본 선택</strong>
                 </div>
                 {(() => {
                   const rtmposeReady = Boolean(
@@ -843,13 +843,33 @@ export function SettingsPage({
                     runtime?.artifacts.some((a) => a.id === "yolox-s-person" && a.installed),
                   );
                   const commercialReady = rtmposeReady && (rtmdetReady || yoloxReady);
+                  const selectedReady = defaultPoseModelId
+                    ? defaultPoseModelId === "rtmpose-m"
+                      ? commercialReady
+                      : Boolean(
+                          runtime?.artifacts.some(
+                            (a) => a.id === defaultPoseModelId && a.installed,
+                          ),
+                        )
+                    : Boolean(
+                        commercialReady ||
+                          runtime?.artifacts.some(
+                            (a) =>
+                              a.kind === "pose_model" &&
+                              a.id.startsWith("yolo") &&
+                              a.id.endsWith("-pose") &&
+                              a.installed,
+                          ),
+                      );
                   return (
                     <span
-                      className={`mission-pill ${commercialReady ? "pill-achieved" : "pill-partial"}`}
+                      className={`mission-pill ${commercialReady || selectedReady ? "pill-achieved" : "pill-partial"}`}
                     >
                       {commercialReady
                         ? "상업용 Apache-2.0 준비 완료"
-                        : "개인 평가 모드 (YOLO)"}
+                        : selectedReady
+                          ? "포즈 모델 준비 완료"
+                          : "원클릭 자동 설치 지원"}
                     </span>
                   );
                 })()}
@@ -871,11 +891,20 @@ export function SettingsPage({
                     } catch {
                       // Ignore storage failure
                     }
-                    setNotice(
-                      next
-                        ? `기본 포즈 모델이 '${next}'로 저장되었습니다.`
-                        : "기본 포즈 모델이 자동 선택(기본: yolo11n-pose)으로 초기화되었습니다.",
-                    );
+                    const nextArt = next
+                      ? runtime?.artifacts.find((a) => a.id === next)
+                      : undefined;
+                    if (!next) {
+                      setNotice(
+                        "기본 포즈 모델이 자동 선택(기본: yolo26n-pose)으로 초기화되었습니다.",
+                      );
+                    } else if (nextArt && !nextArt.installed && nextArt.downloadable) {
+                      setNotice(
+                        `기본 포즈 모델이 '${next}'로 저장되었습니다. 아래 '원클릭 설치'를 누르거나 분석 시작 시 자동으로 다운로드됩니다.`,
+                      );
+                    } else {
+                      setNotice(`기본 포즈 모델이 '${next}'로 저장되었습니다.`);
+                    }
                   }}
                 >
                   {POSE_MODEL_OPTIONS.map((opt) => {
@@ -1534,8 +1563,16 @@ export function SettingsPage({
               ) : null}
             </div>
 
-            <div className="artifact-list">
-              {(runtime?.artifacts ?? []).map((art) => {
+            {(() => {
+              const allArtifacts = runtime?.artifacts ?? [];
+              const autoArtifacts = allArtifacts.filter(
+                (art) => art.downloadable || art.installed,
+              );
+              const manualArtifacts = allArtifacts.filter(
+                (art) => !(art.downloadable || art.installed),
+              );
+
+              const renderArtifactCard = (art: RuntimeArtifactStatus) => {
                 const blocked =
                   !art.downloadable ||
                   art.state === "placeholder" ||
@@ -1622,8 +1659,30 @@ export function SettingsPage({
                     ) : null}
                   </article>
                 );
-              })}
-            </div>
+              };
+
+              return (
+                <>
+                  <div className="artifact-list">
+                    {autoArtifacts.map(renderArtifactCard)}
+                  </div>
+                  {manualArtifacts.length > 0 ? (
+                    <details
+                      className="optional-details"
+                      data-testid="settings-manual-artifacts-drawer"
+                      style={{ marginTop: "0.85rem" }}
+                    >
+                      <summary>
+                        고급 · 수동 설치 전용 항목 ({manualArtifacts.length}종)
+                      </summary>
+                      <div className="artifact-list" style={{ marginTop: "0.65rem" }}>
+                        {manualArtifacts.map(renderArtifactCard)}
+                      </div>
+                    </details>
+                  ) : null}
+                </>
+              );
+            })()}
           </section>
         </>
       )}

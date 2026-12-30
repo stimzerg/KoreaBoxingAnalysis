@@ -19,6 +19,47 @@ pub use tracker::FighterTracker;
 pub use yolo_ort::{parse_yolo11_output_with_nms, parse_yolo26_output};
 
 #[cfg(feature = "onnx-dynamic")]
+pub(crate) mod ort_env {
+    use std::path::Path;
+    use std::sync::{Mutex, OnceLock};
+
+    use ort::environment::Environment;
+
+    use crate::{Result, VisionError};
+
+    static SHARED_ENV: OnceLock<Mutex<Option<Environment>>> = OnceLock::new();
+
+    fn shared_slot() -> &'static Mutex<Option<Environment>> {
+        SHARED_ENV.get_or_init(|| Mutex::new(None))
+    }
+
+    pub(crate) fn get_or_init_default() -> Result<Environment> {
+        let mut guard = shared_slot().lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(env) = guard.as_ref() {
+            return Ok(env.clone());
+        }
+        let env = ort::init()
+            .build()
+            .map_err(|e| VisionError::OnnxRuntime(e.to_string()))?;
+        *guard = Some(env.clone());
+        Ok(env)
+    }
+
+    pub(crate) fn get_or_init_from(runtime_lib_path: &Path) -> Result<Environment> {
+        let mut guard = shared_slot().lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(env) = guard.as_ref() {
+            return Ok(env.clone());
+        }
+        let env = ort::init_from(runtime_lib_path)
+            .map_err(|e| VisionError::OnnxRuntime(e.to_string()))?
+            .build()
+            .map_err(|e| VisionError::OnnxRuntime(e.to_string()))?;
+        *guard = Some(env.clone());
+        Ok(env)
+    }
+}
+
+#[cfg(feature = "onnx-dynamic")]
 pub use rtmpose_ort::RtmPoseOnnxDetector;
 #[cfg(feature = "onnx-dynamic")]
 pub use yolo_ort::YoloPoseOnnxDetector;
