@@ -12,10 +12,15 @@ import { CoachingPanel } from "../components/CoachingPanel";
 import { JobProgressBar } from "../components/JobProgressBar";
 import {
   DATE_SOURCE_LABELS,
+  formatScore,
   getSessionStatusLabel,
 } from "../components/labels";
-import { MetricsPanel } from "../components/MetricsPanel";
+import {
+  aggregateCornerMetrics,
+  MetricsPanel,
+} from "../components/MetricsPanel";
 import { RoundTimeline } from "../components/RoundTimeline";
+import { SceneEventsPanel } from "../components/SceneEventsPanel";
 import {
   type SeekCommand,
   SkeletonPlayer,
@@ -66,12 +71,13 @@ function pickDefaultSession(sortedSessions: SessionRow[]): SessionRow | null {
   );
 }
 
+type SidebarTab = "coaching" | "scenes" | "metrics";
+
 export function AnalysisPage({
   sessionId,
   onSelectSession,
   onNavigateUpload,
   onBackToCalendar,
-  onNavigateSettings,
   onCompareWithSession,
   onStartDrillTimer,
 }: AnalysisPageProps) {
@@ -99,6 +105,8 @@ export function AnalysisPage({
   const [heatmapBlue, setHeatmapBlue] = useState<number[][] | undefined>(undefined);
   const [currentTimeMs, setCurrentTimeMs] = useState(0);
   const [seekCommand, setSeekCommand] = useState<SeekCommand | null>(null);
+  const [sidebarTab, setSidebarTab] = useState<SidebarTab>("coaching");
+  const [activeEventId, setActiveEventId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [activeJob, setActiveJob] = useState<{
@@ -108,6 +116,10 @@ export function AnalysisPage({
   } | null>(null);
   const [recoachStarting, setRecoachStarting] = useState(false);
   const [recoachError, setRecoachError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setActiveEventId(null);
+  }, [targetSessionId]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -232,13 +244,29 @@ export function AnalysisPage({
     }
   }, [detail?.session.calibration_json]);
 
-  const handleJumpToScene = useCallback((targetMs: number, playbackRate: number) => {
-    setSeekCommand((prev) => ({
-      targetMs: Math.max(0, targetMs),
-      playbackRate,
-      seq: (prev?.seq ?? 0) + 1,
-    }));
-  }, []);
+  const redSummary = useMemo(
+    () => aggregateCornerMetrics(detail?.round_metrics ?? [], "Red"),
+    [detail?.round_metrics],
+  );
+
+  const blueSummary = useMemo(
+    () => aggregateCornerMetrics(detail?.round_metrics ?? [], "Blue"),
+    [detail?.round_metrics],
+  );
+
+  const handleJumpToScene = useCallback(
+    (targetMs: number, playbackRate: number, eventId?: string) => {
+      if (eventId !== undefined) {
+        setActiveEventId(eventId);
+      }
+      setSeekCommand((prev) => ({
+        targetMs: Math.max(0, targetMs),
+        playbackRate,
+        seq: (prev?.seq ?? 0) + 1,
+      }));
+    },
+    [],
+  );
 
   const handleTimelineSeek = useCallback((targetMs: number) => {
     setSeekCommand((prev) => ({
@@ -351,21 +379,27 @@ export function AnalysisPage({
 
   const { session, rounds, round_metrics, key_events, active_report, missions } = detail;
 
+  const formatMiniStats = (summary: typeof redSummary) => {
+    if (!summary) return "집계 데이터 없음";
+    return `펀치 ${summary.punch_total}회 · 가드 ${Math.round(summary.guard_keep_pct)}%`;
+  };
+
   return (
-    <div className="page-container">
-      <header className="page-header">
-        <div>
-          <h1 className="page-title">
+    <div className="page-container analysis-page-container">
+      <header className="page-header analysis-header">
+        <div className="analysis-header-title">
+          <h1 className="page-title analysis-matchup-title">
             <span className="tag-red">{session.red_display_name}</span>
             {" vs "}
             <span className="tag-blue">{session.blue_display_name}</span>
           </h1>
-          <p className="page-subtitle">
+          <p className="page-subtitle analysis-subtitle">
             {session.recorded_date} ({DATE_SOURCE_LABELS[session.date_source] ?? session.date_source})
             {" · "}
             <span className={`status-badge status-${session.status}`}>
               {getSessionStatusLabel(session.status)}
             </span>
+            {rounds.length > 0 ? ` · ${rounds.length}라운드` : ""}
           </p>
         </div>
         <div className="header-actions">
@@ -382,11 +416,6 @@ export function AnalysisPage({
               ))}
             </select>
           ) : null}
-          {onBackToCalendar ? (
-            <button type="button" className="btn btn-ghost btn-sm" onClick={onBackToCalendar}>
-              캘린더
-            </button>
-          ) : null}
           {onCompareWithSession ? (
             <button
               type="button"
@@ -394,11 +423,6 @@ export function AnalysisPage({
               onClick={() => onCompareWithSession(targetSessionId)}
             >
               Before/After 비교
-            </button>
-          ) : null}
-          {onNavigateSettings ? (
-            <button type="button" className="btn btn-secondary btn-sm" onClick={onNavigateSettings}>
-              AI·런타임 설정
             </button>
           ) : null}
           <button
@@ -438,54 +462,147 @@ export function AnalysisPage({
         />
       ) : null}
 
-      <SkeletonPlayer
-        sessionId={targetSessionId}
-        poses={poses}
-        headerWidth={poseDims.width}
-        headerHeight={poseDims.height}
-        fps={poseDims.fps}
-        durationMs={session.duration_ms}
-        redDisplayName={session.red_display_name}
-        blueDisplayName={session.blue_display_name}
-        keyEvents={key_events}
-        seekCommand={seekCommand}
-        onTimeChange={setCurrentTimeMs}
-        onSwapCorners={handleSwapCorners}
-      />
+      <div className="analysis-workbench">
+        <div className="analysis-stage-col">
+          <SkeletonPlayer
+            sessionId={targetSessionId}
+            poses={poses}
+            headerWidth={poseDims.width}
+            headerHeight={poseDims.height}
+            fps={poseDims.fps}
+            durationMs={session.duration_ms}
+            redDisplayName={session.red_display_name}
+            blueDisplayName={session.blue_display_name}
+            keyEvents={key_events}
+            seekCommand={seekCommand}
+            onTimeChange={setCurrentTimeMs}
+            onSwapCorners={handleSwapCorners}
+          />
 
-      <RoundTimeline
-        sessionId={targetSessionId}
-        rounds={rounds}
-        durationMs={session.duration_ms}
-        currentTimeMs={currentTimeMs}
-        onSeek={handleTimelineSeek}
-        onSaved={handleRoundsSaved}
-      />
+          <RoundTimeline
+            sessionId={targetSessionId}
+            rounds={rounds}
+            durationMs={session.duration_ms}
+            currentTimeMs={currentTimeMs}
+            defaultEditorOpen={false}
+            onSeek={handleTimelineSeek}
+            onSaved={handleRoundsSaved}
+          />
 
-      <MetricsPanel
-        rounds={rounds}
-        roundMetrics={round_metrics}
-        redDisplayName={session.red_display_name}
-        blueDisplayName={session.blue_display_name}
-        heatmapRed={heatmapRed}
-        heatmapBlue={heatmapBlue}
-        poses={poses}
-        calibration={calibration}
-        poseWidth={poseDims.width}
-        poseHeight={poseDims.height}
-      />
+          <section className="panel-card analysis-score-strip" aria-label="종합 점수 요약">
+            <div className="score-strip-side is-red">
+              <div className="score-strip-meta">
+                <span className="score-strip-name tag-red">홍팀 · {session.red_display_name}</span>
+                <span className="score-strip-sub">{formatMiniStats(redSummary)}</span>
+              </div>
+              <strong className="score-strip-value">{formatScore(redSummary?.total_score)}</strong>
+            </div>
 
-      <CoachingPanel
-        sessionId={targetSessionId}
-        activeReport={active_report}
-        keyEvents={key_events}
-        missions={missions}
-        redDisplayName={session.red_display_name}
-        blueDisplayName={session.blue_display_name}
-        roleModels={roleModels}
-        onJumpToScene={handleJumpToScene}
-        onStartDrillTimer={onStartDrillTimer}
-      />
+            <div className="score-strip-center">
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm score-strip-cta"
+                onClick={() => setSidebarTab("metrics")}
+              >
+                상세 지표 →
+              </button>
+            </div>
+
+            <div className="score-strip-side is-blue">
+              <strong className="score-strip-value">{formatScore(blueSummary?.total_score)}</strong>
+              <div className="score-strip-meta align-end">
+                <span className="score-strip-name tag-blue">청팀 · {session.blue_display_name}</span>
+                <span className="score-strip-sub">{formatMiniStats(blueSummary)}</span>
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <aside className="analysis-sidebar" aria-label="분석 인스펙터 사이드바">
+          <div
+            className="analysis-sidebar-tabs"
+            role="tablist"
+            aria-label="분석 사이드바 탭"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={sidebarTab === "coaching"}
+              className={`analysis-sidebar-tab ${sidebarTab === "coaching" ? "is-active" : ""}`}
+              onClick={() => setSidebarTab("coaching")}
+            >
+              <span>코칭 리포트</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={sidebarTab === "scenes"}
+              className={`analysis-sidebar-tab ${sidebarTab === "scenes" ? "is-active" : ""}`}
+              onClick={() => setSidebarTab("scenes")}
+            >
+              <span>핵심 장면</span>
+              <span className="sidebar-tab-count">{key_events.length}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={sidebarTab === "metrics"}
+              className={`analysis-sidebar-tab ${sidebarTab === "metrics" ? "is-active" : ""}`}
+              onClick={() => setSidebarTab("metrics")}
+            >
+              <span>상세 지표</span>
+            </button>
+          </div>
+
+          <div className="analysis-sidebar-body" role="tabpanel">
+            {sidebarTab === "coaching" ? (
+              <CoachingPanel
+                sessionId={targetSessionId}
+                activeReport={active_report}
+                keyEvents={key_events}
+                missions={missions}
+                redDisplayName={session.red_display_name}
+                blueDisplayName={session.blue_display_name}
+                roleModels={roleModels}
+                onJumpToScene={handleJumpToScene}
+                onSelectEvent={setActiveEventId}
+                onStartDrillTimer={onStartDrillTimer}
+                hideUnlinkedEvents
+                activeEventId={activeEventId}
+                compact
+              />
+            ) : null}
+
+            {sidebarTab === "scenes" ? (
+              <SceneEventsPanel
+                sessionId={targetSessionId}
+                keyEvents={key_events}
+                rounds={rounds}
+                redDisplayName={session.red_display_name}
+                blueDisplayName={session.blue_display_name}
+                currentTimeMs={currentTimeMs}
+                activeEventId={activeEventId}
+                onJumpToScene={handleJumpToScene}
+              />
+            ) : null}
+
+            {sidebarTab === "metrics" ? (
+              <MetricsPanel
+                rounds={rounds}
+                roundMetrics={round_metrics}
+                redDisplayName={session.red_display_name}
+                blueDisplayName={session.blue_display_name}
+                heatmapRed={heatmapRed}
+                heatmapBlue={heatmapBlue}
+                poses={poses}
+                calibration={calibration}
+                poseWidth={poseDims.width}
+                poseHeight={poseDims.height}
+              />
+            ) : null}
+          </div>
+        </aside>
+      </div>
     </div>
   );
 }

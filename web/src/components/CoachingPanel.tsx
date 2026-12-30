@@ -27,7 +27,11 @@ export interface CoachingPanelProps {
   blueDisplayName: string;
   roleModels: RoleModelEntry[];
   onJumpToScene: (targetMs: number, playbackRate: number) => void;
+  onSelectEvent?: (eventId: string) => void;
   onStartDrillTimer?: (drills: DrillPrescription[], contextLabel?: string) => void;
+  hideUnlinkedEvents?: boolean;
+  activeEventId?: string | null;
+  compact?: boolean;
 }
 
 interface ClipFeedback {
@@ -39,16 +43,18 @@ interface ClipFeedback {
 function EventActionRow({
   event,
   clipState,
+  isActive = false,
   onJump,
   onSaveClip,
 }: {
   event: KeyEvent;
   clipState?: ClipFeedback;
+  isActive?: boolean;
   onJump: (event: KeyEvent) => void;
   onSaveClip: (event: KeyEvent) => void;
 }) {
   return (
-    <div className="event-action-row">
+    <div className={`event-action-row ${isActive ? "is-active" : ""}`}>
       <div className="event-chip-meta">
         <span className={`event-severity sev-${event.severity}`}>
           {EVENT_TYPE_LABELS[event.event_type] ?? event.event_type}
@@ -90,6 +96,7 @@ function EvidencedPointCard({
   tone,
   eventById,
   clipStates,
+  activeEventId,
   onJump,
   onSaveClip,
 }: {
@@ -97,6 +104,7 @@ function EvidencedPointCard({
   tone: "strength" | "weakness";
   eventById: Map<string, KeyEvent>;
   clipStates: Record<string, ClipFeedback>;
+  activeEventId?: string | null;
   onJump: (event: KeyEvent) => void;
   onSaveClip: (event: KeyEvent) => void;
 }) {
@@ -118,6 +126,7 @@ function EvidencedPointCard({
               key={ev.id}
               event={ev}
               clipState={clipStates[ev.id]}
+              isActive={activeEventId === ev.id}
               onJump={onJump}
               onSaveClip={onSaveClip}
             />
@@ -137,7 +146,11 @@ export function CoachingPanel({
   blueDisplayName,
   roleModels,
   onJumpToScene,
+  onSelectEvent,
   onStartDrillTimer,
+  hideUnlinkedEvents = false,
+  activeEventId = null,
+  compact = false,
 }: CoachingPanelProps) {
   const [activeCorner, setActiveCorner] = useState<Corner>("Red");
   const [clipStates, setClipStates] = useState<Record<string, ClipFeedback>>({});
@@ -182,6 +195,7 @@ export function CoachingPanel({
   }, [cornerReport, roleModelById]);
 
   const handleJump = (event: KeyEvent) => {
+    onSelectEvent?.(event.id);
     onJumpToScene(Math.max(0, event.start_ms - 2000), 0.5);
   };
 
@@ -229,12 +243,17 @@ export function CoachingPanel({
   );
 
   return (
-    <section className="panel-card coaching-panel-card" aria-label="AI 코칭 리포트">
+    <section
+      className={`panel-card coaching-panel-card ${compact ? "is-compact" : ""}`}
+      aria-label="AI 코칭 리포트"
+    >
       <div className="coaching-header">
         <div>
-          <h2 className="panel-title" style={{ marginBottom: "0.2rem" }}>
-            코칭 리포트 &amp; 핵심 장면
-          </h2>
+          {!compact ? (
+            <h2 className="panel-title" style={{ marginBottom: "0.2rem" }}>
+              코칭 리포트 &amp; 핵심 장면
+            </h2>
+          ) : null}
           {activeReport ? (
             <p className="muted-text" style={{ margin: 0 }}>
               제공자: <strong>{activeReport.provider_id}</strong> ({activeReport.model_name})
@@ -297,6 +316,7 @@ export function CoachingPanel({
                       tone="strength"
                       eventById={eventById}
                       clipStates={clipStates}
+                      activeEventId={activeEventId}
                       onJump={handleJump}
                       onSaveClip={handleSaveClip}
                     />
@@ -316,6 +336,7 @@ export function CoachingPanel({
                       tone="weakness"
                       eventById={eventById}
                       clipStates={clipStates}
+                      activeEventId={activeEventId}
                       onJump={handleJump}
                       onSaveClip={handleSaveClip}
                     />
@@ -422,7 +443,7 @@ export function CoachingPanel({
           </div>
         )}
 
-        {unlinkedEvents.length > 0 ? (
+        {!hideUnlinkedEvents && unlinkedEvents.length > 0 ? (
           <div className="coaching-section">
             <h3>기타 감지된 핵심 이벤트</h3>
             <div className="event-list">
@@ -431,6 +452,7 @@ export function CoachingPanel({
                   key={ev.id}
                   event={ev}
                   clipState={clipStates[ev.id]}
+                  isActive={activeEventId === ev.id}
                   onJump={handleJump}
                   onSaveClip={handleSaveClip}
                 />

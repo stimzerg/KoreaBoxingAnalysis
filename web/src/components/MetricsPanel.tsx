@@ -198,7 +198,7 @@ function averageScoreBreakdowns(items: RoundMetrics[]): RoundMetrics["score_brea
   };
 }
 
-function aggregateCornerMetrics(
+export function aggregateCornerMetrics(
   items: RoundMetrics[],
   corner: Corner,
 ): RoundMetrics | null {

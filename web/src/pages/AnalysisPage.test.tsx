@@ -574,4 +574,105 @@ describe("AnalysisPage", () => {
     await user.click(screen.getByRole("button", { name: "영상 업로드 & 분석하기" }));
     expect(onNavigateUpload).toHaveBeenCalledTimes(1);
   });
+
+  it("uses 2-column sidebar tabs (coaching hides unlinked events, scenes filters and seeks, metrics renders heatmaps) and collapses round editor by default", async () => {
+    const detailWithExtraEvent: SessionDetailResponse = {
+      ...SAMPLE_DETAIL,
+      key_events: [
+        ...SAMPLE_DETAIL.key_events,
+        {
+          id: "ev-unlinked",
+          round_id: "r1",
+          corner: "Red",
+          event_type: "punch",
+          start_ms: 30000,
+          end_ms: 31000,
+          peak_ms: 30400,
+          metric_value: 5.5,
+          severity: "low",
+          summary_hint: "연결되지 않은 잽 이벤트",
+          keyframe_path: null,
+        },
+      ],
+    };
+
+    fetchMock.mockImplementation((input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/sessions/sess-1") {
+        return Promise.resolve(
+          new Response(JSON.stringify(detailWithExtraEvent), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url === "/api/sessions/sess-1/poses") {
+        return Promise.resolve(
+          new Response(JSON.stringify(SAMPLE_POSES), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url === "/api/role-models") {
+        return Promise.resolve(
+          new Response(JSON.stringify([]), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    });
+
+    const user = userEvent.setup();
+    render(<AnalysisPage sessionId="sess-1" />);
+
+    // Default tab is 코칭 리포트; unlinked events are hidden there
+    expect(await screen.findByText("홍팀 종합 분석")).toBeInTheDocument();
+    expect(screen.queryByText("기타 감지된 핵심 이벤트")).not.toBeInTheDocument();
+    expect(screen.queryByText("연결되지 않은 잽 이벤트")).not.toBeInTheDocument();
+
+    // Round timeline editor inputs are collapsed by default and open via 경계 편집
+    expect(screen.queryByLabelText("1R 종료 (초)")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "경계 편집" }));
+    expect(screen.getByLabelText("1R 종료 (초)")).toBeInTheDocument();
+
+    // Video setup for scene seek verification
+    const video = screen.getByTestId("skeleton-video") as HTMLVideoElement;
+    Object.defineProperty(video, "currentTime", {
+      value: 0,
+      writable: true,
+      configurable: true,
+    });
+    Object.defineProperty(video, "readyState", {
+      value: 1,
+      writable: true,
+      configurable: true,
+    });
+
+    // Switch to 핵심 장면 tab -> shows unlinked event and jumps video (-2s @ 0.5x)
+    await user.click(screen.getByRole("tab", { name: /핵심 장면/ }));
+    expect(screen.getByText("연결되지 않은 잽 이벤트")).toBeInTheDocument();
+    const unlinkedPlay = screen
+      .getByTestId("scene-event-ev-unlinked")
+      .querySelector("button");
+    expect(unlinkedPlay).not.toBeNull();
+    await user.click(unlinkedPlay!);
+    expect(Math.round(video.currentTime * 1000)).toBe(28000);
+    expect(video.playbackRate).toBe(0.5);
+
+    // Score strip CTA switches right sidebar to 상세 지표 tab with heatmaps
+    await user.click(screen.getByRole("button", { name: "상세 지표 →" }));
+    expect(screen.getByRole("tab", { name: "상세 지표" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(screen.getByText("홍·청 대칭 지표 비교")).toBeInTheDocument();
+  });
 });

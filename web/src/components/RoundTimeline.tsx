@@ -8,6 +8,7 @@ export interface RoundTimelineProps {
   rounds: RoundSegment[];
   durationMs: number;
   currentTimeMs?: number;
+  defaultEditorOpen?: boolean;
   onSeek: (timeMs: number) => void;
   onSaved?: (res: RecomputeResponse) => void;
 }
@@ -54,11 +55,13 @@ export function RoundTimeline({
   rounds,
   durationMs,
   currentTimeMs = 0,
+  defaultEditorOpen = true,
   onSeek,
   onSaved,
 }: RoundTimelineProps) {
   const trackRef = useRef<HTMLDivElement | null>(null);
   const [draftRounds, setDraftRounds] = useState<RoundSegment[]>(rounds);
+  const [editorOpen, setEditorOpen] = useState(defaultEditorOpen);
   const [dragState, setDragState] = useState<DragState | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -155,14 +158,26 @@ export function RoundTimeline({
     <section className="panel-card round-timeline-card" aria-label="라운드 타임라인">
       <div className="timeline-header">
         <div>
-          <h2 className="panel-title" style={{ marginBottom: "0.2rem" }}>
+          <h2 className="panel-title" style={{ marginBottom: editorOpen ? "0.2rem" : 0 }}>
             라운드 타임라인
           </h2>
-          <p className="muted-text" style={{ margin: 0 }}>
-            라운드를 클릭해 이동하고, 양끝 핸들을 드래그하거나 아래 초 단위 입력으로 경계를 보정하세요.
-          </p>
+          {editorOpen ? (
+            <p className="muted-text" style={{ margin: 0 }}>
+              라운드를 클릭해 이동하고, 양끝 핸들을 드래그하거나 아래 초 단위 입력으로 경계를 보정하세요.
+            </p>
+          ) : null}
         </div>
         <div className="header-actions">
+          {draftRounds.length > 0 ? (
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              aria-expanded={editorOpen}
+              onClick={() => setEditorOpen((prev) => !prev)}
+            >
+              {editorOpen ? "편집 닫기" : "경계 편집"}
+            </button>
+          ) : null}
           {isDirty ? (
             <button
               type="button"
@@ -259,59 +274,61 @@ export function RoundTimeline({
             })}
           </div>
 
-          <div className="timeline-editor-grid">
-            {draftRounds.map((round) => {
-              const rLabel = shortRoundLabel(round);
-              return (
-                <div key={`edit-${round.id}`} className="timeline-editor-row">
-                  <span className="timeline-editor-title">
-                    {rLabel}
-                    {isPartialRound(round) ? (
-                      <span className="partial-badge" style={{ marginLeft: "0.35rem" }}>
-                        부분
-                      </span>
-                    ) : null}
-                  </span>
-                  <div className="timeline-input-pair">
-                    <label>
-                      <span>{rLabel} 시작 (초)</span>
-                      <input
-                        type="number"
-                        step="0.5"
-                        min="0"
-                        value={Number((round.start_ms / 1000).toFixed(1))}
-                        onChange={(e) => {
-                          const sec = Number(e.target.value);
-                          updateRoundEdge(
-                            round.id,
-                            "start",
-                            Number.isFinite(sec) ? sec * 1000 : 0,
-                          );
-                        }}
-                      />
-                    </label>
-                    <label>
-                      <span>{rLabel} 종료 (초)</span>
-                      <input
-                        type="number"
-                        step="0.5"
-                        min="0"
-                        value={Number((round.end_ms / 1000).toFixed(1))}
-                        onChange={(e) => {
-                          const sec = Number(e.target.value);
-                          updateRoundEdge(
-                            round.id,
-                            "end",
-                            Number.isFinite(sec) ? sec * 1000 : 0,
-                          );
-                        }}
-                      />
-                    </label>
+          {editorOpen ? (
+            <div className="timeline-editor-grid">
+              {draftRounds.map((round) => {
+                const rLabel = shortRoundLabel(round);
+                return (
+                  <div key={`edit-${round.id}`} className="timeline-editor-row">
+                    <span className="timeline-editor-title">
+                      {rLabel}
+                      {isPartialRound(round) ? (
+                        <span className="partial-badge" style={{ marginLeft: "0.35rem" }}>
+                          부분
+                        </span>
+                      ) : null}
+                    </span>
+                    <div className="timeline-input-pair">
+                      <label>
+                        <span>{rLabel} 시작 (초)</span>
+                        <input
+                          type="number"
+                          step="0.5"
+                          min="0"
+                          value={Number((round.start_ms / 1000).toFixed(1))}
+                          onChange={(e) => {
+                            const sec = Number(e.target.value);
+                            updateRoundEdge(
+                              round.id,
+                              "start",
+                              Number.isFinite(sec) ? sec * 1000 : 0,
+                            );
+                          }}
+                        />
+                      </label>
+                      <label>
+                        <span>{rLabel} 종료 (초)</span>
+                        <input
+                          type="number"
+                          step="0.5"
+                          min="0"
+                          value={Number((round.end_ms / 1000).toFixed(1))}
+                          onChange={(e) => {
+                            const sec = Number(e.target.value);
+                            updateRoundEdge(
+                              round.id,
+                              "end",
+                              Number.isFinite(sec) ? sec * 1000 : 0,
+                            );
+                          }}
+                        />
+                      </label>
+                    </div>
                   </div>
-                </div>
-              );
-            })}
-          </div>
+                );
+              })}
+            </div>
+          ) : null}
         </>
       )}
 
