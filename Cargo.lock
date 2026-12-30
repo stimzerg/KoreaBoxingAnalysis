@@ -501,6 +501,8 @@ dependencies = [
  "boxing-metrics",
  "boxing-storage",
  "boxing-vision",
+ "bytes",
+ "flate2",
  "futures-util",
  "http-body-util",
  "reqwest",

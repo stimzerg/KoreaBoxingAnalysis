@@ -221,13 +221,83 @@ pub fn parse_yolo11_output_with_nms(
     kept
 }
 
-#[cfg(feature = "onnx-dynamic")]
-pub(crate) fn letterbox_rgb_nchw(
+#[cfg(any(feature = "onnx-dynamic", test))]
+pub(crate) fn u8_norm_lut() -> &'static [f32; 256] {
+    static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut arr = [0.0_f32; 256];
+        for (i, slot) in arr.iter_mut().enumerate() {
+            *slot = i as f32 / 255.0;
+        }
+        arr
+    })
+}
+
+#[cfg(any(feature = "onnx-dynamic", test))]
+pub(crate) struct LetterboxCache {
+    width: u32,
+    height: u32,
+    dst_size: u32,
+    scale: f32,
+    pad_x: u32,
+    pad_y: u32,
+    new_w: u32,
+    new_h: u32,
+    sx_lut: Vec<usize>,
+    sy_lut: Vec<usize>,
+    direct_copy: bool,
+}
+
+#[cfg(any(feature = "onnx-dynamic", test))]
+impl LetterboxCache {
+    fn new(width: u32, height: u32, dst_size: u32) -> Self {
+        let scale = (dst_size as f32 / width as f32).min(dst_size as f32 / height as f32);
+        let new_w = ((width as f32 * scale).round() as u32).clamp(1, dst_size);
+        let new_h = ((height as f32 * scale).round() as u32).clamp(1, dst_size);
+        let pad_x = ((dst_size - new_w) as f32 * 0.5).floor() as u32;
+        let pad_y = ((dst_size - new_h) as f32 * 0.5).floor() as u32;
+        let direct_copy =
+            width == dst_size && height <= dst_size && new_w == width && new_h == height;
+
+        let (sx_lut, sy_lut) = if direct_copy {
+            (Vec::new(), Vec::new())
+        } else {
+            let max_sx = (width - 1) as f32;
+            let max_sy = (height - 1) as f32;
+            let sx = (0..new_w)
+                .map(|dx| ((dx as f32 + 0.5) / scale - 0.5).round().clamp(0.0, max_sx) as usize * 3)
+                .collect();
+            let sy = (0..new_h)
+                .map(|dy| ((dy as f32 + 0.5) / scale - 0.5).round().clamp(0.0, max_sy) as usize)
+                .collect();
+            (sx, sy)
+        };
+
+        Self {
+            width,
+            height,
+            dst_size,
+            scale,
+            pad_x,
+            pad_y,
+            new_w,
+            new_h,
+            sx_lut,
+            sy_lut,
+            direct_copy,
+        }
+    }
+}
+
+#[cfg(any(feature = "onnx-dynamic", test))]
+pub(crate) fn letterbox_rgb_nchw_into(
     rgb: &[u8],
     width: u32,
     height: u32,
     dst_size: u32,
-) -> crate::Result<(Vec<f32>, f32, (f32, f32))> {
+    buf: &mut Vec<f32>,
+    cache: &mut Option<LetterboxCache>,
+) -> crate::Result<(f32, (f32, f32))> {
     if width == 0 || height == 0 || dst_size == 0 {
         return Err(crate::VisionError::InvalidInput(
             "image dimensions and target size must be non-zero".to_string(),
@@ -244,44 +314,91 @@ pub(crate) fn letterbox_rgb_nchw(
         )));
     }
 
-    let scale = (dst_size as f32 / width as f32).min(dst_size as f32 / height as f32);
-    let new_w = ((width as f32 * scale).round() as u32).clamp(1, dst_size);
-    let new_h = ((height as f32 * scale).round() as u32).clamp(1, dst_size);
-    let pad_x = (dst_size - new_w) as f32 * 0.5;
-    let pad_y = (dst_size - new_h) as f32 * 0.5;
-    let pad_x_i = pad_x.floor() as u32;
-    let pad_y_i = pad_y.floor() as u32;
+    let plane = (dst_size as usize)
+        .checked_mul(dst_size as usize)
+        .ok_or_else(|| crate::VisionError::InvalidInput("target size overflow".to_string()))?;
+    let total_len = 3 * plane;
+    let fill = 114.0_f32 / 255.0_f32;
 
-    const INV_255: f32 = 1.0 / 255.0;
-    let plane = (dst_size as usize) * (dst_size as usize);
-    let fill = 114.0_f32 * INV_255;
-    let mut out = vec![fill; 3 * plane];
-
-    let max_sx = (width - 1) as f32;
-    let max_sy = (height - 1) as f32;
-    let sx_lut: Vec<usize> = (0..new_w)
-        .map(|dx| ((dx as f32 + 0.5) / scale - 0.5).round().clamp(0.0, max_sx) as usize * 3)
-        .collect();
-    let sy_lut: Vec<usize> = (0..new_h)
-        .map(|dy| ((dy as f32 + 0.5) / scale - 0.5).round().clamp(0.0, max_sy) as usize)
-        .collect();
-    let row_stride = width as usize * 3;
+    let needs_rebuild = !matches!(
+        cache.as_ref(),
+        Some(c) if c.width == width && c.height == height && c.dst_size == dst_size
+    );
+    if buf.len() != total_len {
+        buf.clear();
+        buf.resize(total_len, fill);
+    } else if needs_rebuild {
+        buf.fill(fill);
+    }
+    if needs_rebuild {
+        *cache = Some(LetterboxCache::new(width, height, dst_size));
+    }
+    let meta = cache.as_ref().expect("letterbox cache initialized");
+    let lut = u8_norm_lut();
     let dst_w = dst_size as usize;
+    let row_stride = width as usize * 3;
 
-    for (dy, &sy) in sy_lut.iter().enumerate() {
-        let out_y = (dy + pad_y_i as usize).min(dst_w - 1);
-        let row_out_base = out_y * dst_w;
-        let src_row = &rgb[sy * row_stride..];
-        for (dx, &src_x) in sx_lut.iter().enumerate() {
-            let out_x = (dx + pad_x_i as usize).min(dst_w - 1);
-            let dst_idx = row_out_base + out_x;
-            out[dst_idx] = src_row[src_x] as f32 * INV_255;
-            out[plane + dst_idx] = src_row[src_x + 1] as f32 * INV_255;
-            out[2 * plane + dst_idx] = src_row[src_x + 2] as f32 * INV_255;
+    let (r_plane, gb) = buf.split_at_mut(plane);
+    let (g_plane, b_plane) = gb.split_at_mut(plane);
+
+    if meta.direct_copy {
+        let copy_h = meta.new_h as usize;
+        let copy_w = meta.new_w as usize;
+        let pad_y = meta.pad_y as usize;
+        let pad_x = meta.pad_x as usize;
+        for dy in 0..copy_h {
+            let out_y = (dy + pad_y).min(dst_w - 1);
+            let row_base = out_y * dst_w + pad_x;
+            let src_row = &rgb[dy * row_stride..dy * row_stride + copy_w * 3];
+            let r_row = &mut r_plane[row_base..row_base + copy_w];
+            let g_row = &mut g_plane[row_base..row_base + copy_w];
+            let b_row = &mut b_plane[row_base..row_base + copy_w];
+            for dx in 0..copy_w {
+                let s = dx * 3;
+                r_row[dx] = lut[src_row[s] as usize];
+                g_row[dx] = lut[src_row[s + 1] as usize];
+                b_row[dx] = lut[src_row[s + 2] as usize];
+            }
+        }
+    } else {
+        let pad_y = meta.pad_y as usize;
+        let pad_x = meta.pad_x as usize;
+        for (dy, &sy) in meta.sy_lut.iter().enumerate() {
+            let out_y = (dy + pad_y).min(dst_w - 1);
+            let row_out_base = out_y * dst_w;
+            let src_row = &rgb[sy * row_stride..];
+            for (dx, &src_x) in meta.sx_lut.iter().enumerate() {
+                let out_x = (dx + pad_x).min(dst_w - 1);
+                let dst_idx = row_out_base + out_x;
+                r_plane[dst_idx] = lut[src_row[src_x] as usize];
+                g_plane[dst_idx] = lut[src_row[src_x + 1] as usize];
+                b_plane[dst_idx] = lut[src_row[src_x + 2] as usize];
+            }
         }
     }
 
-    Ok((out, scale, (pad_x_i as f32, pad_y_i as f32)))
+    Ok((meta.scale, (meta.pad_x as f32, meta.pad_y as f32)))
+}
+
+#[cfg(test)]
+pub(crate) fn letterbox_rgb_nchw(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    dst_size: u32,
+) -> crate::Result<(Vec<f32>, f32, (f32, f32))> {
+    let mut buf = Vec::new();
+    let mut cache = None;
+    let (scale, pad) = letterbox_rgb_nchw_into(rgb, width, height, dst_size, &mut buf, &mut cache)?;
+    Ok((buf, scale, pad))
+}
+
+#[cfg(feature = "onnx-dynamic")]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OnnxSessionTuning {
+    pub intra_threads: Option<usize>,
+    pub inter_threads: Option<usize>,
+    pub allow_intra_spinning: Option<bool>,
 }
 
 #[cfg(feature = "onnx-dynamic")]
@@ -291,13 +408,14 @@ mod onnx_impl {
     use boxing_domain::DetectedPerson;
     use ort::environment::Environment;
     use ort::ep::ExecutionProviderDispatch;
+    use ort::session::builder::GraphOptimizationLevel;
     use ort::session::Session;
-    use ort::value::Tensor;
+    use ort::value::TensorRef;
 
     use crate::detector::PoseDetector;
     use crate::yolo_ort::{
-        letterbox_rgb_nchw, parse_yolo11_output_with_nms, parse_yolo26_output,
-        DEFAULT_NMS_IOU_THRESH, YOLO11_CHANNELS, YOLO26_STRIDE,
+        letterbox_rgb_nchw_into, parse_yolo11_output_with_nms, parse_yolo26_output,
+        LetterboxCache, OnnxSessionTuning, DEFAULT_NMS_IOU_THRESH, YOLO11_CHANNELS, YOLO26_STRIDE,
     };
     use crate::{Result, VisionError};
 
@@ -310,6 +428,8 @@ mod onnx_impl {
         input_size: u32,
         conf_thresh: f32,
         iou_thresh: f32,
+        input_buf: Vec<f32>,
+        letterbox_cache: Option<LetterboxCache>,
     }
 
     impl YoloPoseOnnxDetector {
@@ -329,9 +449,29 @@ mod onnx_impl {
             model_id: impl Into<String>,
             input_size: u32,
             conf_thresh: f32,
+            tuning: OnnxSessionTuning,
         ) -> Result<Self> {
-            let session = Session::builder(&env)
+            let mut builder = Session::builder(&env)
                 .map_err(|e| VisionError::OnnxRuntime(e.to_string()))?
+                .with_optimization_level(GraphOptimizationLevel::All)
+                .map_err(|e| VisionError::OnnxRuntime(e.to_string()))?
+                .with_memory_pattern(true)
+                .map_err(|e| VisionError::OnnxRuntime(e.to_string()))?
+                .with_inter_threads(tuning.inter_threads.unwrap_or(1).max(1))
+                .map_err(|e| VisionError::OnnxRuntime(e.to_string()))?;
+
+            if let Some(intra) = tuning.intra_threads.filter(|&n| n > 0) {
+                builder = builder
+                    .with_intra_threads(intra)
+                    .map_err(|e| VisionError::OnnxRuntime(e.to_string()))?;
+            }
+            if let Some(spin) = tuning.allow_intra_spinning {
+                builder = builder
+                    .with_intra_op_spinning(spin)
+                    .map_err(|e| VisionError::OnnxRuntime(e.to_string()))?;
+            }
+
+            let session = builder
                 .with_execution_providers(Self::build_providers())
                 .map_err(|e| VisionError::OnnxRuntime(e.to_string()))?
                 .commit_from_file(model_path)
@@ -344,6 +484,8 @@ mod onnx_impl {
                 input_size: input_size.max(32),
                 conf_thresh,
                 iou_thresh: DEFAULT_NMS_IOU_THRESH,
+                input_buf: Vec::new(),
+                letterbox_cache: None,
             })
         }
 
@@ -353,8 +495,31 @@ mod onnx_impl {
             input_size: u32,
             conf_thresh: f32,
         ) -> Result<Self> {
+            Self::load_with_tuning(
+                model_path,
+                model_id,
+                input_size,
+                conf_thresh,
+                OnnxSessionTuning::default(),
+            )
+        }
+
+        pub fn load_with_tuning(
+            model_path: impl AsRef<Path>,
+            model_id: impl Into<String>,
+            input_size: u32,
+            conf_thresh: f32,
+            tuning: OnnxSessionTuning,
+        ) -> Result<Self> {
             let env = crate::ort_env::get_or_init_default()?;
-            Self::build_from_env(env, model_path.as_ref(), model_id, input_size, conf_thresh)
+            Self::build_from_env(
+                env,
+                model_path.as_ref(),
+                model_id,
+                input_size,
+                conf_thresh,
+                tuning,
+            )
         }
 
         pub fn load_with_runtime(
@@ -364,8 +529,33 @@ mod onnx_impl {
             input_size: u32,
             conf_thresh: f32,
         ) -> Result<Self> {
+            Self::load_with_runtime_and_tuning(
+                runtime_lib_path,
+                model_path,
+                model_id,
+                input_size,
+                conf_thresh,
+                OnnxSessionTuning::default(),
+            )
+        }
+
+        pub fn load_with_runtime_and_tuning(
+            runtime_lib_path: impl AsRef<Path>,
+            model_path: impl AsRef<Path>,
+            model_id: impl Into<String>,
+            input_size: u32,
+            conf_thresh: f32,
+            tuning: OnnxSessionTuning,
+        ) -> Result<Self> {
             let env = crate::ort_env::get_or_init_from(runtime_lib_path.as_ref())?;
-            Self::build_from_env(env, model_path.as_ref(), model_id, input_size, conf_thresh)
+            Self::build_from_env(
+                env,
+                model_path.as_ref(),
+                model_id,
+                input_size,
+                conf_thresh,
+                tuning,
+            )
         }
 
         pub fn with_iou_thresh(mut self, iou_thresh: f32) -> Self {
@@ -380,15 +570,21 @@ mod onnx_impl {
         }
 
         fn detect(&mut self, rgb: &[u8], width: u32, height: u32) -> Result<Vec<DetectedPerson>> {
-            let (input_data, scale, pad) =
-                letterbox_rgb_nchw(rgb, width, height, self.input_size)?;
+            let (scale, pad) = letterbox_rgb_nchw_into(
+                rgb,
+                width,
+                height,
+                self.input_size,
+                &mut self.input_buf,
+                &mut self.letterbox_cache,
+            )?;
             let shape = [
                 1usize,
                 3usize,
                 self.input_size as usize,
                 self.input_size as usize,
             ];
-            let input_tensor = Tensor::from_array((shape, input_data))
+            let input_tensor = TensorRef::from_array_view((shape, self.input_buf.as_slice()))
                 .map_err(|e| VisionError::OnnxRuntime(e.to_string()))?;
 
             let outputs = self
@@ -434,3 +630,49 @@ mod onnx_impl {
 
 #[cfg(feature = "onnx-dynamic")]
 pub use onnx_impl::YoloPoseOnnxDetector;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn letterbox_rgb_nchw_into_reuses_buffer_and_handles_direct_copy_fast_path() {
+        let width = 640u32;
+        let height = 360u32;
+        let dst = 640u32;
+        let rgb_a: Vec<u8> = (0..(width * height * 3) as usize)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let rgb_b: Vec<u8> = (0..(width * height * 3) as usize)
+            .map(|i| ((i * 3 + 17) % 256) as u8)
+            .collect();
+
+        let mut buf = Vec::new();
+        let mut cache = None;
+        let (scale1, pad1) =
+            letterbox_rgb_nchw_into(&rgb_a, width, height, dst, &mut buf, &mut cache).unwrap();
+        assert!((scale1 - 1.0).abs() < 1e-6);
+        assert_eq!(pad1, (0.0, 140.0));
+        assert!(cache.as_ref().unwrap().direct_copy);
+        let plane = (dst * dst) as usize;
+        assert!((buf[0] - 114.0 / 255.0).abs() < 1e-6);
+        assert!((buf[140 * dst as usize] - rgb_a[0] as f32 / 255.0).abs() < 1e-6);
+        assert!((buf[plane + 140 * dst as usize] - rgb_a[1] as f32 / 255.0).abs() < 1e-6);
+        assert!((buf[2 * plane + 140 * dst as usize] - rgb_a[2] as f32 / 255.0).abs() < 1e-6);
+
+        let ptr_before = buf.as_ptr();
+        let (scale2, pad2) =
+            letterbox_rgb_nchw_into(&rgb_b, width, height, dst, &mut buf, &mut cache).unwrap();
+        assert_eq!(buf.as_ptr(), ptr_before, "buffer should be reused without realloc");
+        assert_eq!((scale2, pad2), (scale1, pad1));
+        assert!((buf[0] - 114.0 / 255.0).abs() < 1e-6, "padding must stay intact");
+        assert!((buf[140 * dst as usize] - rgb_b[0] as f32 / 255.0).abs() < 1e-6);
+
+        // Fresh general path should match dimensions rebuild cleanly
+        let (fresh, s3, p3) = letterbox_rgb_nchw(&rgb_b, width, height, dst).unwrap();
+        assert_eq!((s3, p3), (scale2, pad2));
+        assert_eq!(fresh, buf);
+    }
+}
+
+

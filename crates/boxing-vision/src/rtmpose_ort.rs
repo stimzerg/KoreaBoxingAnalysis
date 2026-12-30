@@ -126,9 +126,9 @@ fn sample_rgb_zero_padded(rgb: &[u8], width: i32, height: i32, x: i32, y: i32) -
 }
 
 /// Bilinearly crops `[cx - scale[0]/2, cx + scale[0]/2] x [cy - scale[1]/2, cy + scale[1]/2]`
-/// into NCHW `[3, input_h, input_w]` normalized with ImageNet RGB mean/std.
-/// Pixels outside image boundaries are zero-filled before normalization.
-pub fn crop_resize_rgb_imagenet_nchw(
+/// into an existing NCHW `[3, input_h, input_w]` buffer normalized with ImageNet RGB mean/std.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn crop_resize_rgb_imagenet_nchw_into(
     rgb: &[u8],
     width: u32,
     height: u32,
@@ -136,7 +136,8 @@ pub fn crop_resize_rgb_imagenet_nchw(
     scale: [f32; 2],
     input_w: u32,
     input_h: u32,
-) -> Result<Vec<f32>> {
+    out: &mut Vec<f32>,
+) -> Result<()> {
     validate_rgb_buffer(rgb, width, height)?;
     if input_w == 0 || input_h == 0 {
         return Err(VisionError::InvalidInput(
@@ -154,7 +155,11 @@ pub fn crop_resize_rgb_imagenet_nchw(
     let plane = (input_w as usize)
         .checked_mul(input_h as usize)
         .ok_or_else(|| VisionError::InvalidInput("crop target dimensions overflow".to_string()))?;
-    let mut out = vec![0.0_f32; 3 * plane];
+    let total_len = 3 * plane;
+    if out.len() != total_len {
+        out.clear();
+        out.resize(total_len, 0.0_f32);
+    }
 
     let x0 = center[0] - scale[0] * 0.5;
     let y0 = center[1] - scale[1] * 0.5;
@@ -163,12 +168,16 @@ pub fn crop_resize_rgb_imagenet_nchw(
     let iw = width as i32;
     let ih = height as i32;
 
+    let (r_plane, gb) = out.split_at_mut(plane);
+    let (g_plane, b_plane) = gb.split_at_mut(plane);
+
     for dy in 0..input_h as usize {
         let sy = y0 + (dy as f32 + 0.5) * step_y - 0.5;
         let fy = sy.floor();
         let wy = sy - fy;
         let y_low = fy as i32;
         let y_high = y_low + 1;
+        let row_base = dy * input_w as usize;
 
         for dx in 0..input_w as usize {
             let sx = x0 + (dx as f32 + 0.5) * step_x - 0.5;
@@ -182,16 +191,43 @@ pub fn crop_resize_rgb_imagenet_nchw(
             let p01 = sample_rgb_zero_padded(rgb, iw, ih, x_low, y_high);
             let p11 = sample_rgb_zero_padded(rgb, iw, ih, x_high, y_high);
 
-            let dst_idx = dy * input_w as usize + dx;
-            for ch in 0..3 {
-                let top = p00[ch] * (1.0 - wx) + p10[ch] * wx;
-                let bot = p01[ch] * (1.0 - wx) + p11[ch] * wx;
-                let val = top * (1.0 - wy) + bot * wy;
-                out[ch * plane + dst_idx] = (val - IMAGENET_RGB_MEAN[ch]) / IMAGENET_RGB_STD[ch];
-            }
+            let dst_idx = row_base + dx;
+            let w0 = 1.0 - wx;
+            let wy0 = 1.0 - wy;
+            r_plane[dst_idx] = (((p00[0] * w0 + p10[0] * wx) * wy0
+                + (p01[0] * w0 + p11[0] * wx) * wy)
+                - IMAGENET_RGB_MEAN[0])
+                / IMAGENET_RGB_STD[0];
+            g_plane[dst_idx] = (((p00[1] * w0 + p10[1] * wx) * wy0
+                + (p01[1] * w0 + p11[1] * wx) * wy)
+                - IMAGENET_RGB_MEAN[1])
+                / IMAGENET_RGB_STD[1];
+            b_plane[dst_idx] = (((p00[2] * w0 + p10[2] * wx) * wy0
+                + (p01[2] * w0 + p11[2] * wx) * wy)
+                - IMAGENET_RGB_MEAN[2])
+                / IMAGENET_RGB_STD[2];
         }
     }
 
+    Ok(())
+}
+
+/// Bilinearly crops `[cx - scale[0]/2, cx + scale[0]/2] x [cy - scale[1]/2, cy + scale[1]/2]`
+/// into NCHW `[3, input_h, input_w]` normalized with ImageNet RGB mean/std.
+/// Pixels outside image boundaries are zero-filled before normalization.
+pub fn crop_resize_rgb_imagenet_nchw(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    center: [f32; 2],
+    scale: [f32; 2],
+    input_w: u32,
+    input_h: u32,
+) -> Result<Vec<f32>> {
+    let mut out = Vec::new();
+    crop_resize_rgb_imagenet_nchw_into(
+        rgb, width, height, center, scale, input_w, input_h, &mut out,
+    )?;
     Ok(out)
 }
 
@@ -205,6 +241,99 @@ fn preprocess_channel(val: f32, ch: usize, preprocess: PersonDetectorPreprocess)
     }
 }
 
+pub(crate) struct TopLeftLetterboxCache {
+    width: u32,
+    height: u32,
+    dst_size: u32,
+    preprocess: PersonDetectorPreprocess,
+    scale: f32,
+    sx_lut: Vec<usize>,
+    sy_lut: Vec<usize>,
+}
+
+pub(crate) fn letterbox_top_left_rgb_nchw_into(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    dst_size: u32,
+    preprocess: PersonDetectorPreprocess,
+    out: &mut Vec<f32>,
+    cache: &mut Option<TopLeftLetterboxCache>,
+) -> Result<(f32, (f32, f32))> {
+    validate_rgb_buffer(rgb, width, height)?;
+    if dst_size == 0 {
+        return Err(VisionError::InvalidInput(
+            "detector target size must be non-zero".to_string(),
+        ));
+    }
+
+    let plane = (dst_size as usize)
+        .checked_mul(dst_size as usize)
+        .ok_or_else(|| VisionError::InvalidInput("detector target size overflow".to_string()))?;
+    let total_len = 3 * plane;
+
+    let needs_rebuild = !matches!(
+        cache.as_ref(),
+        Some(c)
+            if c.width == width
+                && c.height == height
+                && c.dst_size == dst_size
+                && c.preprocess == preprocess
+    );
+    let fill_needed = needs_rebuild || out.len() != total_len;
+    if out.len() != total_len {
+        out.clear();
+        out.resize(total_len, 0.0_f32);
+    }
+    if fill_needed {
+        for ch in 0..3 {
+            let fill = preprocess_channel(LETTERBOX_FILL_VALUE, ch, preprocess);
+            out[ch * plane..(ch + 1) * plane].fill(fill);
+        }
+    }
+    if needs_rebuild {
+        let scale = (dst_size as f32 / width as f32).min(dst_size as f32 / height as f32);
+        let new_w = ((width as f32 * scale).round() as u32).clamp(1, dst_size);
+        let new_h = ((height as f32 * scale).round() as u32).clamp(1, dst_size);
+        let max_sx = (width - 1) as f32;
+        let max_sy = (height - 1) as f32;
+        let sx_lut: Vec<usize> = (0..new_w)
+            .map(|dx| ((dx as f32 + 0.5) / scale - 0.5).round().clamp(0.0, max_sx) as usize * 3)
+            .collect();
+        let sy_lut: Vec<usize> = (0..new_h)
+            .map(|dy| ((dy as f32 + 0.5) / scale - 0.5).round().clamp(0.0, max_sy) as usize)
+            .collect();
+        *cache = Some(TopLeftLetterboxCache {
+            width,
+            height,
+            dst_size,
+            preprocess,
+            scale,
+            sx_lut,
+            sy_lut,
+        });
+    }
+
+    let meta = cache.as_ref().expect("top-left letterbox cache initialized");
+    let row_stride = width as usize * 3;
+    let dst_w = dst_size as usize;
+    let (r_plane, gb) = out.split_at_mut(plane);
+    let (g_plane, b_plane) = gb.split_at_mut(plane);
+
+    for (dy, &sy) in meta.sy_lut.iter().enumerate() {
+        let row_out_base = dy * dst_w;
+        let src_row = &rgb[sy * row_stride..];
+        for (dx, &src_x) in meta.sx_lut.iter().enumerate() {
+            let dst_idx = row_out_base + dx;
+            r_plane[dst_idx] = preprocess_channel(src_row[src_x] as f32, 0, preprocess);
+            g_plane[dst_idx] = preprocess_channel(src_row[src_x + 1] as f32, 1, preprocess);
+            b_plane[dst_idx] = preprocess_channel(src_row[src_x + 2] as f32, 2, preprocess);
+        }
+    }
+
+    Ok((meta.scale, (0.0, 0.0)))
+}
+
 /// Top-left letterbox resize for OpenMMLab RTMDet / YOLOX person detectors (`pad = (0.0, 0.0)`).
 pub fn letterbox_top_left_rgb_nchw(
     rgb: &[u8],
@@ -213,50 +342,11 @@ pub fn letterbox_top_left_rgb_nchw(
     dst_size: u32,
     preprocess: PersonDetectorPreprocess,
 ) -> Result<(Vec<f32>, f32, (f32, f32))> {
-    validate_rgb_buffer(rgb, width, height)?;
-    if dst_size == 0 {
-        return Err(VisionError::InvalidInput(
-            "detector target size must be non-zero".to_string(),
-        ));
-    }
-
-    let scale = (dst_size as f32 / width as f32).min(dst_size as f32 / height as f32);
-    let new_w = ((width as f32 * scale).round() as u32).clamp(1, dst_size);
-    let new_h = ((height as f32 * scale).round() as u32).clamp(1, dst_size);
-
-    let plane = (dst_size as usize)
-        .checked_mul(dst_size as usize)
-        .ok_or_else(|| VisionError::InvalidInput("detector target size overflow".to_string()))?;
-    let mut out = vec![0.0_f32; 3 * plane];
-    for ch in 0..3 {
-        let fill = preprocess_channel(LETTERBOX_FILL_VALUE, ch, preprocess);
-        out[ch * plane..(ch + 1) * plane].fill(fill);
-    }
-
-    let max_sx = (width - 1) as f32;
-    let max_sy = (height - 1) as f32;
-    let sx_lut: Vec<usize> = (0..new_w)
-        .map(|dx| ((dx as f32 + 0.5) / scale - 0.5).round().clamp(0.0, max_sx) as usize * 3)
-        .collect();
-    let sy_lut: Vec<usize> = (0..new_h)
-        .map(|dy| ((dy as f32 + 0.5) / scale - 0.5).round().clamp(0.0, max_sy) as usize)
-        .collect();
-    let row_stride = width as usize * 3;
-    let dst_w = dst_size as usize;
-
-    for (dy, &sy) in sy_lut.iter().enumerate() {
-        let row_out_base = dy * dst_w;
-        let src_row = &rgb[sy * row_stride..];
-        for (dx, &src_x) in sx_lut.iter().enumerate() {
-            let dst_idx = row_out_base + dx;
-            for ch in 0..3 {
-                out[ch * plane + dst_idx] =
-                    preprocess_channel(src_row[src_x + ch] as f32, ch, preprocess);
-            }
-        }
-    }
-
-    Ok((out, scale, (0.0, 0.0)))
+    let mut out = Vec::new();
+    let mut cache = None;
+    let (scale, pad) =
+        letterbox_top_left_rgb_nchw_into(rgb, width, height, dst_size, preprocess, &mut out, &mut cache)?;
+    Ok((out, scale, pad))
 }
 
 fn finite_argmax(slice: &[f32]) -> Option<(usize, f32)> {
@@ -524,16 +614,18 @@ mod onnx_impl {
     use boxing_domain::DetectedPerson;
     use ort::environment::Environment;
     use ort::ep::ExecutionProviderDispatch;
+    use ort::session::builder::GraphOptimizationLevel;
     use ort::session::Session;
-    use ort::value::Tensor;
+    use ort::value::TensorRef;
 
     use crate::detector::PoseDetector;
     use crate::rtmpose_ort::{
         apply_nms, assemble_top_down_detections, compute_bbox_center_scale,
-        crop_resize_rgb_imagenet_nchw, decode_simcc_keypoints, letterbox_top_left_rgb_nchw,
-        parse_rtmdet_person_output, parse_yolox_person_output, unscale_bbox, PersonBbox,
-        PersonDetectorPreprocess, DEFAULT_NMS_IOU_THRESH, NUM_KEYPOINTS,
-        RTMPOSE_DEFAULT_BBOX_PADDING, RTMPOSE_DEFAULT_INPUT_H, RTMPOSE_DEFAULT_INPUT_W,
+        crop_resize_rgb_imagenet_nchw_into, decode_simcc_keypoints,
+        letterbox_top_left_rgb_nchw_into, parse_rtmdet_person_output, parse_yolox_person_output,
+        unscale_bbox, PersonBbox, PersonDetectorPreprocess, TopLeftLetterboxCache,
+        DEFAULT_NMS_IOU_THRESH, NUM_KEYPOINTS, RTMPOSE_DEFAULT_BBOX_PADDING,
+        RTMPOSE_DEFAULT_INPUT_H, RTMPOSE_DEFAULT_INPUT_W,
     };
     use crate::{Result, VisionError};
 
@@ -553,6 +645,9 @@ mod onnx_impl {
         conf_thresh: f32,
         iou_thresh: f32,
         max_persons: usize,
+        det_input_buf: Vec<f32>,
+        det_cache: Option<TopLeftLetterboxCache>,
+        pose_input_buf: Vec<f32>,
     }
 
     fn parse_channel_first_person_output(
@@ -631,6 +726,12 @@ mod onnx_impl {
         fn build_session(env: &Environment, model_path: &Path) -> Result<Session> {
             Session::builder(env)
                 .map_err(|e| VisionError::OnnxRuntime(e.to_string()))?
+                .with_optimization_level(GraphOptimizationLevel::All)
+                .map_err(|e| VisionError::OnnxRuntime(e.to_string()))?
+                .with_memory_pattern(true)
+                .map_err(|e| VisionError::OnnxRuntime(e.to_string()))?
+                .with_inter_threads(1)
+                .map_err(|e| VisionError::OnnxRuntime(e.to_string()))?
                 .with_execution_providers(Self::build_providers())
                 .map_err(|e| VisionError::OnnxRuntime(e.to_string()))?
                 .commit_from_file(model_path)
@@ -660,6 +761,9 @@ mod onnx_impl {
                 conf_thresh,
                 iou_thresh: DEFAULT_NMS_IOU_THRESH,
                 max_persons: DEFAULT_MAX_PERSONS,
+                det_input_buf: Vec::new(),
+                det_cache: None,
+                pose_input_buf: Vec::new(),
             })
         }
 
@@ -721,12 +825,14 @@ mod onnx_impl {
             width: u32,
             height: u32,
         ) -> Result<Vec<PersonBbox>> {
-            let (det_input, scale, pad) = letterbox_top_left_rgb_nchw(
+            let (scale, pad) = letterbox_top_left_rgb_nchw_into(
                 rgb,
                 width,
                 height,
                 self.det_input_size,
                 self.det_preprocess,
+                &mut self.det_input_buf,
+                &mut self.det_cache,
             )?;
             let det_shape = [
                 1usize,
@@ -734,7 +840,7 @@ mod onnx_impl {
                 self.det_input_size as usize,
                 self.det_input_size as usize,
             ];
-            let det_tensor = Tensor::from_array((det_shape, det_input))
+            let det_tensor = TensorRef::from_array_view((det_shape, self.det_input_buf.as_slice()))
                 .map_err(|e| VisionError::OnnxRuntime(e.to_string()))?;
             let outputs = self
                 .detector_session
@@ -830,7 +936,7 @@ mod onnx_impl {
                     continue;
                 };
 
-                let crop = crop_resize_rgb_imagenet_nchw(
+                crop_resize_rgb_imagenet_nchw_into(
                     rgb,
                     width,
                     height,
@@ -838,6 +944,7 @@ mod onnx_impl {
                     scale,
                     self.pose_input_w,
                     self.pose_input_h,
+                    &mut self.pose_input_buf,
                 )?;
                 let pose_shape = [
                     1usize,
@@ -845,8 +952,9 @@ mod onnx_impl {
                     self.pose_input_h as usize,
                     self.pose_input_w as usize,
                 ];
-                let pose_tensor = Tensor::from_array((pose_shape, crop))
-                    .map_err(|e| VisionError::OnnxRuntime(e.to_string()))?;
+                let pose_tensor =
+                    TensorRef::from_array_view((pose_shape, self.pose_input_buf.as_slice()))
+                        .map_err(|e| VisionError::OnnxRuntime(e.to_string()))?;
                 let outputs = self
                     .pose_session
                     .run(ort::inputs![pose_tensor])

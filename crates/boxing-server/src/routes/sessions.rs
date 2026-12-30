@@ -896,20 +896,55 @@ pub(crate) fn restore_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<
     Ok(())
 }
 
+fn if_none_match_hit(headers: &HeaderMap, etag: &str) -> bool {
+    let Some(raw) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    raw.split(',').any(|part| {
+        let candidate = part.trim();
+        candidate == "*"
+            || candidate == etag
+            || candidate.strip_prefix("W/").is_some_and(|w| w == etag)
+    })
+}
+
+fn client_accepts_gzip(headers: &HeaderMap) -> bool {
+    let Some(raw) = headers.get(header::ACCEPT_ENCODING).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    raw.split(',').any(|part| {
+        let mut iter = part.split(';');
+        let enc = iter.next().unwrap_or_default().trim();
+        if !enc.eq_ignore_ascii_case("gzip") {
+            return false;
+        }
+        for param in iter {
+            let p = param.trim();
+            if let Some(qval) = p.strip_prefix("q=").or_else(|| p.strip_prefix("Q=")) {
+                if let Ok(q) = qval.trim().parse::<f32>() {
+                    return q > 0.0;
+                }
+            }
+        }
+        true
+    })
+}
+
 pub async fn get_session_poses(
     State(state): State<AppState>,
     AppPath(id): AppPath<String>,
     AppQuery(query): AppQuery<PosesQuery>,
-) -> ApiResult<Json<PosesResponse>> {
+    headers: HeaderMap,
+) -> ApiResult<Response> {
     let session = state
         .repo
         .get_session(&id)
         .await?
         .ok_or_else(|| ApiError::not_found("SESSION_NOT_FOUND", format!("Session '{id}' not found")))?;
     let pose_path = resolve_pose_cache_path(&state, &session).await?;
-    let bpose = state.read_bpose_cached(&pose_path).await?;
+    let handle = state.read_bpose_handle_cached(&pose_path).await?;
 
-    let frames = if let Some(round_id) = query
+    if let Some(round_id) = query
         .round_id
         .as_deref()
         .map(str::trim)
@@ -919,20 +954,80 @@ pub async fn get_session_poses(
         let round = rounds.into_iter().find(|r| r.id == round_id).ok_or_else(|| {
             ApiError::not_found("ROUND_NOT_FOUND", format!("Round '{round_id}' not found"))
         })?;
-        bpose
-            .frames
-            .iter()
-            .filter(|f| f.pts_ms >= round.start_ms && f.pts_ms <= round.end_ms)
-            .cloned()
-            .collect()
-    } else {
-        bpose.frames.clone()
-    };
+        let bpose = handle.data;
+        let start_ms = round.start_ms;
+        let end_ms = round.end_ms;
+        let json_vec = tokio::task::spawn_blocking(move || {
+            #[derive(Serialize)]
+            struct PosesResponseRef<'a> {
+                header: &'a BposeHeader,
+                frames: Vec<&'a PoseFrame>,
+            }
+            let frames: Vec<&PoseFrame> = bpose
+                .frames
+                .iter()
+                .filter(|f| f.pts_ms >= start_ms && f.pts_ms <= end_ms)
+                .collect();
+            serde_json::to_vec(&PosesResponseRef {
+                header: &bpose.header,
+                frames,
+            })
+            .map_err(|e| format!("serialize filtered poses json: {e}"))
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("serialize poses task failed: {e}")))?
+        .map_err(ApiError::internal)?;
 
-    Ok(Json(PosesResponse {
-        header: bpose.header.clone(),
-        frames,
-    }))
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))
+            .header(header::CONTENT_LENGTH, json_vec.len().to_string())
+            .body(Body::from(json_vec))
+            .map_err(|e| ApiError::internal(format!("build poses response: {e}")));
+    }
+
+    let etag_val = HeaderValue::from_str(&handle.etag)
+        .map_err(|e| ApiError::internal(format!("invalid etag header: {e}")))?;
+
+    if if_none_match_hit(&headers, &handle.etag) {
+        return Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::ETAG, etag_val)
+            .header(header::CACHE_CONTROL, HeaderValue::from_static("private, no-cache"))
+            .header(header::VARY, HeaderValue::from_static("accept-encoding"))
+            .body(Body::empty())
+            .map_err(|e| ApiError::internal(format!("build 304 response: {e}")));
+    }
+
+    let payload = handle
+        .get_or_build_payload()
+        .await
+        .map_err(ApiError::internal)?;
+
+    if client_accepts_gzip(&headers) {
+        let len = payload.gzip.len();
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))
+            .header(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"))
+            .header(header::CONTENT_LENGTH, len.to_string())
+            .header(header::ETAG, etag_val)
+            .header(header::CACHE_CONTROL, HeaderValue::from_static("private, no-cache"))
+            .header(header::VARY, HeaderValue::from_static("accept-encoding"))
+            .body(Body::from(payload.gzip.clone()))
+            .map_err(|e| ApiError::internal(format!("build gzipped poses response: {e}")))
+    } else {
+        let len = payload.json.len();
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))
+            .header(header::CONTENT_LENGTH, len.to_string())
+            .header(header::ETAG, etag_val)
+            .header(header::CACHE_CONTROL, HeaderValue::from_static("private, no-cache"))
+            .header(header::VARY, HeaderValue::from_static("accept-encoding"))
+            .body(Body::from(payload.json.clone()))
+            .map_err(|e| ApiError::internal(format!("build poses response: {e}")))
+    }
 }
 
 pub async fn patch_session_rounds(

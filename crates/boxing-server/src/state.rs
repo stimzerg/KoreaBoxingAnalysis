@@ -1,22 +1,79 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::jobs::{JobRuntimeOverrides, JobScheduler};
 use crate::runtime_mgr::{default_manifest, RuntimeManager, RuntimeManifest};
 use boxing_coach::RoleModelCatalog;
-use boxing_storage::{read_bpose, BposeFile, SecretStore, StorageError, StorageRepo};
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+use boxing_domain::PoseFrame;
+use boxing_storage::{read_bpose, BposeFile, BposeHeader, SecretStore, StorageError, StorageRepo};
+use bytes::Bytes;
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use serde::Serialize;
+use std::io::Write;
+use tokio::sync::{Mutex as AsyncMutex, OnceCell, OwnedMutexGuard};
 
 const MAX_CACHED_BPOSE_ENTRIES: usize = 3;
+
+pub(crate) struct CachedPosesPayload {
+    pub json: Bytes,
+    pub gzip: Bytes,
+}
+
+#[derive(Clone)]
+pub(crate) struct CachedBposeHandle {
+    pub data: Arc<BposeFile>,
+    pub etag: String,
+    payload_cell: Arc<OnceCell<Arc<CachedPosesPayload>>>,
+}
+
+impl CachedBposeHandle {
+    pub async fn get_or_build_payload(&self) -> Result<Arc<CachedPosesPayload>, String> {
+        let data = self.data.clone();
+        self.payload_cell
+            .get_or_try_init(|| async move {
+                tokio::task::spawn_blocking(move || {
+                    #[derive(Serialize)]
+                    struct PosesRef<'a> {
+                        header: &'a BposeHeader,
+                        frames: &'a [PoseFrame],
+                    }
+
+                    let json_vec = serde_json::to_vec(&PosesRef {
+                        header: &data.header,
+                        frames: &data.frames,
+                    })
+                    .map_err(|e| format!("serialize poses json: {e}"))?;
+
+                    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+                    encoder
+                        .write_all(&json_vec)
+                        .map_err(|e| format!("gzip poses json: {e}"))?;
+                    let gzip_vec = encoder
+                        .finish()
+                        .map_err(|e| format!("finish gzip poses json: {e}"))?;
+
+                    Ok::<_, String>(Arc::new(CachedPosesPayload {
+                        json: Bytes::from(json_vec),
+                        gzip: Bytes::from(gzip_vec),
+                    }))
+                })
+                .await
+                .map_err(|e| format!("build poses payload task failed: {e}"))?
+            })
+            .await
+            .map(Arc::clone)
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct CachedBposeEntry {
     path: PathBuf,
     file_len: u64,
     modified: Option<SystemTime>,
-    data: Arc<BposeFile>,
+    handle: CachedBposeHandle,
 }
 
 pub(crate) type BposeCache = Arc<Mutex<Vec<CachedBposeEntry>>>;
@@ -149,10 +206,10 @@ impl AppState {
         mutex.lock_owned().await
     }
 
-    pub async fn read_bpose_cached(
+    pub(crate) async fn read_bpose_handle_cached(
         &self,
         path: &Path,
-    ) -> std::result::Result<Arc<BposeFile>, StorageError> {
+    ) -> std::result::Result<CachedBposeHandle, StorageError> {
         let meta = tokio::fs::metadata(path).await?;
         let file_len = meta.len();
         let modified = meta.modified().ok();
@@ -167,9 +224,9 @@ impl AppState {
                 e.path == key_path && e.file_len == file_len && e.modified == modified
             }) {
                 let entry = guard.remove(pos);
-                let data = entry.data.clone();
+                let handle = entry.handle.clone();
                 guard.push(entry);
-                return Ok(data);
+                return Ok(handle);
             }
         }
 
@@ -177,7 +234,16 @@ impl AppState {
         let loaded = tokio::task::spawn_blocking(move || read_bpose(&read_path))
             .await
             .map_err(|e| StorageError::InvalidBpose(format!("pose read task failed: {e}")))??;
-        let data = Arc::new(loaded);
+        let mod_nanos = modified
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let etag = format!("\"bpose-{file_len}-{mod_nanos}-{}\"", loaded.header.frame_count);
+        let handle = CachedBposeHandle {
+            data: Arc::new(loaded),
+            etag,
+            payload_cell: Arc::new(OnceCell::new()),
+        };
 
         {
             let mut guard = self
@@ -192,11 +258,18 @@ impl AppState {
                 path: key_path,
                 file_len,
                 modified,
-                data: data.clone(),
+                handle: handle.clone(),
             });
         }
 
-        Ok(data)
+        Ok(handle)
+    }
+
+    pub async fn read_bpose_cached(
+        &self,
+        path: &Path,
+    ) -> std::result::Result<Arc<BposeFile>, StorageError> {
+        self.read_bpose_handle_cached(path).await.map(|h| h.data)
     }
 
     pub fn invalidate_bpose_cache(&self, path: &Path) {

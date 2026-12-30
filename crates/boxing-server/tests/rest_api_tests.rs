@@ -2827,3 +2827,190 @@ async fn gzip_compresses_poses_and_leaves_video_range_uncompressed() {
     assert_eq!(video_bytes.len(), 1024);
     assert!(video_bytes.iter().all(|&b| b == 0x42));
 }
+
+#[tokio::test]
+async fn poses_etag_304_pregzip_and_invalidation_on_swap() {
+    let (app, state, _secrets, tmp) = setup_test_app().await;
+    let videos_dir = tmp.path().join("videos");
+    let poses_dir = tmp.path().join("poses");
+    std::fs::create_dir_all(&videos_dir).unwrap();
+    std::fs::create_dir_all(&poses_dir).unwrap();
+
+    let video_path = videos_dir.join("etag-check.mp4");
+    std::fs::write(&video_path, vec![0x11u8; 512]).unwrap();
+
+    let kpts = [Keypoint {
+        x: 300.0,
+        y: 220.0,
+        conf: 0.9,
+    }; 17];
+    let frames: Vec<PoseFrame> = (0..10u32)
+        .map(|i| PoseFrame {
+            frame_idx: i,
+            pts_ms: u64::from(i) * 200,
+            persons: vec![DetectedPerson {
+                corner: Some(Corner::Red),
+                track_id: 1,
+                bbox: [200.0, 100.0, 400.0, 600.0],
+                conf: 0.95,
+                kpts,
+                smooth_kpts: kpts,
+            }],
+        })
+        .collect();
+    let bpose_path = poses_dir.join("sess-etag.bpose");
+    write_bpose(
+        &bpose_path,
+        &BposeFile {
+            header: BposeHeader {
+                version: BPOSE_VERSION,
+                fps: 30.0,
+                width: 640,
+                height: 360,
+                model_id: "mock".to_string(),
+                frame_count: frames.len() as u32,
+                ring_json: "{}".to_string(),
+            },
+            frames,
+        },
+    )
+    .unwrap();
+
+    state
+        .repo
+        .create_session(&NewSession {
+            id: "sess-etag".to_string(),
+            video_path: video_path.to_string_lossy().to_string(),
+            proxy_path: None,
+            video_hash: None,
+            recorded_date: "2026-12-30".to_string(),
+            date_source: DateSource::Manual,
+            duration_ms: 2_000,
+            fps: 30.0,
+            width: 640,
+            height: 360,
+            red_profile_id: None,
+            blue_profile_id: None,
+            red_display_name: Some("홍".to_string()),
+            blue_display_name: Some("청".to_string()),
+            primary_corner: None,
+            ring_preset_id: None,
+            calibration_json: None,
+            pose_cache_path: Some(bpose_path.to_string_lossy().to_string()),
+            pose_model_id: Some("mock".to_string()),
+            status: "completed".to_string(),
+        })
+        .await
+        .unwrap();
+
+    // 1. First gzipped request returns 200, ETag, gzip header, and Vary.
+    let first = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/sessions/sess-etag/poses")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    let etag_1 = first
+        .headers()
+        .get(header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .expect("ETag header missing")
+        .to_string();
+    assert_eq!(
+        first
+            .headers()
+            .get(header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok()),
+        Some("gzip")
+    );
+    let gz_body = first.into_body().collect().await.unwrap().to_bytes();
+    assert!(gz_body.len() >= 2 && gz_body[0] == 0x1f && gz_body[1] == 0x8b);
+
+    // 2. If-None-Match matching ETag returns 304 with empty body.
+    let not_mod = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/sessions/sess-etag/poses")
+                .header(header::IF_NONE_MATCH, &etag_1)
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(
+        not_mod
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok()),
+        Some(etag_1.as_str())
+    );
+    let empty_body = not_mod.into_body().collect().await.unwrap().to_bytes();
+    assert!(empty_body.is_empty());
+
+    // 3. Uncompressed fallback returns plain JSON with identical ETag.
+    let plain = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/sessions/sess-etag/poses")
+                .header(header::ACCEPT_ENCODING, "gzip;q=0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(plain.status(), StatusCode::OK);
+    assert!(plain.headers().get(header::CONTENT_ENCODING).is_none());
+    let plain_json: Value = serde_json::from_slice(
+        &plain.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(plain_json["frames"][0]["persons"][0]["corner"], "Red");
+
+    // 4. swap-corners invalidates cache and serves updated Blue corner (sleep briefly if fs mtime coarse).
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let swap = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/sessions/sess-etag/swap-corners")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "from_ms": 0 }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(swap.status(), StatusCode::OK);
+
+    let after = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/sessions/sess-etag/poses")
+                .header(header::IF_NONE_MATCH, &etag_1)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after.status(), StatusCode::OK);
+    let after_json: Value = serde_json::from_slice(
+        &after.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(after_json["frames"][0]["persons"][0]["corner"], "Blue");
+}
+

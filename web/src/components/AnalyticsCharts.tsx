@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import type {
   Corner,
   KeyEvent,
@@ -55,7 +55,7 @@ export interface HexRadarChartProps {
   compact?: boolean;
 }
 
-export function HexRadarChart({
+function HexRadarChartInner({
   redMetrics,
   blueMetrics,
   redDisplayName,
@@ -213,6 +213,8 @@ export function HexRadarChart({
   );
 }
 
+export const HexRadarChart = memo(HexRadarChartInner);
+
 /* 2. Offense 5-factor & Defense 4-factor Grouped Comparison Chart */
 export interface FactorBreakdownChartProps {
   redMetrics: RoundMetrics | null;
@@ -228,7 +230,7 @@ interface FactorRow {
   blue: number;
 }
 
-export function FactorBreakdownChart({
+function FactorBreakdownChartInner({
   redMetrics,
   blueMetrics,
   redDisplayName,
@@ -414,6 +416,8 @@ export function FactorBreakdownChart({
   );
 }
 
+export const FactorBreakdownChart = memo(FactorBreakdownChartInner);
+
 /* 3. Punch Type Grouped Comparison Chart */
 export interface PunchComparisonChartProps {
   redMetrics: RoundMetrics | null;
@@ -422,7 +426,7 @@ export interface PunchComparisonChartProps {
   blueDisplayName: string;
 }
 
-export function PunchComparisonChart({
+function PunchComparisonChartInner({
   redMetrics,
   blueMetrics,
   redDisplayName,
@@ -562,6 +566,8 @@ export function PunchComparisonChart({
   );
 }
 
+export const PunchComparisonChart = memo(PunchComparisonChartInner);
+
 /* 4. Range Distribution Comparison */
 export interface RangeComparisonChartProps {
   redMetrics: RoundMetrics | null;
@@ -570,7 +576,7 @@ export interface RangeComparisonChartProps {
   blueDisplayName: string;
 }
 
-export function RangeComparisonChart({
+function RangeComparisonChartInner({
   redMetrics,
   blueMetrics,
   redDisplayName,
@@ -623,6 +629,8 @@ export function RangeComparisonChart({
     </div>
   );
 }
+
+export const RangeComparisonChart = memo(RangeComparisonChartInner);
 
 /* 5. Round-by-Round Multi-Factor Trend Chart */
 type TrendMetricKey =
@@ -945,7 +953,7 @@ export interface RoundFactorTrendsChartProps {
   layout?: "grid" | "tabs";
 }
 
-export function RoundFactorTrendsChart({
+function RoundFactorTrendsChartInner({
   rounds,
   roundMetrics,
   redDisplayName,
@@ -1028,6 +1036,8 @@ export function RoundFactorTrendsChart({
   );
 }
 
+export const RoundFactorTrendsChart = memo(RoundFactorTrendsChartInner);
+
 /* 6. Clickable Event Density Timeline */
 export interface EventTimelineChartProps {
   keyEvents: KeyEvent[];
@@ -1043,7 +1053,7 @@ function isWarningEvent(ev: KeyEvent): boolean {
   );
 }
 
-export function EventTimelineChart({
+function EventTimelineChartInner({
   keyEvents,
   rounds,
   durationMs,
@@ -1152,3 +1162,5 @@ export function EventTimelineChart({
     </div>
   );
 }
+
+export const EventTimelineChart = memo(EventTimelineChartInner);

@@ -1,19 +1,10 @@
-import { useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { listAiProviders, listJobs } from "./api/client";
 import {
   drillPrescriptionToConfig,
   type DrillConfig,
 } from "./components/drillTimerEngine";
 import { TERMINAL_JOB_STAGES } from "./components/labels";
-import { AnalysisPage } from "./pages/AnalysisPage";
-import { CalendarPage } from "./pages/CalendarPage";
-import { ComparePage } from "./pages/ComparePage";
-import { DrillTimerPage } from "./pages/DrillTimerPage";
-import { SettingsPage } from "./pages/SettingsPage";
-import {
-  type ActiveUploadJobSummary,
-  UploadCalibratePage,
-} from "./pages/UploadCalibratePage";
 import {
   applyThemePreference,
   getStoredThemePreference,
@@ -21,7 +12,25 @@ import {
   THEME_OPTIONS,
   type ThemePreference,
 } from "./components/theme";
+import { CalendarPage } from "./pages/CalendarPage";
+import {
+  type ActiveUploadJobSummary,
+  UploadCalibratePage,
+} from "./pages/UploadCalibratePage";
 import type { DrillPrescription } from "./types/api";
+
+const AnalysisPage = lazy(() =>
+  import("./pages/AnalysisPage").then((m) => ({ default: m.AnalysisPage })),
+);
+const ComparePage = lazy(() =>
+  import("./pages/ComparePage").then((m) => ({ default: m.ComparePage })),
+);
+const DrillTimerPage = lazy(() =>
+  import("./pages/DrillTimerPage").then((m) => ({ default: m.DrillTimerPage })),
+);
+const SettingsPage = lazy(() =>
+  import("./pages/SettingsPage").then((m) => ({ default: m.SettingsPage })),
+);
 
 type RouteState =
   | { view: "calendar" }
@@ -428,58 +437,70 @@ export function App() {
             onNavigateSettings={() => navigate({ view: "settings" })}
             aiStatusLabel={aiStatusLabel}
           />
-        ) : route.view === "upload" ? null : route.view === "analysis" ? (
-          <AnalysisPage
-            key={route.sessionId ?? "empty"}
-            sessionId={route.sessionId}
-            initialViewMode={route.viewMode ?? "workbench"}
-            onViewModeChange={(mode) => {
-              const sid = route.sessionId ?? lastAnalysisSessionId ?? undefined;
-              const nextRoute: RouteState = {
-                view: "analysis",
-                sessionId: sid,
-                viewMode: mode === "dashboard" ? "dashboard" : undefined,
-              };
-              const targetPath = routeToPath(nextRoute);
-              const currentPath = `${window.location.pathname}${window.location.search}`;
-              if (currentPath !== targetPath) {
-                window.history.replaceState({}, "", targetPath);
-              }
-              setRoute(nextRoute);
-            }}
-            onSelectSession={(sid) =>
-              navigate({
-                view: "analysis",
-                sessionId: sid,
-                viewMode: route.viewMode,
-              })
+        ) : route.view === "upload" ? null : (
+          <Suspense
+            fallback={
+              <div className="page-container">
+                <section className="panel-card">
+                  <p className="muted-text">화면 불러오는 중…</p>
+                </section>
+              </div>
             }
-            onNavigateUpload={() => navigate({ view: "upload" })}
-            onBackToCalendar={() => navigate({ view: "calendar" })}
-            onNavigateSettings={() => navigate({ view: "settings" })}
-            onCompareWithSession={(sid) => openCompare({ afterId: sid })}
-            onStartDrillTimer={handleStartDrillTimer}
-          />
-        ) : route.view === "compare" ? (
-          <ComparePage
-            initialBeforeId={route.beforeId}
-            initialAfterId={route.afterId}
-            onOpenSession={openSession}
-            onBackToCalendar={() => navigate({ view: "calendar" })}
-          />
-        ) : route.view === "timer" ? (
-          <DrillTimerPage
-            initialQueue={timerQueue}
-            contextLabel={timerContextLabel}
-            onBackToCalendar={() => navigate({ view: "calendar" })}
-          />
-        ) : (
-          <SettingsPage
-            onBackToCalendar={() => navigate({ view: "calendar" })}
-            onOpenSession={openSession}
-            onNavigateUpload={() => navigate({ view: "upload" })}
-            onAiConfigChanged={refreshAiBadge}
-          />
+          >
+            {route.view === "analysis" ? (
+              <AnalysisPage
+                key={route.sessionId ?? "empty"}
+                sessionId={route.sessionId}
+                initialViewMode={route.viewMode ?? "workbench"}
+                onViewModeChange={(mode) => {
+                  const sid = route.sessionId ?? lastAnalysisSessionId ?? undefined;
+                  const nextRoute: RouteState = {
+                    view: "analysis",
+                    sessionId: sid,
+                    viewMode: mode === "dashboard" ? "dashboard" : undefined,
+                  };
+                  const targetPath = routeToPath(nextRoute);
+                  const currentPath = `${window.location.pathname}${window.location.search}`;
+                  if (currentPath !== targetPath) {
+                    window.history.replaceState({}, "", targetPath);
+                  }
+                  setRoute(nextRoute);
+                }}
+                onSelectSession={(sid) =>
+                  navigate({
+                    view: "analysis",
+                    sessionId: sid,
+                    viewMode: route.viewMode,
+                  })
+                }
+                onNavigateUpload={() => navigate({ view: "upload" })}
+                onBackToCalendar={() => navigate({ view: "calendar" })}
+                onNavigateSettings={() => navigate({ view: "settings" })}
+                onCompareWithSession={(sid) => openCompare({ afterId: sid })}
+                onStartDrillTimer={handleStartDrillTimer}
+              />
+            ) : route.view === "compare" ? (
+              <ComparePage
+                initialBeforeId={route.beforeId}
+                initialAfterId={route.afterId}
+                onOpenSession={openSession}
+                onBackToCalendar={() => navigate({ view: "calendar" })}
+              />
+            ) : route.view === "timer" ? (
+              <DrillTimerPage
+                initialQueue={timerQueue}
+                contextLabel={timerContextLabel}
+                onBackToCalendar={() => navigate({ view: "calendar" })}
+              />
+            ) : (
+              <SettingsPage
+                onBackToCalendar={() => navigate({ view: "calendar" })}
+                onOpenSession={openSession}
+                onNavigateUpload={() => navigate({ view: "upload" })}
+                onAiConfigChanged={refreshAiBadge}
+              />
+            )}
+          </Suspense>
         )}
       </main>
     </div>

@@ -64,7 +64,7 @@ pub(crate) mod ort_env {
 #[cfg(feature = "onnx-dynamic")]
 pub use rtmpose_ort::RtmPoseOnnxDetector;
 #[cfg(feature = "onnx-dynamic")]
-pub use yolo_ort::YoloPoseOnnxDetector;
+pub use yolo_ort::{OnnxSessionTuning, YoloPoseOnnxDetector};
 
 #[derive(Debug, thiserror::Error)]
 pub enum VisionError {

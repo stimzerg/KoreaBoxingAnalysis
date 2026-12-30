@@ -55,7 +55,116 @@ export function computeHeatmapGridsFromPoses(
   const blue = emptyGrid();
   if (poses.length === 0) return { red, blue };
 
-  const samples: Array<{ corner: Corner; x: number; y: number }> = [];
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  let boundsReady = false;
+
+  if (calibration && calibration.corners.length === 4) {
+    const cornersAreNormalized = calibration.corners.every(
+      (c) => c.x >= -0.05 && c.x <= 1.05 && c.y >= -0.05 && c.y <= 1.05,
+    );
+    if (!cornersAreNormalized) {
+      for (const c of calibration.corners) {
+        if (c.x < minX) minX = c.x;
+        if (c.x > maxX) maxX = c.x;
+        if (c.y < minY) minY = c.y;
+        if (c.y > maxY) maxY = c.y;
+      }
+      boundsReady = true;
+    } else if (poseWidth && poseWidth > 1 && poseHeight && poseHeight > 1) {
+      // Confirm whether pose coords are pixel-space or normalized with a quick early-exit check.
+      let samplesArePixels = false;
+      outer: for (const frame of poses) {
+        for (const p of frame.persons) {
+          if (!p.corner) continue;
+          const kpts = p.smooth_kpts.length >= 17 ? p.smooth_kpts : p.kpts;
+          const la = kpts[15];
+          const ra = kpts[16];
+          const lh = kpts[11];
+          const rh = kpts[12];
+          let x: number;
+          let y: number;
+          if (la && ra && la.conf >= 0.2 && ra.conf >= 0.2) {
+            x = (la.x + ra.x) * 0.5;
+            y = (la.y + ra.y) * 0.5;
+          } else if (lh && rh && lh.conf >= 0.2 && rh.conf >= 0.2) {
+            x = (lh.x + rh.x) * 0.5;
+            y = (lh.y + rh.y) * 0.5;
+          } else {
+            continue;
+          }
+          if (x > 2 || y > 2) {
+            samplesArePixels = true;
+            break outer;
+          }
+        }
+      }
+      const scaleX = samplesArePixels ? poseWidth : 1;
+      const scaleY = samplesArePixels ? poseHeight : 1;
+      for (const c of calibration.corners) {
+        const sx = c.x * scaleX;
+        const sy = c.y * scaleY;
+        if (sx < minX) minX = sx;
+        if (sx > maxX) maxX = sx;
+        if (sy < minY) minY = sy;
+        if (sy > maxY) maxY = sy;
+      }
+      boundsReady = true;
+    }
+  }
+
+  let sampleCount = 0;
+  if (!boundsReady) {
+    let anyPixel = false;
+    for (const frame of poses) {
+      for (const p of frame.persons) {
+        if (!p.corner) continue;
+        const kpts = p.smooth_kpts.length >= 17 ? p.smooth_kpts : p.kpts;
+        const la = kpts[15];
+        const ra = kpts[16];
+        const lh = kpts[11];
+        const rh = kpts[12];
+        let x: number;
+        let y: number;
+        if (la && ra && la.conf >= 0.2 && ra.conf >= 0.2) {
+          x = (la.x + ra.x) * 0.5;
+          y = (la.y + ra.y) * 0.5;
+        } else if (lh && rh && lh.conf >= 0.2 && rh.conf >= 0.2) {
+          x = (lh.x + rh.x) * 0.5;
+          y = (lh.y + rh.y) * 0.5;
+        } else {
+          continue;
+        }
+        sampleCount += 1;
+        if (x > 2 || y > 2) anyPixel = true;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+    if (sampleCount === 0) return { red, blue };
+
+    // When calibration corners are normalized and samples are also normalized, use calibration bounds.
+    if (calibration && calibration.corners.length === 4 && !anyPixel) {
+      minX = Infinity;
+      maxX = -Infinity;
+      minY = Infinity;
+      maxY = -Infinity;
+      for (const c of calibration.corners) {
+        if (c.x < minX) minX = c.x;
+        if (c.x > maxX) maxX = c.x;
+        if (c.y < minY) minY = c.y;
+        if (c.y > maxY) maxY = c.y;
+      }
+    }
+  }
+
+  const invSpanX = 1 / Math.max(maxX - minX, 1e-4);
+  const invSpanY = 1 / Math.max(maxY - minY, 1e-4);
+
   for (const frame of poses) {
     for (const p of frame.persons) {
       if (!p.corner) continue;
@@ -64,76 +173,26 @@ export function computeHeatmapGridsFromPoses(
       const ra = kpts[16];
       const lh = kpts[11];
       const rh = kpts[12];
-      let pt: { x: number; y: number } | null = null;
+      let x: number;
+      let y: number;
       if (la && ra && la.conf >= 0.2 && ra.conf >= 0.2) {
-        pt = { x: (la.x + ra.x) / 2, y: (la.y + ra.y) / 2 };
+        x = (la.x + ra.x) * 0.5;
+        y = (la.y + ra.y) * 0.5;
       } else if (lh && rh && lh.conf >= 0.2 && rh.conf >= 0.2) {
-        pt = { x: (lh.x + rh.x) / 2, y: (lh.y + rh.y) / 2 };
-      }
-      if (pt) {
-        samples.push({ corner: p.corner, x: pt.x, y: pt.y });
-      }
-    }
-  }
-  if (samples.length === 0) return { red, blue };
-
-  let minX = Infinity;
-  let maxX = -Infinity;
-  let minY = Infinity;
-  let maxY = -Infinity;
-
-  if (calibration && calibration.corners.length === 4) {
-    const cornersAreNormalized = calibration.corners.every(
-      (c) => c.x >= -0.05 && c.x <= 1.05 && c.y >= -0.05 && c.y <= 1.05,
-    );
-    const samplesArePixels = samples.some((s) => s.x > 2 || s.y > 2);
-    if (cornersAreNormalized && samplesArePixels) {
-      if (poseWidth && poseWidth > 1 && poseHeight && poseHeight > 1) {
-        for (const c of calibration.corners) {
-          const sx = c.x * poseWidth;
-          const sy = c.y * poseHeight;
-          minX = Math.min(minX, sx);
-          maxX = Math.max(maxX, sx);
-          minY = Math.min(minY, sy);
-          maxY = Math.max(maxY, sy);
-        }
+        x = (lh.x + rh.x) * 0.5;
+        y = (lh.y + rh.y) * 0.5;
       } else {
-        for (const s of samples) {
-          minX = Math.min(minX, s.x);
-          maxX = Math.max(maxX, s.x);
-          minY = Math.min(minY, s.y);
-          maxY = Math.max(maxY, s.y);
-        }
+        continue;
       }
-    } else {
-      for (const c of calibration.corners) {
-        minX = Math.min(minX, c.x);
-        maxX = Math.max(maxX, c.x);
-        minY = Math.min(minY, c.y);
-        maxY = Math.max(maxY, c.y);
+      const nx = Math.max(0, Math.min(0.9999, (x - minX) * invSpanX));
+      const ny = Math.max(0, Math.min(0.9999, (y - minY) * invSpanY));
+      const col = Math.floor(nx * 6);
+      const row = Math.floor(ny * 6);
+      const target = p.corner === "Red" ? red : blue;
+      const targetRow = target[row];
+      if (targetRow && targetRow[col] !== undefined) {
+        targetRow[col] += 1;
       }
-    }
-  } else {
-    for (const s of samples) {
-      minX = Math.min(minX, s.x);
-      maxX = Math.max(maxX, s.x);
-      minY = Math.min(minY, s.y);
-      maxY = Math.max(maxY, s.y);
-    }
-  }
-
-  const spanX = Math.max(maxX - minX, 1e-4);
-  const spanY = Math.max(maxY - minY, 1e-4);
-
-  for (const s of samples) {
-    const nx = Math.max(0, Math.min(0.9999, (s.x - minX) / spanX));
-    const ny = Math.max(0, Math.min(0.9999, (s.y - minY) / spanY));
-    const col = Math.floor(nx * 6);
-    const row = Math.floor(ny * 6);
-    const target = s.corner === "Red" ? red : blue;
-    const targetRow = target[row];
-    if (targetRow && targetRow[col] !== undefined) {
-      targetRow[col] += 1;
     }
   }
 
@@ -257,7 +316,7 @@ export function aggregateCornerMetrics(
   };
 }
 
-export function HeatmapGrid({
+function HeatmapGridInner({
   grid,
   color,
   title,
@@ -305,6 +364,8 @@ export function HeatmapGrid({
     </div>
   );
 }
+
+export const HeatmapGrid = memo(HeatmapGridInner);
 
 function FatigueCurveChart({
   rounds,

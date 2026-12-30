@@ -20,6 +20,8 @@ boxing-media = { path = "../boxing-media" }
 boxing-metrics = { path = "../boxing-metrics" }
 boxing-storage = { path = "../boxing-storage" }
 boxing-vision = { path = "../boxing-vision" }
+bytes = "1"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde.workspace = true
 serde_json.workspace = true

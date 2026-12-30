@@ -99,12 +99,14 @@ fn build_cors_layer() -> CorsLayer {
             header::RANGE,
             header::AUTHORIZATION,
             header::ACCEPT,
+            header::IF_NONE_MATCH,
         ])
         .expose_headers([
             header::CONTENT_RANGE,
             header::ACCEPT_RANGES,
             header::CONTENT_LENGTH,
             header::CONTENT_TYPE,
+            header::ETAG,
         ])
 }
 

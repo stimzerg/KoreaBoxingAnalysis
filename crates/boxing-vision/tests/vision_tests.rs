@@ -1519,6 +1519,44 @@ fn assign_corners_uncalibrated_ignores_edge_spectators_in_rest_window() {
     }
 }
 
+#[test]
+fn extract_appearance_embed_lut_is_deterministic_and_distinguishes_colors() {
+    use boxing_vision::extract_appearance_embed;
+
+    let w = 160u32;
+    let h = 240u32;
+    let make_frame = |r: u8, g: u8, b: u8| -> Vec<u8> {
+        let mut rgb = vec![0u8; (w * h * 3) as usize];
+        for px in rgb.as_chunks_mut::<3>().0 {
+            px[0] = r;
+            px[1] = g;
+            px[2] = b;
+        }
+        rgb
+    };
+
+    let red_img = make_frame(220, 40, 40);
+    let blue_img = make_frame(35, 90, 235);
+    let person = make_person(
+        1,
+        [40.0, 20.0, 120.0, 220.0],
+        0.95,
+        (65.0, 210.0, 0.9),
+        (95.0, 210.0, 0.9),
+    );
+
+    let e_red_1 = extract_appearance_embed(&red_img, w, h, &person);
+    let e_red_2 = extract_appearance_embed(&red_img, w, h, &person);
+    let e_blue = extract_appearance_embed(&blue_img, w, h, &person);
+
+    assert_eq!(e_red_1, e_red_2);
+    assert!(appearance_distance(&e_red_1, &e_red_2) < 1e-6);
+    assert!(
+        appearance_distance(&e_red_1, &e_blue) > 0.5,
+        "red vs blue appearance distance should stay well separated"
+    );
+}
+
 #[cfg(feature = "onnx-dynamic")]
 #[test]
 #[ignore = "requires KBA_TEST_ORT_LIB and KBA_TEST_YOLO26_DIR pointing to real ONNX Runtime 1.20.1 and yolo26n/s/m-pose.onnx files"]

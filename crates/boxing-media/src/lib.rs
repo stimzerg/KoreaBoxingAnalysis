@@ -6,7 +6,7 @@ pub mod proxy;
 
 pub use clip::export_highlight_clip_mp4;
 pub use date::resolve_recorded_date;
-pub use keyframe::render_skeleton_keyframe_jpeg;
+pub use keyframe::{render_skeleton_keyframe_jpeg, render_skeleton_keyframe_jpeg_bytes};
 pub use probe::{parse_ffprobe_json, probe_video, VideoProbeInfo};
 pub use proxy::{extract_audio_pcm_16k, transcode_proxy_mp4};
 

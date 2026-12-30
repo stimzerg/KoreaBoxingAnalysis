@@ -209,14 +209,13 @@ fn scale_coord(v: f32, factor: f32, dim: u32, margin: f32) -> Option<i32> {
     Some(scaled.round() as i32)
 }
 
-pub fn render_skeleton_keyframe_jpeg(
-    rgb: &[u8],
+pub fn render_skeleton_keyframe_jpeg_bytes(
+    rgb: Vec<u8>,
     width: u32,
     height: u32,
     pose: &PoseFrame,
     max_dim: u32,
-    out_path: &Path,
-) -> Result<()> {
+) -> Result<Vec<u8>> {
     if width == 0 || height == 0 {
         return Err(MediaError::InvalidInput(
             "image width and height must be non-zero".to_string(),
@@ -241,7 +240,7 @@ pub fn render_skeleton_keyframe_jpeg(
         )));
     }
 
-    let src = RgbImage::from_raw(width, height, rgb.to_vec())
+    let src = RgbImage::from_raw(width, height, rgb)
         .ok_or_else(|| MediaError::InvalidInput("failed to construct RGB image".to_string()))?;
 
     let longest = width.max(height);
@@ -316,14 +315,25 @@ pub fn render_skeleton_keyframe_jpeg(
         }
     }
 
-    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
-    }
-
     let mut jpeg_bytes = Vec::new();
     let encoder = JpegEncoder::new_with_quality(&mut jpeg_bytes, JPEG_QUALITY);
     canvas.write_with_encoder(encoder)?;
-    std::fs::write(out_path, jpeg_bytes)?;
 
+    Ok(jpeg_bytes)
+}
+
+pub fn render_skeleton_keyframe_jpeg(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    pose: &PoseFrame,
+    max_dim: u32,
+    out_path: &Path,
+) -> Result<()> {
+    let jpeg_bytes = render_skeleton_keyframe_jpeg_bytes(rgb.to_vec(), width, height, pose, max_dim)?;
+    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(out_path, jpeg_bytes)?;
     Ok(())
 }

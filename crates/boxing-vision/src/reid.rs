@@ -150,9 +150,9 @@ pub(crate) fn blend_embed(
     }
 }
 
-fn srgb_to_linear(c: u8) -> f32 {
+fn srgb_lut() -> &'static [f32; 256] {
     static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
-    let table = LUT.get_or_init(|| {
+    LUT.get_or_init(|| {
         let mut arr = [0.0_f32; 256];
         for (i, slot) in arr.iter_mut().enumerate() {
             let s = i as f32 / 255.0;
@@ -163,11 +163,14 @@ fn srgb_to_linear(c: u8) -> f32 {
             };
         }
         arr
-    });
-    table[c as usize]
+    })
 }
 
-fn lab_f(t: f32) -> f32 {
+const LAB_F_LUT_MAX: f32 = 1.05;
+const LAB_F_LUT_LEN: usize = 1025;
+const LAB_F_INV_STEP: f32 = 1024.0 / LAB_F_LUT_MAX;
+
+fn lab_f_exact(t: f32) -> f32 {
     const DELTA: f32 = 6.0 / 29.0;
     const DELTA_SQ3: f32 = 3.0 * DELTA * DELTA;
     if t > DELTA * DELTA * DELTA {
@@ -177,19 +180,50 @@ fn lab_f(t: f32) -> f32 {
     }
 }
 
-fn rgb_to_lab(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
-    let rl = srgb_to_linear(r);
-    let gl = srgb_to_linear(g);
-    let bl = srgb_to_linear(b);
+fn lab_f_lut() -> &'static [f32; LAB_F_LUT_LEN] {
+    static LUT: std::sync::OnceLock<[f32; LAB_F_LUT_LEN]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut arr = [0.0_f32; LAB_F_LUT_LEN];
+        let step = LAB_F_LUT_MAX / 1024.0;
+        for (i, slot) in arr.iter_mut().enumerate() {
+            *slot = lab_f_exact(i as f32 * step);
+        }
+        arr
+    })
+}
+
+#[inline]
+fn lab_f_fast(t: f32, lut: &[f32; LAB_F_LUT_LEN]) -> f32 {
+    if !(0.0..=LAB_F_LUT_MAX).contains(&t) {
+        return lab_f_exact(t);
+    }
+    let pos = t * LAB_F_INV_STEP;
+    let idx = (pos as usize).min(LAB_F_LUT_LEN - 2);
+    let frac = pos - idx as f32;
+    let v0 = lut[idx];
+    v0 + (lut[idx + 1] - v0) * frac
+}
+
+#[inline]
+fn rgb_to_lab_fast(
+    r: u8,
+    g: u8,
+    b: u8,
+    srgb: &[f32; 256],
+    lab_lut: &[f32; LAB_F_LUT_LEN],
+) -> (f32, f32, f32) {
+    let rl = srgb[r as usize];
+    let gl = srgb[g as usize];
+    let bl = srgb[b as usize];
 
     // sRGB -> CIE XYZ (D65)
     let x = (0.4124564 * rl + 0.3575761 * gl + 0.1804375 * bl) / 0.95047;
     let y = 0.2126729 * rl + 0.7151522 * gl + 0.0721750 * bl;
     let z = (0.0193339 * rl + 0.119_192 * gl + 0.9503041 * bl) / 1.08883;
 
-    let fx = lab_f(x);
-    let fy = lab_f(y);
-    let fz = lab_f(z);
+    let fx = lab_f_fast(x, lab_lut);
+    let fy = lab_f_fast(y, lab_lut);
+    let fz = lab_f_fast(z, lab_lut);
 
     let l = (116.0 * fy - 16.0).clamp(0.0, 100.0);
     let a = (500.0 * (fx - fy)).clamp(-128.0, 127.0);
@@ -197,6 +231,7 @@ fn rgb_to_lab(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
     (l, a, b_ch)
 }
 
+#[inline]
 fn bin_idx(val: f32, min_v: f32, max_v: f32) -> usize {
     let norm = ((val - min_v) / (max_v - min_v)).clamp(0.0, 0.9999);
     (norm * LAB_BINS_PER_CHANNEL as f32) as usize
@@ -225,15 +260,28 @@ fn accumulate_lab_box(
     let stride_x = (w_px / 24).max(1);
     let stride_y = (h_px / 24).max(1);
     let row_stride = width as usize * 3;
+    let srgb = srgb_lut();
+    let lab_lut = lab_f_lut();
     let mut count = 0usize;
 
     let mut y = y1;
     while y < y2 {
+        let row_start = y as usize * row_stride;
+        if row_start >= rgb.len() {
+            break;
+        }
+        let src_row = &rgb[row_start..];
         let mut x = x1;
         while x < x2 {
-            let offset = y as usize * row_stride + x as usize * 3;
-            if offset + 2 < rgb.len() {
-                let (l, a, b) = rgb_to_lab(rgb[offset], rgb[offset + 1], rgb[offset + 2]);
+            let offset = x as usize * 3;
+            if offset + 2 < src_row.len() {
+                let (l, a, b) = rgb_to_lab_fast(
+                    src_row[offset],
+                    src_row[offset + 1],
+                    src_row[offset + 2],
+                    srgb,
+                    lab_lut,
+                );
                 hist[bin_idx(l, 0.0, 100.0)] += 1.0;
                 hist[LAB_BINS_PER_CHANNEL + bin_idx(a, -128.0, 128.0)] += 1.0;
                 hist[2 * LAB_BINS_PER_CHANNEL + bin_idx(b, -128.0, 128.0)] += 1.0;

@@ -161,37 +161,43 @@ export function drawSkeletonOverlay(
   const scaleX = canvas.width / sourceWidth;
   const scaleY = canvas.height / sourceHeight;
 
-  // Draw punch trajectory trails for recent wrist positions
+  // Draw punch trajectory trails for recent wrist positions without per-frame array allocations
   const activeIdx = findNearestIndex(allFrames, activeFrame.pts_ms);
   const trailStart = Math.max(0, activeIdx - TRAIL_MAX_FRAMES);
-  const recentFrames = allFrames
-    .slice(trailStart, activeIdx + 1)
-    .filter((f) => activeFrame.pts_ms - f.pts_ms <= TRAIL_WINDOW_MS);
 
   for (const corner of ["Red", "Blue"] as const) {
     const color = CORNER_COLORS[corner];
     for (const wristIdx of [9, 10]) {
-      const points: Array<{ x: number; y: number }> = [];
-      for (const fr of recentFrames) {
+      let pointCount = 0;
+      let firstX = 0;
+      let firstY = 0;
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2.5;
+      ctx.globalAlpha = 0.55;
+      ctx.beginPath();
+      for (let fIdx = trailStart; fIdx <= activeIdx; fIdx++) {
+        const fr = allFrames[fIdx];
+        if (!fr || activeFrame.pts_ms - fr.pts_ms > TRAIL_WINDOW_MS) continue;
         const person = fr.persons.find((p) => p.corner === corner);
         if (!person) continue;
         const kp = getEffectiveKpts(person.smooth_kpts, person.kpts)[wristIdx];
         if (!kp || kp.conf < KPT_CONF_THRESHOLD) continue;
-        points.push({ x: kp.x * scaleX, y: kp.y * scaleY });
+        const px = kp.x * scaleX;
+        const py = kp.y * scaleY;
+        if (pointCount === 0) {
+          firstX = px;
+          firstY = py;
+          ctx.moveTo(px, py);
+        } else {
+          ctx.lineTo(px, py);
+        }
+        pointCount += 1;
       }
-      if (points.length >= 2) {
-        ctx.save();
-        ctx.strokeStyle = color;
-        ctx.lineWidth = 2.5;
-        ctx.globalAlpha = 0.55;
-        ctx.beginPath();
-        points.forEach((pt, idx) => {
-          if (idx === 0) ctx.moveTo(pt.x, pt.y);
-          else ctx.lineTo(pt.x, pt.y);
-        });
+      if (pointCount >= 2 && Number.isFinite(firstX) && Number.isFinite(firstY)) {
         ctx.stroke();
-        ctx.restore();
       }
+      ctx.restore();
     }
   }
 
@@ -256,7 +262,11 @@ export function drawSkeletonOverlay(
     }
     ctx.restore();
 
-    // Keypoint joints
+    // Keypoint joints: batch regular joints into one path/fill and highlight only dropped wrists
+    const droppedWrists: Array<{ x: number; y: number }> = [];
+    let hasRegularJoint = false;
+    ctx.save();
+    ctx.beginPath();
     for (let i = 0; i < kpts.length; i++) {
       const kp = kpts[i];
       if (!kp || kp.conf < KPT_CONF_THRESHOLD) continue;
@@ -284,18 +294,30 @@ export function drawSkeletonOverlay(
         }
       }
 
-      ctx.save();
-      ctx.beginPath();
-      ctx.arc(kp.x * scaleX, kp.y * scaleY, wristDropped ? 7 : 4, 0, Math.PI * 2);
-      ctx.fillStyle = wristDropped ? "#ff2e4c" : strokeColor;
-      ctx.fill();
+      const x = kp.x * scaleX;
+      const y = kp.y * scaleY;
       if (wristDropped) {
-        ctx.strokeStyle = "#fee2e2";
-        ctx.lineWidth = 2;
-        ctx.stroke();
+        droppedWrists.push({ x, y });
+      } else {
+        ctx.moveTo(x + 4, y);
+        ctx.arc(x, y, 4, 0, Math.PI * 2);
+        hasRegularJoint = true;
       }
-      ctx.restore();
     }
+    if (hasRegularJoint) {
+      ctx.fillStyle = strokeColor;
+      ctx.fill();
+    }
+    for (const pt of droppedWrists) {
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, 7, 0, Math.PI * 2);
+      ctx.fillStyle = "#ff2e4c";
+      ctx.fill();
+      ctx.strokeStyle = "#fee2e2";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+    ctx.restore();
 
     // Guard drop halo on head when active event
     if (isGuardDropEvent && nose && nose.conf >= KPT_CONF_THRESHOLD) {
@@ -919,12 +941,28 @@ function SkeletonPlayerInner({
     }
   };
 
-  const handleTimeUpdate = () => {
-    const video = videoRef.current;
-    if (!video) return;
+  const syncCurrentTimeMs = (video: HTMLVideoElement, now: number) => {
+    lastUiSyncRef.current = now;
     const ms = Math.round(video.currentTime * 1000);
     setCurrentTimeMs(ms);
     onTimeChange?.(ms);
+  };
+
+  const handleTimeUpdate = () => {
+    const video = videoRef.current;
+    if (!video) return;
+    const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+    if (!video.paused && !video.ended && now - lastUiSyncRef.current < 120) {
+      return;
+    }
+    syncCurrentTimeMs(video, now);
+  };
+
+  const handleSeeked = () => {
+    const video = videoRef.current;
+    if (!video) return;
+    const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+    syncCurrentTimeMs(video, now);
   };
 
   const handleVideoError = () => {
@@ -1048,7 +1086,7 @@ function SkeletonPlayerInner({
           playsInline
           onLoadedMetadata={handleLoadedMetadata}
           onTimeUpdate={handleTimeUpdate}
-          onSeeked={handleTimeUpdate}
+          onSeeked={handleSeeked}
           onError={handleVideoError}
         />
         <canvas

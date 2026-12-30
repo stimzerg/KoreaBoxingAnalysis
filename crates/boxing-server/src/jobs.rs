@@ -1,6 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -13,11 +14,11 @@ use boxing_coach::{
     SECRET_REF_ANTHROPIC, SECRET_REF_GEMINI, SECRET_REF_OPENAI,
 };
 use boxing_domain::{
-    AiProviderType, Corner, JobStage, KeyEvent, MissionOperator, PoseFrame, RingCalibration,
-    RoundMetrics, RoundSegment,
+    AiProviderType, Corner, DetectedPerson, JobStage, KeyEvent, MissionOperator, PoseFrame,
+    RingCalibration, RoundMetrics, RoundSegment,
 };
 use boxing_media::{
-    extract_audio_pcm_16k, probe_video, render_skeleton_keyframe_jpeg, transcode_proxy_mp4,
+    extract_audio_pcm_16k, probe_video, render_skeleton_keyframe_jpeg_bytes, transcode_proxy_mp4,
     VideoProbeInfo,
 };
 use boxing_metrics::{compute_session_metrics, smooth_pose_frames};
@@ -28,7 +29,7 @@ use boxing_storage::{
 };
 use boxing_vision::{
     assign_corners_and_backpropagate, assign_corners_uncalibrated, extract_appearance_embed,
-    filter_inside_ring, FighterTracker, PoseDetector,
+    filter_inside_ring, AppearanceEmbed, FighterTracker, PoseDetector,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -57,9 +58,34 @@ const DEFAULT_SAMPLE_FPS: f32 = 5.0;
 const MAX_KEYFRAMES_TOTAL: usize = 6;
 const KEYFRAME_MAX_DIM: u32 = 1024;
 const MAX_DECODE_DIM: u32 = 1280;
+const FRAME_BUFFER_POOL_MAX: usize = 16;
+const REID_EXTRACT_CONF_MIN: f32 = 0.50;
 const AUDIO_SAMPLE_RATE_HZ: u32 = 16_000;
 const RULE_COACH_PROVIDER_ID: &str = "rule_coach";
 const RULE_COACH_MODEL_NAME: &str = "deterministic-rule-v1";
+
+pub(crate) type FrameBufferPool = Arc<Mutex<Vec<Vec<u8>>>>;
+
+fn acquire_frame_buf(pool: Option<&FrameBufferPool>, frame_bytes: usize) -> Vec<u8> {
+    if let Some(pool) = pool {
+        let mut guard = pool.lock().unwrap_or_else(|p| p.into_inner());
+        while let Some(buf) = guard.pop() {
+            if buf.len() == frame_bytes {
+                return buf;
+            }
+        }
+    }
+    vec![0u8; frame_bytes]
+}
+
+fn recycle_frame_buf(pool: Option<&FrameBufferPool>, buf: Vec<u8>) {
+    if let Some(pool) = pool {
+        let mut guard = pool.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.len() < FRAME_BUFFER_POOL_MAX {
+            guard.push(buf);
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JobEvent {
@@ -109,6 +135,18 @@ pub trait PoseDetectorFactory: Send + Sync {
         session: &SessionRow,
         opts: &AnalyzeOptions,
     ) -> std::result::Result<Box<dyn PoseDetector>, String>;
+
+    fn create_worker_pool(
+        &self,
+        session: &SessionRow,
+        opts: &AnalyzeOptions,
+    ) -> std::result::Result<Vec<Box<dyn PoseDetector>>, String> {
+        Ok(vec![self.create(session, opts)?])
+    }
+
+    fn preferred_decode_max_dim(&self, _session: &SessionRow, _opts: &AnalyzeOptions) -> u32 {
+        MAX_DECODE_DIM
+    }
 }
 
 #[async_trait]
@@ -157,6 +195,23 @@ pub trait MediaPipeline: Send + Sync {
         cancel_token: CancellationToken,
         tx: mpsc::Sender<DecodedVideoFrame>,
     ) -> std::result::Result<(), String>;
+
+    #[allow(clippy::too_many_arguments)]
+    async fn stream_frames_optimized(
+        &self,
+        ffmpeg_bin: &Path,
+        ffprobe_bin: &Path,
+        video_path: &Path,
+        sample_fps: f32,
+        max_decode_dim: u32,
+        recycle_pool: Option<Arc<Mutex<Vec<Vec<u8>>>>>,
+        cancel_token: CancellationToken,
+        tx: mpsc::Sender<DecodedVideoFrame>,
+    ) -> std::result::Result<(), String> {
+        let _ = (max_decode_dim, recycle_pool);
+        self.stream_frames(ffmpeg_bin, ffprobe_bin, video_path, sample_fps, cancel_token, tx)
+            .await
+    }
 
     async fn decode_single_frame(
         &self,
@@ -327,7 +382,111 @@ fn find_bundled_onnx_runtime(data_dir: &Path) -> Option<PathBuf> {
     None
 }
 
+#[cfg(feature = "onnx-dynamic")]
+fn is_gpu_onnx_runtime(rt_path: Option<&Path>) -> bool {
+    let Some(name) = rt_path.and_then(|p| p.file_name()).and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower.contains("cuda") || lower.contains("directml")
+}
+
+#[cfg(any(feature = "onnx-dynamic", test))]
+pub(crate) fn cpu_pose_worker_plan(cores: usize) -> (usize, usize, Option<bool>) {
+    if cores <= 1 {
+        (1, 1, Some(false))
+    } else if cores <= 6 {
+        (cores, 1, Some(false))
+    } else {
+        (6, (cores / 6).max(1), Some(false))
+    }
+}
+
 impl PoseDetectorFactory for DefaultPoseDetectorFactory {
+    fn preferred_decode_max_dim(&self, session: &SessionRow, opts: &AnalyzeOptions) -> u32 {
+        #[cfg(feature = "onnx-dynamic")]
+        {
+            let requested = opts
+                .pose_model_id
+                .as_deref()
+                .or(session.pose_model_id.as_deref());
+            match resolve_pose_model_path(&self.data_dir, requested) {
+                Ok((model_id, _)) if !is_rtmpose_model_id(&model_id) => DEFAULT_POSE_INPUT_SIZE,
+                _ => MAX_DECODE_DIM,
+            }
+        }
+        #[cfg(not(feature = "onnx-dynamic"))]
+        {
+            let _ = (&self.data_dir, session, opts);
+            MAX_DECODE_DIM
+        }
+    }
+
+    fn create_worker_pool(
+        &self,
+        session: &SessionRow,
+        opts: &AnalyzeOptions,
+    ) -> std::result::Result<Vec<Box<dyn PoseDetector>>, String> {
+        #[cfg(feature = "onnx-dynamic")]
+        {
+            let requested = opts
+                .pose_model_id
+                .as_deref()
+                .or(session.pose_model_id.as_deref());
+            let (model_id, model_path) = resolve_pose_model_path(&self.data_dir, requested)?;
+            let rt_opt = find_bundled_onnx_runtime(&self.data_dir);
+            if is_rtmpose_model_id(&model_id) || is_gpu_onnx_runtime(rt_opt.as_deref()) {
+                return Ok(vec![self.create(session, opts)?]);
+            }
+
+            let cores = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1);
+            let (workers, intra_threads, allow_spin) = cpu_pose_worker_plan(cores);
+            let tuning = boxing_vision::OnnxSessionTuning {
+                intra_threads: Some(intra_threads),
+                inter_threads: Some(1),
+                allow_intra_spinning: allow_spin,
+            };
+            let missing_rt_hint = rt_opt.is_none();
+            let mut pool: Vec<Box<dyn PoseDetector>> = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let detector = if let Some(ref rt_path) = rt_opt {
+                    boxing_vision::YoloPoseOnnxDetector::load_with_runtime_and_tuning(
+                        rt_path,
+                        &model_path,
+                        &model_id,
+                        DEFAULT_POSE_INPUT_SIZE,
+                        DEFAULT_POSE_CONF_THRESH,
+                        tuning,
+                    )
+                } else {
+                    boxing_vision::YoloPoseOnnxDetector::load_with_tuning(
+                        &model_path,
+                        &model_id,
+                        DEFAULT_POSE_INPUT_SIZE,
+                        DEFAULT_POSE_CONF_THRESH,
+                        tuning,
+                    )
+                }
+                .map_err(|e| {
+                    let hint = if missing_rt_hint {
+                        " ('필수 구성 자동 설치'에서 onnxruntime-cpu 또는 onnxruntime-directml을 설치해 주세요.)"
+                    } else {
+                        ""
+                    };
+                    format!("Failed to load ONNX pose model {}: {e}{hint}", model_path.display())
+                })?;
+                pool.push(Box::new(detector));
+            }
+            Ok(pool)
+        }
+        #[cfg(not(feature = "onnx-dynamic"))]
+        {
+            Ok(vec![self.create(session, opts)?])
+        }
+    }
+
     fn create(
         &self,
         session: &SessionRow,
@@ -1112,6 +1271,30 @@ impl MediaPipeline for DefaultMediaPipeline {
         cancel_token: CancellationToken,
         tx: mpsc::Sender<DecodedVideoFrame>,
     ) -> std::result::Result<(), String> {
+        self.stream_frames_optimized(
+            ffmpeg_bin,
+            ffprobe_bin,
+            video_path,
+            sample_fps,
+            MAX_DECODE_DIM,
+            None,
+            cancel_token,
+            tx,
+        )
+        .await
+    }
+
+    async fn stream_frames_optimized(
+        &self,
+        ffmpeg_bin: &Path,
+        ffprobe_bin: &Path,
+        video_path: &Path,
+        sample_fps: f32,
+        max_decode_dim: u32,
+        recycle_pool: Option<FrameBufferPool>,
+        cancel_token: CancellationToken,
+        tx: mpsc::Sender<DecodedVideoFrame>,
+    ) -> std::result::Result<(), String> {
         let fps = if sample_fps.is_finite() && sample_fps > 0.0 {
             sample_fps.clamp(0.5, 30.0)
         } else {
@@ -1121,7 +1304,7 @@ impl MediaPipeline for DefaultMediaPipeline {
             .cached_probe(ffprobe_bin, video_path)
             .await
             .map_err(|e| format!("probe before frame decode failed: {e}"))?;
-        let (out_w, out_h) = scaled_even_dims(probe.width, probe.height, MAX_DECODE_DIM);
+        let (out_w, out_h) = scaled_even_dims(probe.width, probe.height, max_decode_dim.max(64));
         let frame_bytes = (out_w as usize)
             .checked_mul(out_h as usize)
             .and_then(|px| px.checked_mul(3))
@@ -1130,12 +1313,27 @@ impl MediaPipeline for DefaultMediaPipeline {
             return Ok(());
         }
 
-        let mut child = hidden_command(ffmpeg_bin)
-            .args(["-v", "error", "-i"])
+        let mut cmd = hidden_command(ffmpeg_bin);
+        cmd.args(["-v", "error"]);
+        let fast_skippable = matches!(
+            probe.video_codec.as_str(),
+            "h264" | "hevc" | "h265" | "vp9" | "av1"
+        );
+        if fast_skippable {
+            cmd.args(["-flags2", "fast", "-skip_loop_filter", "all"]);
+            if probe.fps.is_finite() && probe.fps >= fps * 3.0 {
+                cmd.args(["-skip_frame", "noref"]);
+            }
+        }
+        let mut child = cmd
+            .arg("-i")
             .arg(video_path)
             .args([
+                "-an",
+                "-sn",
+                "-dn",
                 "-vf",
-                &format!("fps={fps:.3},scale={out_w}:{out_h}"),
+                &format!("fps={fps:.3},scale={out_w}:{out_h}:flags=fast_bilinear"),
                 "-f",
                 "rawvideo",
                 "-pix_fmt",
@@ -1166,7 +1364,7 @@ impl MediaPipeline for DefaultMediaPipeline {
         let mut read_err: Option<String> = None;
 
         loop {
-            let mut rgb = vec![0u8; frame_bytes];
+            let mut rgb = acquire_frame_buf(recycle_pool.as_ref(), frame_bytes);
             let read_res = tokio::select! {
                 _ = cancel_token.cancelled() => {
                     stopped_early = true;
@@ -1194,9 +1392,11 @@ impl MediaPipeline for DefaultMediaPipeline {
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    recycle_frame_buf(recycle_pool.as_ref(), rgb);
                     break;
                 }
                 Err(e) => {
+                    recycle_frame_buf(recycle_pool.as_ref(), rgb);
                     read_err = Some(format!("ffmpeg stdout read failed: {e}"));
                     stopped_early = true;
                     break;
@@ -2302,19 +2502,27 @@ async fn run_analyze_job(
     } else {
         0
     };
-    let (frame_tx, mut frame_rx) = mpsc::channel::<DecodedVideoFrame>(8);
+    let decode_max_dim = ctx
+        .detector_factory
+        .preferred_decode_max_dim(&session, &opts);
+    let recycle_pool: FrameBufferPool =
+        Arc::new(Mutex::new(Vec::with_capacity(FRAME_BUFFER_POOL_MAX)));
+    let (frame_tx, frame_rx) = mpsc::channel::<DecodedVideoFrame>(12);
     let media_pipeline = ctx.media_pipeline.clone();
     let ffmpeg_for_stream = ffmpeg_bin.clone();
     let ffprobe_for_stream = ffprobe_bin.clone();
     let video_for_stream = video_path.clone();
     let cancel_for_stream = token.clone();
+    let pool_for_stream = recycle_pool.clone();
     let stream_task = tokio::spawn(async move {
         media_pipeline
-            .stream_frames(
+            .stream_frames_optimized(
                 &ffmpeg_for_stream,
                 &ffprobe_for_stream,
                 &video_for_stream,
                 sample_fps,
+                decode_max_dim,
+                Some(pool_for_stream),
                 cancel_for_stream,
                 frame_tx,
             )
@@ -2331,72 +2539,240 @@ async fn run_analyze_job(
     let session_id_for_pose = session_id.clone();
 
     let blocking_pose = tokio::task::spawn_blocking(move || {
-        let mut detector = detector_factory.create(&session_for_pose, &opts_for_pose)?;
+        fn empty_embed() -> AppearanceEmbed {
+            AppearanceEmbed {
+                head_lab: Vec::new(),
+                legs_lab: Vec::new(),
+                gloves_lab: Vec::new(),
+                torso_lab: Vec::new(),
+                height_ratio: 0.0,
+            }
+        }
+
+        fn extract_high_conf_embeds(
+            rgb: &[u8],
+            width: u32,
+            height: u32,
+            dets: &[DetectedPerson],
+        ) -> Vec<AppearanceEmbed> {
+            dets.iter()
+                .map(|p| {
+                    if p.conf >= REID_EXTRACT_CONF_MIN {
+                        extract_appearance_embed(rgb, width, height, p)
+                    } else {
+                        empty_embed()
+                    }
+                })
+                .collect()
+        }
+
+        let mut detectors = detector_factory.create_worker_pool(&session_for_pose, &opts_for_pose)?;
+        if detectors.is_empty() {
+            return Err("pose detector worker pool returned zero detectors".to_string());
+        }
         let model_id = opts_for_pose
             .pose_model_id
             .clone()
-            .unwrap_or_else(|| detector.model_id().to_string());
+            .unwrap_or_else(|| detectors[0].model_id().to_string());
         let mut tracker = FighterTracker::new();
         let mut pose_frames = Vec::new();
         let mut pose_dims: Option<(u32, u32)> = None;
-        let mut frame_idx = 0u32;
         let mut cancelled = false;
         let mut detect_err = None;
         let pose_started = std::time::Instant::now();
         let mut last_progress_emit = pose_started;
 
-        while let Some(frame) = frame_rx.blocking_recv() {
-            if token_for_pose.is_cancelled() {
-                cancelled = true;
-                break;
-            }
-            if pose_dims.is_none() && frame.width > 0 && frame.height > 0 {
-                pose_dims = Some((frame.width, frame.height));
-            }
-            let mut dets = match detector.detect(&frame.rgb, frame.width, frame.height) {
-                Ok(d) => d,
-                Err(e) => {
-                    detect_err = Some(format!("pose detection failed: {e}"));
+        if detectors.len() == 1 {
+            let mut detector = detectors.pop().expect("len checked == 1");
+            let mut frame_rx = frame_rx;
+            let mut frame_idx = 0u32;
+            while let Some(frame) = frame_rx.blocking_recv() {
+                if token_for_pose.is_cancelled() {
+                    recycle_frame_buf(Some(&recycle_pool), frame.rgb);
+                    cancelled = true;
                     break;
                 }
-            };
-            if let Some(c) = calib_for_pose.as_ref() {
-                let frame_calib = c.to_pixel_space(frame.width, frame.height);
-                dets = filter_inside_ring(dets, &frame_calib.corners);
+                if pose_dims.is_none() && frame.width > 0 && frame.height > 0 {
+                    pose_dims = Some((frame.width, frame.height));
+                }
+                let mut dets = match detector.detect(&frame.rgb, frame.width, frame.height) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        recycle_frame_buf(Some(&recycle_pool), frame.rgb);
+                        detect_err = Some(format!("pose detection failed: {e}"));
+                        break;
+                    }
+                };
+                if let Some(c) = calib_for_pose.as_ref() {
+                    let frame_calib = c.to_pixel_space(frame.width, frame.height);
+                    dets = filter_inside_ring(dets, &frame_calib.corners);
+                }
+                let embeds = extract_high_conf_embeds(&frame.rgb, frame.width, frame.height, &dets);
+                recycle_frame_buf(Some(&recycle_pool), frame.rgb);
+                let tracked = tracker.step(frame_idx, frame.pts_ms, dets, &embeds);
+                pose_frames.push(PoseFrame {
+                    pts_ms: frame.pts_ms,
+                    frame_idx,
+                    persons: tracked,
+                });
+                frame_idx = frame_idx.saturating_add(1);
+                if last_progress_emit.elapsed() >= std::time::Duration::from_millis(750) {
+                    let (pct, eta, msg) = compute_tracking_progress(
+                        u64::from(frame_idx),
+                        expected_frames,
+                        pose_started.elapsed().as_secs_f64(),
+                    );
+                    emit_stage(
+                        &ctx_for_pose,
+                        &job_id_for_pose,
+                        &session_id_for_pose,
+                        JobStage::TrackingPose,
+                        pct,
+                        eta,
+                        msg,
+                    );
+                    last_progress_emit = std::time::Instant::now();
+                }
             }
-            let embeds: Vec<_> = dets
-                .iter()
-                .map(|p| extract_appearance_embed(&frame.rgb, frame.width, frame.height, p))
-                .collect();
-            let tracked = tracker.step(frame_idx, frame.pts_ms, dets, &embeds);
-            pose_frames.push(PoseFrame {
-                pts_ms: frame.pts_ms,
-                frame_idx,
-                persons: tracked,
-            });
-            frame_idx = frame_idx.saturating_add(1);
-            if last_progress_emit.elapsed() >= std::time::Duration::from_millis(750) {
-                let (pct, eta, msg) = compute_tracking_progress(
-                    u64::from(frame_idx),
-                    expected_frames,
-                    pose_started.elapsed().as_secs_f64(),
-                );
-                emit_stage(
-                    &ctx_for_pose,
-                    &job_id_for_pose,
-                    &session_id_for_pose,
-                    JobStage::TrackingPose,
-                    pct,
-                    eta,
-                    msg,
-                );
-                last_progress_emit = std::time::Instant::now();
-            }
-        }
+            // VRAM invariant: explicitly release PoseDetector on the blocking worker before returning.
+            drop(detector);
+            drop(frame_rx);
+        } else {
+            type WorkerFrame = (u64, u32, u32, Vec<DetectedPerson>, Vec<AppearanceEmbed>);
+            type WorkerMsg = std::result::Result<(u32, WorkerFrame), String>;
 
-        // VRAM invariant: explicitly release PoseDetector on the blocking worker before returning.
-        drop(detector);
-        drop(frame_rx);
+            let stop_flag = AtomicBool::new(false);
+            let shared_rx = Mutex::new((0u32, frame_rx));
+            let (res_tx, res_rx) = std::sync::mpsc::channel::<WorkerMsg>();
+
+            std::thread::scope(|scope| {
+                for mut detector in detectors {
+                    let tx = res_tx.clone();
+                    let rx_ref = &shared_rx;
+                    let stop_ref = &stop_flag;
+                    let calib_ref = calib_for_pose.as_ref();
+                    let token_ref = &token_for_pose;
+                    let pool_ref = &recycle_pool;
+                    scope.spawn(move || {
+                        loop {
+                            if stop_ref.load(Ordering::Relaxed) || token_ref.is_cancelled() {
+                                break;
+                            }
+                            let maybe_item = {
+                                let mut guard =
+                                    rx_ref.lock().unwrap_or_else(|p| p.into_inner());
+                                if stop_ref.load(Ordering::Relaxed) || token_ref.is_cancelled() {
+                                    None
+                                } else {
+                                    guard.1.blocking_recv().map(|frame| {
+                                        let seq = guard.0;
+                                        guard.0 = seq.saturating_add(1);
+                                        (seq, frame)
+                                    })
+                                }
+                            };
+                            let Some((seq, frame)) = maybe_item else {
+                                break;
+                            };
+                            if stop_ref.load(Ordering::Relaxed) || token_ref.is_cancelled() {
+                                recycle_frame_buf(Some(pool_ref), frame.rgb);
+                                break;
+                            }
+                            let mut dets =
+                                match detector.detect(&frame.rgb, frame.width, frame.height) {
+                                    Ok(d) => d,
+                                    Err(e) => {
+                                        recycle_frame_buf(Some(pool_ref), frame.rgb);
+                                        stop_ref.store(true, Ordering::Relaxed);
+                                        let _ = tx.send(Err(format!("pose detection failed: {e}")));
+                                        break;
+                                    }
+                                };
+                            if let Some(c) = calib_ref {
+                                let frame_calib = c.to_pixel_space(frame.width, frame.height);
+                                dets = filter_inside_ring(dets, &frame_calib.corners);
+                            }
+                            let embeds = extract_high_conf_embeds(
+                                &frame.rgb,
+                                frame.width,
+                                frame.height,
+                                &dets,
+                            );
+                            let w = frame.width;
+                            let h = frame.height;
+                            let pts_ms = frame.pts_ms;
+                            recycle_frame_buf(Some(pool_ref), frame.rgb);
+                            if tx.send(Ok((seq, (pts_ms, w, h, dets, embeds)))).is_err() {
+                                break;
+                            }
+                        }
+                        // VRAM invariant: release worker detector before thread exit.
+                        drop(detector);
+                    });
+                }
+                drop(res_tx);
+
+                let mut next_seq = 0u32;
+                let mut pending: BTreeMap<u32, WorkerFrame> = BTreeMap::new();
+                while let Ok(msg) = res_rx.recv() {
+                    if token_for_pose.is_cancelled() {
+                        cancelled = true;
+                        stop_flag.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    match msg {
+                        Ok((seq, wf)) => {
+                            pending.insert(seq, wf);
+                            while let Some((pts_ms, w, h, dets, embeds)) = pending.remove(&next_seq)
+                            {
+                                if pose_dims.is_none() && w > 0 && h > 0 {
+                                    pose_dims = Some((w, h));
+                                }
+                                let tracked = tracker.step(next_seq, pts_ms, dets, &embeds);
+                                pose_frames.push(PoseFrame {
+                                    pts_ms,
+                                    frame_idx: next_seq,
+                                    persons: tracked,
+                                });
+                                next_seq = next_seq.saturating_add(1);
+                                if last_progress_emit.elapsed()
+                                    >= std::time::Duration::from_millis(750)
+                                {
+                                    let (pct, eta, msg) = compute_tracking_progress(
+                                        u64::from(next_seq),
+                                        expected_frames,
+                                        pose_started.elapsed().as_secs_f64(),
+                                    );
+                                    emit_stage(
+                                        &ctx_for_pose,
+                                        &job_id_for_pose,
+                                        &session_id_for_pose,
+                                        JobStage::TrackingPose,
+                                        pct,
+                                        eta,
+                                        msg,
+                                    );
+                                    last_progress_emit = std::time::Instant::now();
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            detect_err = Some(err);
+                            stop_flag.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                }
+
+                if detect_err.is_some() || cancelled || token_for_pose.is_cancelled() {
+                    stop_flag.store(true, Ordering::Relaxed);
+                    let mut guard = shared_rx.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.1.close();
+                }
+                drop(res_rx);
+            });
+            drop(shared_rx);
+        }
 
         if let Some(err) = detect_err {
             Err(err)
@@ -2663,74 +3039,102 @@ async fn run_analyze_job(
     let kf_total = kf_indices.len();
     let kf_started = std::time::Instant::now();
     let mut last_kf_emit = kf_started;
+    if kf_total > 0 {
+        let _ = tokio::fs::create_dir_all(&keyframes_dir).await;
+    }
+
+    type KeyframeRenderOutput = (usize, usize, String, Vec<u8>);
+    let sem = Arc::new(Semaphore::new(4));
+    let mut join_set: tokio::task::JoinSet<Option<KeyframeRenderOutput>> =
+        tokio::task::JoinSet::new();
+
     for (kf_pos, ev_idx) in kf_indices.into_iter().enumerate() {
-        if token.is_cancelled() {
-            finish_job(
-                &ctx,
-                &job_id,
-                &session_id,
-                JobStage::Cancelled,
-                75.0,
-                "작업이 취소되었습니다.",
-                DbStatusPolicy::ActiveAnalyze,
-            )
-            .await;
-            return;
-        }
         let peak_ms = key_events[ev_idx].peak_ms;
         let Some(nearest_pose) = lookup_frame_by_pts(&pose_frames, peak_ms).cloned() else {
             continue;
         };
-        let decoded = tokio::select! {
+        let out_path =
+            keyframes_dir.join(format!("{}.jpg", safe_path_segment(&key_events[ev_idx].id)));
+        let media_pipeline = ctx.media_pipeline.clone();
+        let ffmpeg_bin = ffmpeg_bin.clone();
+        let ffprobe_bin = ffprobe_bin.clone();
+        let video_path = video_path.clone();
+        let sem = sem.clone();
+        let token_task = token.clone();
+        join_set.spawn(async move {
+            let _permit = tokio::select! {
+                _ = token_task.cancelled() => return None,
+                p = sem.acquire_owned() => p.ok()?,
+            };
+            if token_task.is_cancelled() {
+                return None;
+            }
+            let decoded = tokio::select! {
+                _ = token_task.cancelled() => return None,
+                res = media_pipeline.decode_single_frame(&ffmpeg_bin, &ffprobe_bin, &video_path, peak_ms) => res,
+            };
+            let Ok(Some(frame)) = decoded else {
+                return None;
+            };
+            let scaled_pose = scale_pose_frame(
+                &nearest_pose,
+                (pose_width, pose_height),
+                (frame.width, frame.height),
+            );
+            let rendered = tokio::task::spawn_blocking(move || {
+                render_skeleton_keyframe_jpeg_bytes(
+                    frame.rgb,
+                    frame.width,
+                    frame.height,
+                    &scaled_pose,
+                    KEYFRAME_MAX_DIM,
+                )
+            })
+            .await;
+            let Ok(Ok(jpeg_bytes)) = rendered else {
+                return None;
+            };
+            if tokio::fs::write(&out_path, &jpeg_bytes).await.is_err() {
+                return None;
+            }
+            Some((
+                kf_pos,
+                ev_idx,
+                out_path.to_string_lossy().to_string(),
+                jpeg_bytes,
+            ))
+        });
+    }
+
+    let mut kf_results: Vec<(usize, usize, String, Vec<u8>)> = Vec::with_capacity(kf_total);
+    let mut kf_done = 0usize;
+    loop {
+        let next = tokio::select! {
             _ = token.cancelled() => {
-                finish_job(&ctx, &job_id, &session_id, JobStage::Cancelled, 75.0, "작업이 취소되었습니다.", DbStatusPolicy::ActiveAnalyze).await;
+                join_set.abort_all();
+                finish_job(
+                    &ctx,
+                    &job_id,
+                    &session_id,
+                    JobStage::Cancelled,
+                    75.0,
+                    "작업이 취소되었습니다.",
+                    DbStatusPolicy::ActiveAnalyze,
+                )
+                .await;
                 return;
             }
-            res = ctx.media_pipeline.decode_single_frame(&ffmpeg_bin, &ffprobe_bin, &video_path, peak_ms) => res,
+            res = join_set.join_next() => res,
         };
-        let Ok(Some(frame)) = decoded else {
-            continue;
+        let Some(joined) = next else {
+            break;
         };
-        let out_path = keyframes_dir.join(format!("{}.jpg", safe_path_segment(&key_events[ev_idx].id)));
-        let out_path_render = out_path.clone();
-        let scaled_pose = scale_pose_frame(
-            &nearest_pose,
-            (pose_width, pose_height),
-            (frame.width, frame.height),
-        );
-        let rendered = tokio::task::spawn_blocking(move || {
-            render_skeleton_keyframe_jpeg(
-                &frame.rgb,
-                frame.width,
-                frame.height,
-                &scaled_pose,
-                KEYFRAME_MAX_DIM,
-                &out_path_render,
-            )?;
-            std::fs::read(&out_path_render).map_err(boxing_media::MediaError::Io)
-        })
-        .await;
-
-        if let Ok(Ok(jpeg_bytes)) = rendered {
-            let kf_str = out_path.to_string_lossy().to_string();
-            let ev_id = key_events[ev_idx].id.clone();
-            let _ = sqlx::query(
-                "UPDATE key_events SET keyframe_path = ? WHERE id = ? AND tenant_id = ?",
-            )
-            .bind(&kf_str)
-            .bind(&ev_id)
-            .bind(DEFAULT_TENANT_ID)
-            .execute(ctx.repo.pool())
-            .await;
-            match key_events[ev_idx].corner {
-                Corner::Red => red_jpegs.push(jpeg_bytes),
-                Corner::Blue => blue_jpegs.push(jpeg_bytes),
-            }
-            key_events[ev_idx].keyframe_path = Some(kf_str);
+        kf_done += 1;
+        if let Ok(Some(item)) = joined {
+            kf_results.push(item);
         }
         if kf_total > 0 && last_kf_emit.elapsed() >= std::time::Duration::from_millis(750) {
-            let done = kf_pos + 1;
-            let pct = (75.0 + (done as f32 / kf_total as f32) * 10.0).min(85.0);
+            let pct = (75.0 + (kf_done as f32 / kf_total as f32) * 10.0).min(85.0);
             emit_stage(
                 &ctx,
                 &job_id,
@@ -2738,9 +3142,33 @@ async fn run_analyze_job(
                 JobStage::ExtractingKeyframes,
                 pct,
                 None,
-                format!("핵심 장면 스켈레톤 키프레임 생성 중 ({done}/{kf_total})"),
+                format!("핵심 장면 스켈레톤 키프레임 생성 중 ({kf_done}/{kf_total})"),
             );
             last_kf_emit = std::time::Instant::now();
+        }
+    }
+
+    kf_results.sort_by_key(|(kf_pos, _, _, _)| *kf_pos);
+    if !kf_results.is_empty() {
+        if let Ok(mut tx) = ctx.repo.pool().begin().await {
+            for (_, ev_idx, kf_str, _) in &kf_results {
+                let _ = sqlx::query(
+                    "UPDATE key_events SET keyframe_path = ? WHERE id = ? AND tenant_id = ?",
+                )
+                .bind(kf_str)
+                .bind(&key_events[*ev_idx].id)
+                .bind(DEFAULT_TENANT_ID)
+                .execute(&mut *tx)
+                .await;
+            }
+            let _ = tx.commit().await;
+        }
+        for (_, ev_idx, kf_str, jpeg_bytes) in kf_results {
+            match key_events[ev_idx].corner {
+                Corner::Red => red_jpegs.push(jpeg_bytes),
+                Corner::Blue => blue_jpegs.push(jpeg_bytes),
+            }
+            key_events[ev_idx].keyframe_path = Some(kf_str);
         }
     }
 
@@ -4421,6 +4849,15 @@ http.server.HTTPServer((host, port), H).serve_forever()
         assert!((pu - 45.0).abs() < 1e-3);
         assert_eq!(etau, None);
         assert_eq!(mu, "선수 포즈 추적 중 (25 프레임)");
+    }
+
+    #[test]
+    fn cpu_pose_worker_plan_scales_workers_and_disables_spinning() {
+        assert_eq!(cpu_pose_worker_plan(0), (1, 1, Some(false)));
+        assert_eq!(cpu_pose_worker_plan(1), (1, 1, Some(false)));
+        assert_eq!(cpu_pose_worker_plan(4), (4, 1, Some(false)));
+        assert_eq!(cpu_pose_worker_plan(6), (6, 1, Some(false)));
+        assert_eq!(cpu_pose_worker_plan(12), (6, 2, Some(false)));
     }
 }
 

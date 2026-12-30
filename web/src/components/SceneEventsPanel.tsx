@@ -1,4 +1,4 @@
-import { memo, useMemo, useState } from "react";
+import { memo, useCallback, useMemo, useState } from "react";
 import { ApiClientError, exportSessionClip } from "../api/client";
 import type { Corner, KeyEvent, RoundSegment } from "../types/api";
 import { EVENT_TYPE_LABELS, formatTimeMs } from "./labels";
@@ -23,6 +23,82 @@ interface ClipFeedback {
   savedPath?: string;
   error?: string;
 }
+
+interface SceneEventCardProps {
+  event: KeyEvent;
+  roundLabel?: string;
+  redDisplayName: string;
+  blueDisplayName: string;
+  isActive: boolean;
+  clipState?: ClipFeedback;
+  onJump: (event: KeyEvent) => void;
+  onSaveClip: (event: KeyEvent) => void;
+}
+
+function SceneEventCardInner({
+  event: ev,
+  roundLabel,
+  redDisplayName,
+  blueDisplayName,
+  isActive,
+  clipState,
+  onJump,
+  onSaveClip,
+}: SceneEventCardProps) {
+  const isRed = ev.corner === "Red";
+  return (
+    <article
+      data-testid={`scene-event-${ev.id}`}
+      className={`scene-event-item ${isActive ? "is-active" : ""}`}
+    >
+      <div className="scene-event-head">
+        <div className="scene-event-meta">
+          <span
+            className={`scene-corner-dot ${isRed ? "is-red" : "is-blue"}`}
+            title={isRed ? redDisplayName : blueDisplayName}
+          >
+            {isRed ? "홍" : "청"}
+          </span>
+          {roundLabel ? <span className="scene-round-tag">{roundLabel}</span> : null}
+          <span className="event-time">{formatTimeMs(ev.start_ms)}</span>
+          <span className={`event-severity sev-${ev.severity}`}>
+            {EVENT_TYPE_LABELS[ev.event_type] ?? ev.event_type}
+          </span>
+        </div>
+      </div>
+      {ev.summary_hint ? <p className="scene-event-hint">{ev.summary_hint}</p> : null}
+      <div className="scene-event-actions">
+        <button
+          type="button"
+          className="btn btn-primary btn-sm"
+          onClick={() => onJump(ev)}
+        >
+          ▶ 재생
+        </button>
+        <button
+          type="button"
+          className="btn btn-secondary btn-sm"
+          disabled={clipState?.loading}
+          onClick={() => onSaveClip(ev)}
+        >
+          {clipState?.loading ? "저장 중…" : "클립"}
+        </button>
+      </div>
+      {clipState?.savedPath ? (
+        <p className="clip-saved-msg">
+          저장 완료: <code>{clipState.savedPath}</code>
+        </p>
+      ) : null}
+      {clipState?.error ? (
+        <p className="inline-error" role="alert">
+          {clipState.error}
+        </p>
+      ) : null}
+    </article>
+  );
+}
+
+const SceneEventCard = memo(SceneEventCardInner);
 
 function SceneEventsPanelInner({
   sessionId,
@@ -119,38 +195,46 @@ function SceneEventsPanelInner({
     resetLimit();
   };
 
-  const handleJump = (event: KeyEvent) => {
-    onJumpToScene(Math.max(0, event.start_ms - 2000), 0.5, event.id);
-  };
+  const handleJump = useCallback(
+    (event: KeyEvent) => {
+      onJumpToScene(Math.max(0, event.start_ms - 2000), 0.5, event.id);
+    },
+    [onJumpToScene],
+  );
 
-  const handleSaveClip = async (event: KeyEvent) => {
-    setClipStates((prev) => ({
-      ...prev,
-      [event.id]: { loading: true },
-    }));
-    const startMs = Math.max(0, event.start_ms - 2000);
-    const endMs = Math.max(startMs + 3000, event.end_ms + 2000);
-    try {
-      const res = await exportSessionClip(sessionId, {
-        start_ms: startMs,
-        end_ms: endMs,
-        label: event.id,
-      });
+  const handleSaveClip = useCallback(
+    (event: KeyEvent) => {
       setClipStates((prev) => ({
         ...prev,
-        [event.id]: { loading: false, savedPath: res.clip_path },
+        [event.id]: { loading: true },
       }));
-    } catch (err) {
-      const msg =
-        err instanceof ApiClientError
-          ? `클립 저장 실패 (${err.code}): ${err.message}`
-          : "클립 저장 중 오류가 발생했습니다.";
-      setClipStates((prev) => ({
-        ...prev,
-        [event.id]: { loading: false, error: msg },
-      }));
-    }
-  };
+      const startMs = Math.max(0, event.start_ms - 2000);
+      const endMs = Math.max(startMs + 3000, event.end_ms + 2000);
+      void (async () => {
+        try {
+          const res = await exportSessionClip(sessionId, {
+            start_ms: startMs,
+            end_ms: endMs,
+            label: event.id,
+          });
+          setClipStates((prev) => ({
+            ...prev,
+            [event.id]: { loading: false, savedPath: res.clip_path },
+          }));
+        } catch (err) {
+          const msg =
+            err instanceof ApiClientError
+              ? `클립 저장 실패 (${err.code}): ${err.message}`
+              : "클립 저장 중 오류가 발생했습니다.";
+          setClipStates((prev) => ({
+            ...prev,
+            [event.id]: { loading: false, error: msg },
+          }));
+        }
+      })();
+    },
+    [sessionId],
+  );
 
   if (sortedEvents.length === 0) {
     return (
@@ -258,68 +342,23 @@ function SceneEventsPanelInner({
         <>
           <div className="scene-events-list">
             {visibleEvents.map((ev) => {
-              const clipState = clipStates[ev.id];
               const isPlayingHere =
                 currentTimeMs >= Math.max(0, ev.start_ms - 500) &&
                 currentTimeMs <= ev.end_ms + 500;
               const isActive = activeEventId === ev.id || isPlayingHere;
-              const roundLabel = roundLabelById.get(ev.round_id);
-              const isRed = ev.corner === "Red";
 
               return (
-                <article
+                <SceneEventCard
                   key={ev.id}
-                  data-testid={`scene-event-${ev.id}`}
-                  className={`scene-event-item ${isActive ? "is-active" : ""}`}
-                >
-                  <div className="scene-event-head">
-                    <div className="scene-event-meta">
-                      <span
-                        className={`scene-corner-dot ${isRed ? "is-red" : "is-blue"}`}
-                        title={isRed ? redDisplayName : blueDisplayName}
-                      >
-                        {isRed ? "홍" : "청"}
-                      </span>
-                      {roundLabel ? (
-                        <span className="scene-round-tag">{roundLabel}</span>
-                      ) : null}
-                      <span className="event-time">{formatTimeMs(ev.start_ms)}</span>
-                      <span className={`event-severity sev-${ev.severity}`}>
-                        {EVENT_TYPE_LABELS[ev.event_type] ?? ev.event_type}
-                      </span>
-                    </div>
-                  </div>
-                  {ev.summary_hint ? (
-                    <p className="scene-event-hint">{ev.summary_hint}</p>
-                  ) : null}
-                  <div className="scene-event-actions">
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-sm"
-                      onClick={() => handleJump(ev)}
-                    >
-                      ▶ 재생
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-sm"
-                      disabled={clipState?.loading}
-                      onClick={() => void handleSaveClip(ev)}
-                    >
-                      {clipState?.loading ? "저장 중…" : "클립"}
-                    </button>
-                  </div>
-                  {clipState?.savedPath ? (
-                    <p className="clip-saved-msg">
-                      저장 완료: <code>{clipState.savedPath}</code>
-                    </p>
-                  ) : null}
-                  {clipState?.error ? (
-                    <p className="inline-error" role="alert">
-                      {clipState.error}
-                    </p>
-                  ) : null}
-                </article>
+                  event={ev}
+                  roundLabel={roundLabelById.get(ev.round_id)}
+                  redDisplayName={redDisplayName}
+                  blueDisplayName={blueDisplayName}
+                  isActive={isActive}
+                  clipState={clipStates[ev.id]}
+                  onJump={handleJump}
+                  onSaveClip={handleSaveClip}
+                />
               );
             })}
           </div>

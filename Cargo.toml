@@ -26,3 +26,31 @@ opt-level = "s"
 lto = "thin"
 codegen-units = 1
 strip = true
+
+[profile.release.package.boxing-vision]
+opt-level = 3
+
+[profile.release.package.boxing-metrics]
+opt-level = 3
+
+[profile.release.package.boxing-audio]
+opt-level = 3
+
+[profile.release.package.boxing-media]
+opt-level = 3
+
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3
+
+[profile.release.package.zlib-rs]
+opt-level = 3
+
+[profile.release.package.zstd-safe]
+opt-level = 3
+
+[profile.release.package.rustfft]
+opt-level = 3
+
