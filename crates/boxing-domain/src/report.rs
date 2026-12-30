@@ -11,6 +11,23 @@ pub enum MissionOperator {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RoundCoachingNote {
+    pub round_label: String,
+    pub focus_tag: String,
+    pub summary_ko: String,
+    pub adjustment_ko: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TacticalMatchupPlan {
+    pub fighter_style_ko: String,
+    pub vs_opponent_edge_ko: String,
+    pub vs_opponent_risk_ko: String,
+    pub range_plan_ko: String,
+    pub priority_cue_ko: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CornerCoachingReport {
     pub corner: Corner,
     pub summary_ko: String,
@@ -21,6 +38,10 @@ pub struct CornerCoachingReport {
     pub drills: Vec<DrillPrescription>,
     pub missions: Vec<MissionSpec>,
     pub role_model_ids: Vec<String>,
+    #[serde(default)]
+    pub tactical_plan: Option<TacticalMatchupPlan>,
+    #[serde(default)]
+    pub round_notes: Vec<RoundCoachingNote>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

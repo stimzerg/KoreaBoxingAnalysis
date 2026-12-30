@@ -818,3 +818,106 @@ fn rule_coach_uses_pct_near_exchange_neutral_zero_round_and_no_polarity_fallback
         .expect("single-polarity report must pass validate_report_refs");
 }
 
+#[test]
+fn rule_coach_produces_multi_point_evidence_tactical_plan_round_notes_and_tailored_drills() {
+    let mut r1_red = sample_metrics(Corner::Red, 58.0, 5, 310.0, 44.0, 1, None);
+    r1_red.round_id = "r1".to_string();
+    r1_red.total_score = 62.0;
+    r1_red.punch_total = 30;
+    r1_red.punch_breakdown.clear();
+    r1_red.punch_breakdown.insert(PunchType::Body, 22);
+    r1_red.punch_breakdown.insert(PunchType::Hook, 6);
+    r1_red.punch_breakdown.insert(PunchType::Jab, 2);
+
+    let mut r2_red = sample_metrics(Corner::Red, 52.0, 6, 330.0, 42.0, 1, Some(-12.5));
+    r2_red.round_id = "r2".to_string();
+    r2_red.total_score = 59.0;
+
+    let mut r1_blue = sample_metrics(Corner::Blue, 76.0, 1, 220.0, 56.0, 5, None);
+    r1_blue.round_id = "r1".to_string();
+    r1_blue.total_score = 68.0;
+
+    let mut r2_blue = sample_metrics(Corner::Blue, 74.0, 2, 235.0, 58.0, 4, Some(-4.0));
+    r2_blue.round_id = "r2".to_string();
+    r2_blue.total_score = 67.0;
+
+    let red_events = vec![
+        sample_event("ev-r-slip", Corner::Red, "slip_weave", "info", "슬립 회피"),
+        sample_event("ev-r-combo", Corner::Red, "combo", "info", "바디 연타"),
+        sample_event("ev-r-punch", Corner::Red, "punch", "info", "왼손 훅"),
+        sample_event("ev-r-drop", Corner::Red, "guard_drop", "high", "반대손 가드 드롭"),
+        sample_event("ev-r-recoil", Corner::Red, "recoil_delay", "medium", "회수 지연"),
+        sample_event("ev-r-corner", Corner::Red, "corner_trapped", "medium", "코너 몰림"),
+    ];
+
+    let red_req = CornerCoachRequest {
+        corner: Corner::Red,
+        display_name: "홍길동".to_string(),
+        opponent_name: "박철수".to_string(),
+        metrics: vec![r1_red.clone(), r2_red.clone()],
+        opponent_metrics: vec![r1_blue.clone(), r2_blue.clone()],
+        events: red_events.clone(),
+        catalog_candidates: sample_catalog_entries(),
+        keyframe_jpegs: vec![],
+        use_english_glossary: false,
+    };
+    let blue_req = CornerCoachRequest {
+        corner: Corner::Blue,
+        display_name: "박철수".to_string(),
+        opponent_name: "홍길동".to_string(),
+        metrics: vec![r1_blue, r2_blue],
+        opponent_metrics: vec![r1_red, r2_red],
+        events: vec![sample_event("ev-b-combo", Corner::Blue, "combo", "info", "원투 연결")],
+        catalog_candidates: sample_catalog_entries(),
+        keyframe_jpegs: vec![],
+        use_english_glossary: false,
+    };
+
+    let report = DeterministicRuleCoach.generate_report(&red_req, &blue_req);
+    assert_eq!(report.red.strengths.len(), 3);
+    assert_eq!(report.red.weaknesses.len(), 3);
+    assert_eq!(report.red.missions.len(), 3);
+    assert!(report.red.drills.len() >= 3 && report.red.drills.len() <= 4);
+
+    let plan = report.red.tactical_plan.as_ref().expect("tactical_plan required");
+    assert!(!plan.fighter_style_ko.is_empty());
+    assert!(plan.vs_opponent_risk_ko.contains("가드") || plan.vs_opponent_risk_ko.contains("박철수"));
+    assert!(!plan.priority_cue_ko.is_empty());
+
+    assert_eq!(report.red.round_notes.len(), 2);
+    assert_eq!(report.red.round_notes[0].round_label, "1R");
+    assert_eq!(report.red.round_notes[0].focus_tag, "열세");
+    assert_eq!(report.red.round_notes[1].round_label, "2R");
+    assert!(report.red.round_notes[1].summary_ko.contains("체력"));
+
+    let valid_events: HashSet<String> = red_events
+        .into_iter()
+        .map(|e| e.id)
+        .chain(std::iter::once("ev-b-combo".to_string()))
+        .collect();
+    let valid_catalog: HashSet<String> = sample_catalog_entries()
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    validate_report_refs(&report, &valid_events, &valid_catalog)
+        .expect("multi-point report must have valid references");
+}
+
+#[test]
+fn parser_accepts_legacy_report_without_tactical_plan_or_round_notes() {
+    let raw = valid_korean_json("Red", "ev-red-1", "high_guard");
+    let valid_events: HashSet<String> = ["ev-red-1".to_string()].into_iter().collect();
+    let valid_catalog: HashSet<String> = ["high_guard".to_string()].into_iter().collect();
+
+    let (parsed, _) = extract_and_validate_corner_report(
+        &raw,
+        Corner::Red,
+        &valid_events,
+        &valid_catalog,
+        DEFAULT_MIN_HANGUL_RATIO,
+    )
+    .expect("legacy JSON without tactical_plan/round_notes must still parse");
+
+    assert!(parsed.tactical_plan.is_none());
+    assert!(parsed.round_notes.is_empty());
+}

@@ -137,12 +137,14 @@ Use this exact Korean boxing glossary for all Korean output fields:\n{glossary}\
 Output rules:\n\
 1. Output ONLY valid JSON matching the CornerCoachingReport schema (no markdown fences, no prose outside JSON).\n\
 2. Use exact PascalCase enum values: corner must be \"Red\" or \"Blue\" (here \"{corner_name}\"); mission operator must be \"Lte\" or \"Gte\".\n\
-3. Write every *_ko field (summary_ko, offense_review_ko, defense_review_ko, strengths/weaknesses title_ko/detail_ko/solution_ko, drills name_ko/focus_ko, missions title_ko) in natural Korean (Hangul ratio >= 0.40).\n\
-4. Provide non-empty strengths, weaknesses, drills, and 3 measurable missions using valid metric_key values: \"guard_drop_rate\", \"recoil_avg_ms\", \"center_control_pct\", \"punches_per_min\", \"guard_keep_pct\", \"slip_weave_count\", \"near_exchange_rate\".\n\
-5. Every EvidencedPoint.event_ids must be non-empty and contain ONLY IDs copied verbatim from telemetry.events.\n\
-6. role_model_ids must contain ONLY IDs copied verbatim from telemetry.catalog_candidates. NEVER invent or emit URLs.\n\
-7. {vision_note_en}\n\
-Schema keys: corner, summary_ko, offense_review_ko, defense_review_ko, strengths[{{title_ko, detail_ko, solution_ko, event_ids}}], weaknesses[{{title_ko, detail_ko, solution_ko, event_ids}}], drills[{{category, name_ko, sets_rounds, focus_ko}}], missions[{{title_ko, metric_key, operator, target_value, baseline_value}}], role_model_ids.",
+3. Write every *_ko field (summary_ko, offense_review_ko, defense_review_ko, strengths/weaknesses title_ko/detail_ko/solution_ko, drills name_ko/focus_ko, missions title_ko, tactical_plan.*_ko, round_notes summary_ko/adjustment_ko) in natural Korean (Hangul ratio >= 0.40).\n\
+4. Provide 2-3 distinct strengths, 2-3 distinct weaknesses, 3-4 tailored drills, and 3 measurable missions using valid metric_key values: \"guard_drop_rate\", \"recoil_avg_ms\", \"center_control_pct\", \"punches_per_min\", \"guard_keep_pct\", \"slip_weave_count\", \"near_exchange_rate\".\n\
+5. Compare telemetry.metrics against telemetry.opponent_metrics in tactical_plan (fighter style, clear edge vs opponent, biggest risk vs opponent, optimal range plan, 1-line cornerman cue).\n\
+6. Fill round_notes with one entry per round in telemetry.metrics (round_label like \"1R\", \"2R\", focus_tag like \"우세\"/\"접전\"/\"열세\", concise summary_ko, concrete next-round adjustment_ko).\n\
+7. Every EvidencedPoint.event_ids must be non-empty and contain ONLY IDs copied verbatim from telemetry.events.\n\
+8. role_model_ids must contain ONLY IDs copied verbatim from telemetry.catalog_candidates. NEVER invent or emit URLs.\n\
+9. {vision_note_en}\n\
+Schema keys: corner, summary_ko, offense_review_ko, defense_review_ko, strengths[{{title_ko, detail_ko, solution_ko, event_ids}}], weaknesses[{{title_ko, detail_ko, solution_ko, event_ids}}], drills[{{category, name_ko, sets_rounds, focus_ko}}], missions[{{title_ko, metric_key, operator, target_value, baseline_value}}], role_model_ids, tactical_plan{{fighter_style_ko, vs_opponent_edge_ko, vs_opponent_risk_ko, range_plan_ko, priority_cue_ko}}, round_notes[{{round_label, focus_tag, summary_ko, adjustment_ko}}].",
             display = req.display_name,
             glossary = format_glossary(),
         )
@@ -153,11 +155,13 @@ Schema keys: corner, summary_ko, offense_review_ko, defense_review_ko, strengths
 1. CornerCoachingReport 스키마에 정확히 맞는 순수 JSON 객체만 출력하세요(마크다운 코드블록 및 부연 설명 금지).\n\
 2. 열거형은 반드시 PascalCase 영문 그대로 사용하세요: corner는 \"Red\" 또는 \"Blue\"(이번 요청은 \"{corner_name}\"), operator는 \"Lte\" 또는 \"Gte\".\n\
 3. 모든 *_ko 텍스트 필드는 자연스러운 한국어로 작성하세요(한글 비율 40% 이상).\n\
-4. strengths, weaknesses, drills, missions(3개)를 빠짐없이 채우고 metric_key는 \"guard_drop_rate\", \"recoil_avg_ms\", \"center_control_pct\", \"punches_per_min\", \"guard_keep_pct\", \"slip_weave_count\", \"near_exchange_rate\" 중 하나만 사용하세요.\n\
-5. 모든 강점/약점의 event_ids는 비어 있을 수 없으며 반드시 입력 telemetry.events에 존재하는 id만 그대로 인용하세요.\n\
-6. role_model_ids는 반드시 입력 telemetry.catalog_candidates에 존재하는 id만 선택하고, 임의의 URL이나 유튜브 주소를 절대 작성하지 마세요.\n\
-7. {vision_note_ko}\n\
-필수 키: corner, summary_ko, offense_review_ko, defense_review_ko, strengths[{{title_ko, detail_ko, solution_ko, event_ids}}], weaknesses[{{title_ko, detail_ko, solution_ko, event_ids}}], drills[{{category, name_ko, sets_rounds, focus_ko}}], missions[{{title_ko, metric_key, operator, target_value, baseline_value}}], role_model_ids.",
+4. 서로 다른 강점 2~3개, 보완점 2~3개, 맞춤형 드릴 3~4개, 정량 미션 3개를 채우고 metric_key는 \"guard_drop_rate\", \"recoil_avg_ms\", \"center_control_pct\", \"punches_per_min\", \"guard_keep_pct\", \"slip_weave_count\", \"near_exchange_rate\" 중 하나만 사용하세요.\n\
+5. telemetry.metrics와 telemetry.opponent_metrics를 직접 비교해 tactical_plan(선수 스타일, 상대 대비 우위 요소, 상대 대비 위험 요소, 최적 거리 운영, 링사이드 핵심 지시 1줄)을 작성하세요.\n\
+6. round_notes에 telemetry.metrics의 라운드 수에 맞춰 \"1R\", \"2R\" 등 라운드별 평가(focus_tag: 우세/접전/열세 등, summary_ko, 다음 라운드 adjustment_ko)를 작성하세요.\n\
+7. 모든 강점/약점의 event_ids는 비어 있을 수 없으며 반드시 입력 telemetry.events에 존재하는 id만 그대로 인용하세요.\n\
+8. role_model_ids는 반드시 입력 telemetry.catalog_candidates에 존재하는 id만 선택하고, 임의의 URL이나 유튜브 주소를 절대 작성하지 마세요.\n\
+9. {vision_note_ko}\n\
+필수 키: corner, summary_ko, offense_review_ko, defense_review_ko, strengths[{{title_ko, detail_ko, solution_ko, event_ids}}], weaknesses[{{title_ko, detail_ko, solution_ko, event_ids}}], drills[{{category, name_ko, sets_rounds, focus_ko}}], missions[{{title_ko, metric_key, operator, target_value, baseline_value}}], role_model_ids, tactical_plan{{fighter_style_ko, vs_opponent_edge_ko, vs_opponent_risk_ko, range_plan_ko, priority_cue_ko}}, round_notes[{{round_label, focus_tag, summary_ko, adjustment_ko}}].",
             display = req.display_name,
         )
     };

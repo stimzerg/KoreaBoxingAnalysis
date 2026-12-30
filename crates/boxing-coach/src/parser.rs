@@ -266,6 +266,18 @@ fn collect_korean_prose(report: &CornerCoachingReport) -> String {
     for mission in &report.missions {
         push(&mission.title_ko);
     }
+    if let Some(plan) = &report.tactical_plan {
+        push(&plan.fighter_style_ko);
+        push(&plan.vs_opponent_edge_ko);
+        push(&plan.vs_opponent_risk_ko);
+        push(&plan.range_plan_ko);
+        push(&plan.priority_cue_ko);
+    }
+    for note in &report.round_notes {
+        push(&note.focus_tag);
+        push(&note.summary_ko);
+        push(&note.adjustment_ko);
+    }
 
     buf
 }

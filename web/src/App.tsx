@@ -26,7 +26,7 @@ import type { DrillPrescription } from "./types/api";
 type RouteState =
   | { view: "calendar" }
   | { view: "upload" }
-  | { view: "analysis"; sessionId?: string }
+  | { view: "analysis"; sessionId?: string; viewMode?: "workbench" | "dashboard" }
   | { view: "compare"; beforeId?: string; afterId?: string }
   | { view: "timer" }
   | { view: "settings" };
@@ -43,6 +43,11 @@ function parseLocation(pathname: string, search = ""): RouteState {
   if (pathname.startsWith("/upload")) {
     return { view: "upload" };
   }
+  if (pathname.startsWith("/dashboard")) {
+    const sp = new URLSearchParams(search);
+    const sid = sanitizeSessionId(sp.get("session") ?? undefined);
+    return { view: "analysis", sessionId: sid, viewMode: "dashboard" };
+  }
   if (pathname.startsWith("/compare")) {
     const sp = new URLSearchParams(search);
     const beforeId = sp.get("before")?.trim() || undefined;
@@ -56,13 +61,19 @@ function parseLocation(pathname: string, search = ""): RouteState {
     return { view: "settings" };
   }
   if (pathname === "/sessions" || pathname === "/sessions/") {
-    return { view: "analysis" };
+    const sp = new URLSearchParams(search);
+    const vm = sp.get("view") === "dashboard" ? "dashboard" : undefined;
+    return { view: "analysis", viewMode: vm };
   }
   const sessionMatch = pathname.match(/^\/sessions\/([^/]+)/);
   if (sessionMatch?.[1]) {
     try {
+      const sp = new URLSearchParams(search);
+      const vm = sp.get("view") === "dashboard" ? "dashboard" : undefined;
       const decoded = sanitizeSessionId(decodeURIComponent(sessionMatch[1]));
-      return decoded ? { view: "analysis", sessionId: decoded } : { view: "analysis" };
+      return decoded
+        ? { view: "analysis", sessionId: decoded, viewMode: vm }
+        : { view: "analysis", viewMode: vm };
     } catch {
       return { view: "calendar" };
     }
@@ -76,8 +87,12 @@ function routeToPath(route: RouteState): string {
       return "/";
     case "upload":
       return "/upload";
-    case "analysis":
-      return route.sessionId ? `/sessions/${encodeURIComponent(route.sessionId)}` : "/sessions";
+    case "analysis": {
+      const qs = route.viewMode === "dashboard" ? "?view=dashboard" : "";
+      return route.sessionId
+        ? `/sessions/${encodeURIComponent(route.sessionId)}${qs}`
+        : `/sessions${qs}`;
+    }
     case "compare": {
       const sp = new URLSearchParams();
       if (route.beforeId) sp.set("before", route.beforeId);
@@ -403,6 +418,13 @@ export function App() {
             onOpenSession={openSession}
             onNavigateUpload={() => navigate({ view: "upload" })}
             onNavigateCompare={openCompare}
+            onNavigateDashboard={() =>
+              navigate({
+                view: "analysis",
+                sessionId: lastAnalysisSessionId ?? undefined,
+                viewMode: "dashboard",
+              })
+            }
             onNavigateSettings={() => navigate({ view: "settings" })}
             aiStatusLabel={aiStatusLabel}
           />
@@ -410,7 +432,28 @@ export function App() {
           <AnalysisPage
             key={route.sessionId ?? "empty"}
             sessionId={route.sessionId}
-            onSelectSession={openSession}
+            initialViewMode={route.viewMode ?? "workbench"}
+            onViewModeChange={(mode) => {
+              const sid = route.sessionId ?? lastAnalysisSessionId ?? undefined;
+              const nextRoute: RouteState = {
+                view: "analysis",
+                sessionId: sid,
+                viewMode: mode === "dashboard" ? "dashboard" : undefined,
+              };
+              const targetPath = routeToPath(nextRoute);
+              const currentPath = `${window.location.pathname}${window.location.search}`;
+              if (currentPath !== targetPath) {
+                window.history.replaceState({}, "", targetPath);
+              }
+              setRoute(nextRoute);
+            }}
+            onSelectSession={(sid) =>
+              navigate({
+                view: "analysis",
+                sessionId: sid,
+                viewMode: route.viewMode,
+              })
+            }
             onNavigateUpload={() => navigate({ view: "upload" })}
             onBackToCalendar={() => navigate({ view: "calendar" })}
             onNavigateSettings={() => navigate({ view: "settings" })}

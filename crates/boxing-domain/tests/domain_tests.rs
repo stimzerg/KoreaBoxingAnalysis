@@ -29,6 +29,8 @@ fn empty_corner_report(corner: Corner) -> CornerCoachingReport {
             baseline_value: 72.0,
         }],
         role_model_ids: vec![],
+        tactical_plan: None,
+        round_notes: vec![],
     }
 }
 

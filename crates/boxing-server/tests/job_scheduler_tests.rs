@@ -1005,6 +1005,8 @@ async fn recoach_reuses_bpose_without_running_pose_detector() {
             baseline_value: 25.0,
         }],
         role_model_ids: Vec::new(),
+        tactical_plan: None,
+        round_notes: Vec::new(),
     };
     state
         .repo

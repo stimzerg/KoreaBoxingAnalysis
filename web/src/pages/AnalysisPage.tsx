@@ -25,6 +25,7 @@ import {
   type SeekCommand,
   SkeletonPlayer,
 } from "../components/SkeletonPlayer";
+import { VideoDashboard } from "../components/VideoDashboard";
 import type {
   DrillPrescription,
   JobStage,
@@ -37,8 +38,12 @@ import type {
   SwapCornersResponse,
 } from "../types/api";
 
+export type AnalysisViewMode = "workbench" | "dashboard";
+
 export interface AnalysisPageProps {
   sessionId?: string;
+  initialViewMode?: AnalysisViewMode;
+  onViewModeChange?: (mode: AnalysisViewMode) => void;
   onSelectSession?: (sessionId: string) => void;
   onNavigateUpload?: () => void;
   onBackToCalendar?: () => void;
@@ -75,6 +80,8 @@ type SidebarTab = "coaching" | "scenes" | "metrics";
 
 export function AnalysisPage({
   sessionId,
+  initialViewMode = "workbench",
+  onViewModeChange,
   onSelectSession,
   onNavigateUpload,
   onBackToCalendar,
@@ -105,6 +112,7 @@ export function AnalysisPage({
   const [heatmapBlue, setHeatmapBlue] = useState<number[][] | undefined>(undefined);
   const [currentTimeMs, setCurrentTimeMs] = useState(0);
   const [seekCommand, setSeekCommand] = useState<SeekCommand | null>(null);
+  const [viewMode, setViewMode] = useState<AnalysisViewMode>(initialViewMode);
   const [sidebarTab, setSidebarTab] = useState<SidebarTab>("coaching");
   const [activeEventId, setActiveEventId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -118,8 +126,20 @@ export function AnalysisPage({
   const [recoachError, setRecoachError] = useState<string | null>(null);
 
   useEffect(() => {
+    setViewMode(initialViewMode);
+  }, [initialViewMode]);
+
+  useEffect(() => {
     setActiveEventId(null);
   }, [targetSessionId]);
+
+  const changeViewMode = useCallback(
+    (next: AnalysisViewMode) => {
+      setViewMode(next);
+      onViewModeChange?.(next);
+    },
+    [onViewModeChange],
+  );
 
   useEffect(() => {
     mountedRef.current = true;
@@ -268,6 +288,21 @@ export function AnalysisPage({
     [],
   );
 
+  const handleJumpFromDashboard = useCallback(
+    (targetMs: number, playbackRate: number, eventId?: string) => {
+      if (eventId !== undefined) {
+        setActiveEventId(eventId);
+      }
+      changeViewMode("workbench");
+      setSeekCommand((prev) => ({
+        targetMs: Math.max(0, targetMs),
+        playbackRate,
+        seq: (prev?.seq ?? 0) + 1,
+      }));
+    },
+    [changeViewMode],
+  );
+
   const handleTimelineSeek = useCallback((targetMs: number) => {
     setSeekCommand((prev) => ({
       targetMs: Math.max(0, targetMs),
@@ -403,6 +438,26 @@ export function AnalysisPage({
           </p>
         </div>
         <div className="header-actions">
+          <div className="analysis-mode-switch" role="tablist" aria-label="분석 화면 모드">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === "workbench"}
+              className={`mode-switch-btn ${viewMode === "workbench" ? "is-active" : ""}`}
+              onClick={() => changeViewMode("workbench")}
+            >
+              영상 워크벤치
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === "dashboard"}
+              className={`mode-switch-btn ${viewMode === "dashboard" ? "is-active" : ""}`}
+              onClick={() => changeViewMode("dashboard")}
+            >
+              동영상 대시보드
+            </button>
+          </div>
           {availableSessions.length > 1 && onSelectSession ? (
             <select
               aria-label="분석 세션 선택"
@@ -462,147 +517,172 @@ export function AnalysisPage({
         />
       ) : null}
 
-      <div className="analysis-workbench">
-        <div className="analysis-stage-col">
-          <SkeletonPlayer
-            sessionId={targetSessionId}
-            poses={poses}
-            headerWidth={poseDims.width}
-            headerHeight={poseDims.height}
-            fps={poseDims.fps}
-            durationMs={session.duration_ms}
-            redDisplayName={session.red_display_name}
-            blueDisplayName={session.blue_display_name}
-            keyEvents={key_events}
-            seekCommand={seekCommand}
-            onTimeChange={setCurrentTimeMs}
-            onSwapCorners={handleSwapCorners}
-          />
+      {viewMode === "dashboard" ? (
+        <VideoDashboard
+          session={session}
+          rounds={rounds}
+          roundMetrics={round_metrics}
+          keyEvents={key_events}
+          activeReport={active_report}
+          missions={missions}
+          availableSessions={availableSessions}
+          heatmapRed={heatmapRed}
+          heatmapBlue={heatmapBlue}
+          poses={poses}
+          calibration={calibration}
+          poseWidth={poseDims.width}
+          poseHeight={poseDims.height}
+          onSelectSession={onSelectSession}
+          onOpenWorkbench={() => changeViewMode("workbench")}
+          onJumpToWorkbenchScene={handleJumpFromDashboard}
+          onStartDrillTimer={onStartDrillTimer}
+        />
+      ) : (
+        <div className="analysis-workbench">
+          <div className="analysis-stage-col">
+            <SkeletonPlayer
+              sessionId={targetSessionId}
+              poses={poses}
+              headerWidth={poseDims.width}
+              headerHeight={poseDims.height}
+              fps={poseDims.fps}
+              durationMs={session.duration_ms}
+              redDisplayName={session.red_display_name}
+              blueDisplayName={session.blue_display_name}
+              keyEvents={key_events}
+              seekCommand={seekCommand}
+              onTimeChange={setCurrentTimeMs}
+              onSwapCorners={handleSwapCorners}
+            />
 
-          <RoundTimeline
-            sessionId={targetSessionId}
-            rounds={rounds}
-            durationMs={session.duration_ms}
-            currentTimeMs={currentTimeMs}
-            defaultEditorOpen={false}
-            onSeek={handleTimelineSeek}
-            onSaved={handleRoundsSaved}
-          />
+            <RoundTimeline
+              sessionId={targetSessionId}
+              rounds={rounds}
+              durationMs={session.duration_ms}
+              currentTimeMs={currentTimeMs}
+              defaultEditorOpen={false}
+              onSeek={handleTimelineSeek}
+              onSaved={handleRoundsSaved}
+            />
 
-          <section className="panel-card analysis-score-strip" aria-label="종합 점수 요약">
-            <div className="score-strip-side is-red">
-              <div className="score-strip-meta">
-                <span className="score-strip-name tag-red">홍팀 · {session.red_display_name}</span>
-                <span className="score-strip-sub">{formatMiniStats(redSummary)}</span>
+            <section className="panel-card analysis-score-strip" aria-label="종합 점수 요약">
+              <div className="score-strip-side is-red">
+                <div className="score-strip-meta">
+                  <span className="score-strip-name tag-red">홍팀 · {session.red_display_name}</span>
+                  <span className="score-strip-sub">{formatMiniStats(redSummary)}</span>
+                </div>
+                <strong className="score-strip-value">{formatScore(redSummary?.total_score)}</strong>
               </div>
-              <strong className="score-strip-value">{formatScore(redSummary?.total_score)}</strong>
-            </div>
 
-            <div className="score-strip-center">
+              <div className="score-strip-center">
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm score-strip-cta"
+                  onClick={() => setSidebarTab("metrics")}
+                >
+                  상세 지표 →
+                </button>
+              </div>
+
+              <div className="score-strip-side is-blue">
+                <strong className="score-strip-value">{formatScore(blueSummary?.total_score)}</strong>
+                <div className="score-strip-meta align-end">
+                  <span className="score-strip-name tag-blue">청팀 · {session.blue_display_name}</span>
+                  <span className="score-strip-sub">{formatMiniStats(blueSummary)}</span>
+                </div>
+              </div>
+            </section>
+          </div>
+
+          <aside className="analysis-sidebar" aria-label="분석 인스펙터 사이드바">
+            <div
+              className="analysis-sidebar-tabs"
+              role="tablist"
+              aria-label="분석 사이드바 탭"
+            >
               <button
                 type="button"
-                className="btn btn-secondary btn-sm score-strip-cta"
+                role="tab"
+                aria-selected={sidebarTab === "coaching"}
+                className={`analysis-sidebar-tab ${sidebarTab === "coaching" ? "is-active" : ""}`}
+                onClick={() => setSidebarTab("coaching")}
+              >
+                <span>코칭 리포트</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={sidebarTab === "scenes"}
+                className={`analysis-sidebar-tab ${sidebarTab === "scenes" ? "is-active" : ""}`}
+                onClick={() => setSidebarTab("scenes")}
+              >
+                <span>핵심 장면</span>
+                <span className="sidebar-tab-count">{key_events.length}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={sidebarTab === "metrics"}
+                className={`analysis-sidebar-tab ${sidebarTab === "metrics" ? "is-active" : ""}`}
                 onClick={() => setSidebarTab("metrics")}
               >
-                상세 지표 →
+                <span>상세 지표</span>
               </button>
             </div>
 
-            <div className="score-strip-side is-blue">
-              <strong className="score-strip-value">{formatScore(blueSummary?.total_score)}</strong>
-              <div className="score-strip-meta align-end">
-                <span className="score-strip-name tag-blue">청팀 · {session.blue_display_name}</span>
-                <span className="score-strip-sub">{formatMiniStats(blueSummary)}</span>
-              </div>
+            <div className="analysis-sidebar-body" role="tabpanel">
+              {sidebarTab === "coaching" ? (
+                <CoachingPanel
+                  sessionId={targetSessionId}
+                  activeReport={active_report}
+                  keyEvents={key_events}
+                  missions={missions}
+                  redDisplayName={session.red_display_name}
+                  blueDisplayName={session.blue_display_name}
+                  roleModels={roleModels}
+                  rounds={rounds}
+                  roundMetrics={round_metrics}
+                  onJumpToScene={handleJumpToScene}
+                  onSelectEvent={setActiveEventId}
+                  onSeekTime={handleTimelineSeek}
+                  onStartDrillTimer={onStartDrillTimer}
+                  hideUnlinkedEvents
+                  activeEventId={activeEventId}
+                  compact
+                />
+              ) : null}
+
+              {sidebarTab === "scenes" ? (
+                <SceneEventsPanel
+                  sessionId={targetSessionId}
+                  keyEvents={key_events}
+                  rounds={rounds}
+                  redDisplayName={session.red_display_name}
+                  blueDisplayName={session.blue_display_name}
+                  currentTimeMs={currentTimeMs}
+                  activeEventId={activeEventId}
+                  onJumpToScene={handleJumpToScene}
+                />
+              ) : null}
+
+              {sidebarTab === "metrics" ? (
+                <MetricsPanel
+                  rounds={rounds}
+                  roundMetrics={round_metrics}
+                  redDisplayName={session.red_display_name}
+                  blueDisplayName={session.blue_display_name}
+                  heatmapRed={heatmapRed}
+                  heatmapBlue={heatmapBlue}
+                  poses={poses}
+                  calibration={calibration}
+                  poseWidth={poseDims.width}
+                  poseHeight={poseDims.height}
+                />
+              ) : null}
             </div>
-          </section>
+          </aside>
         </div>
-
-        <aside className="analysis-sidebar" aria-label="분석 인스펙터 사이드바">
-          <div
-            className="analysis-sidebar-tabs"
-            role="tablist"
-            aria-label="분석 사이드바 탭"
-          >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={sidebarTab === "coaching"}
-              className={`analysis-sidebar-tab ${sidebarTab === "coaching" ? "is-active" : ""}`}
-              onClick={() => setSidebarTab("coaching")}
-            >
-              <span>코칭 리포트</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={sidebarTab === "scenes"}
-              className={`analysis-sidebar-tab ${sidebarTab === "scenes" ? "is-active" : ""}`}
-              onClick={() => setSidebarTab("scenes")}
-            >
-              <span>핵심 장면</span>
-              <span className="sidebar-tab-count">{key_events.length}</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={sidebarTab === "metrics"}
-              className={`analysis-sidebar-tab ${sidebarTab === "metrics" ? "is-active" : ""}`}
-              onClick={() => setSidebarTab("metrics")}
-            >
-              <span>상세 지표</span>
-            </button>
-          </div>
-
-          <div className="analysis-sidebar-body" role="tabpanel">
-            {sidebarTab === "coaching" ? (
-              <CoachingPanel
-                sessionId={targetSessionId}
-                activeReport={active_report}
-                keyEvents={key_events}
-                missions={missions}
-                redDisplayName={session.red_display_name}
-                blueDisplayName={session.blue_display_name}
-                roleModels={roleModels}
-                onJumpToScene={handleJumpToScene}
-                onSelectEvent={setActiveEventId}
-                onStartDrillTimer={onStartDrillTimer}
-                hideUnlinkedEvents
-                activeEventId={activeEventId}
-                compact
-              />
-            ) : null}
-
-            {sidebarTab === "scenes" ? (
-              <SceneEventsPanel
-                sessionId={targetSessionId}
-                keyEvents={key_events}
-                rounds={rounds}
-                redDisplayName={session.red_display_name}
-                blueDisplayName={session.blue_display_name}
-                currentTimeMs={currentTimeMs}
-                activeEventId={activeEventId}
-                onJumpToScene={handleJumpToScene}
-              />
-            ) : null}
-
-            {sidebarTab === "metrics" ? (
-              <MetricsPanel
-                rounds={rounds}
-                roundMetrics={round_metrics}
-                redDisplayName={session.red_display_name}
-                blueDisplayName={session.blue_display_name}
-                heatmapRed={heatmapRed}
-                heatmapBlue={heatmapBlue}
-                poses={poses}
-                calibration={calibration}
-                poseWidth={poseDims.width}
-                poseHeight={poseDims.height}
-              />
-            ) : null}
-          </div>
-        </aside>
-      </div>
+      )}
     </div>
   );
 }

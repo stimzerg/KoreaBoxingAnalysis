@@ -234,4 +234,67 @@ describe("CoachingPanel", () => {
       "홍프로",
     );
   });
+
+  it("derives tactical brief and round notes for legacy reports when rounds and roundMetrics are supplied", async () => {
+    const onSeekTime = vi.fn();
+    const user = userEvent.setup();
+
+    render(
+      <CoachingPanel
+        sessionId="sess-1"
+        activeReport={SAMPLE_REPORT}
+        keyEvents={SAMPLE_EVENTS}
+        missions={[]}
+        redDisplayName="홍프로"
+        blueDisplayName="청프로"
+        roleModels={SAMPLE_ROLE_MODELS}
+        rounds={[
+          {
+            id: "r1",
+            round_number: 1,
+            label: "1R",
+            start_ms: 5000,
+            end_ms: 180000,
+            is_partial: false,
+            detect_source: "audio_bell",
+            confidence: 0.95,
+            corner_swapped: false,
+          },
+        ]}
+        roundMetrics={[
+          {
+            round_id: "r1",
+            corner: "Red",
+            punch_total: 20,
+            punches_per_min: 18,
+            punch_breakdown: { Jab: 12, Cross: 8 },
+            wrist_speed_avg_mps: 4.5,
+            wrist_speed_max_mps: 7.0,
+            speed_unit: "m/s",
+            distance_moved_m: 30,
+            center_control_pct: 55,
+            range_dist_pct: [20, 45, 35],
+            guard_keep_pct: 70,
+            guard_drop_count: 4,
+            recoil_avg_ms: 230,
+            slip_weave_count: 3,
+            near_exchange_rate: 52,
+            fatigue_delta_pct: null,
+            offense_score: 70,
+            defense_score: 68,
+            total_score: 69,
+            score_breakdown: {},
+            confidence: "High",
+          },
+        ]}
+        onJumpToScene={vi.fn()}
+        onSeekTime={onSeekTime}
+      />,
+    );
+
+    expect(screen.getByLabelText("전술 브리프")).toBeInTheDocument();
+    expect(screen.getByText("라운드별 코칭 노트")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "라운드 이동 →" }));
+    expect(onSeekTime).toHaveBeenCalledWith(5000);
+  });
 });

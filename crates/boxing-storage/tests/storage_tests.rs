@@ -63,6 +63,8 @@ fn make_sample_report(corner_red: Corner, corner_blue: Corner) -> CoachingReport
             drills: vec![],
             missions: vec![],
             role_model_ids: vec![],
+            tactical_plan: None,
+            round_notes: vec![],
         },
         blue: CornerCoachingReport {
             corner: corner_blue,
@@ -74,6 +76,8 @@ fn make_sample_report(corner_red: Corner, corner_blue: Corner) -> CoachingReport
             drills: vec![],
             missions: vec![],
             role_model_ids: vec![],
+            tactical_plan: None,
+            round_notes: vec![],
         },
     }
 }

@@ -19,6 +19,7 @@ export interface CalendarPageProps {
   onOpenSession: (sessionId: string) => void;
   onNavigateUpload?: () => void;
   onNavigateCompare?: (opts?: { beforeId?: string; afterId?: string }) => void;
+  onNavigateDashboard?: () => void;
   onNavigateSettings?: () => void;
   aiStatusLabel?: string;
 }
@@ -140,6 +141,7 @@ export function CalendarPage({
   onOpenSession,
   onNavigateUpload,
   onNavigateCompare,
+  onNavigateDashboard,
   onNavigateSettings,
   aiStatusLabel = "Gemma 4 E4B (비전)",
 }: CalendarPageProps) {
@@ -359,6 +361,15 @@ export function CalendarPage({
           <span className="ai-status-badge" title="현재 활성 AI 코칭 엔진">
             [AI: {aiStatusLabel}]
           </span>
+          {onNavigateDashboard ? (
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={onNavigateDashboard}
+            >
+              동영상 대시보드
+            </button>
+          ) : null}
           {onNavigateCompare ? (
             <button
               type="button"

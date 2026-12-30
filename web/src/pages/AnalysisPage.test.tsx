@@ -675,4 +675,49 @@ describe("AnalysisPage", () => {
     );
     expect(screen.getByText("홍·청 대칭 지표 비교")).toBeInTheDocument();
   });
+
+  it("switches to 동영상 대시보드 mode and jumps back into 영상 워크벤치 when clicking a dashboard scene", async () => {
+    fetchMock.mockImplementation((input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/sessions/sess-1") {
+        return Promise.resolve(
+          new Response(JSON.stringify(SAMPLE_DETAIL), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url === "/api/sessions/sess-1/poses") {
+        return Promise.resolve(
+          new Response(JSON.stringify(SAMPLE_POSES), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    });
+
+    const user = userEvent.setup();
+    render(<AnalysisPage sessionId="sess-1" />);
+
+    expect(await screen.findByText("홍팀 종합 분석")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("tab", { name: "동영상 대시보드" }));
+    expect(screen.getByTestId("video-dashboard")).toBeInTheDocument();
+    expect(screen.getByRole("img", { name: "홍·청 6대 능력치 레이더 차트" })).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /장면 보기 \(0:12\.0\)/ }));
+    expect(screen.queryByTestId("video-dashboard")).not.toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "영상 워크벤치" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(screen.getByTestId("skeleton-video")).toBeInTheDocument();
+  });
 });

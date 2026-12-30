@@ -7,6 +7,12 @@ import type {
   RoundMetrics,
   RoundSegment,
 } from "../types/api";
+import {
+  FactorBreakdownChart,
+  HexRadarChart,
+  PunchComparisonChart,
+  RoundFactorTrendsChart,
+} from "./AnalyticsCharts";
 import { formatScore, PUNCH_TYPE_LABELS } from "./labels";
 
 const PUNCH_ORDER: readonly PunchType[] = [
@@ -251,7 +257,7 @@ export function aggregateCornerMetrics(
   };
 }
 
-function HeatmapGrid({
+export function HeatmapGrid({
   grid,
   color,
   title,
@@ -707,6 +713,35 @@ export function MetricsPanel({
           displayName={blueDisplayName}
           metrics={blueMetrics}
           showBreakdown={showBreakdown}
+        />
+      </div>
+
+      <div className="metrics-charts-stack">
+        <HexRadarChart
+          redMetrics={redMetrics}
+          blueMetrics={blueMetrics}
+          redDisplayName={redDisplayName}
+          blueDisplayName={blueDisplayName}
+          compact
+        />
+        <FactorBreakdownChart
+          redMetrics={redMetrics}
+          blueMetrics={blueMetrics}
+          redDisplayName={redDisplayName}
+          blueDisplayName={blueDisplayName}
+        />
+        <PunchComparisonChart
+          redMetrics={redMetrics}
+          blueMetrics={blueMetrics}
+          redDisplayName={redDisplayName}
+          blueDisplayName={blueDisplayName}
+        />
+        <RoundFactorTrendsChart
+          rounds={rounds}
+          roundMetrics={roundMetrics}
+          redDisplayName={redDisplayName}
+          blueDisplayName={blueDisplayName}
+          layout="tabs"
         />
       </div>
 

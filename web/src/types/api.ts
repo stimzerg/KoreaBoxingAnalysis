@@ -192,6 +192,21 @@ export interface MissionSpec {
   baseline_value: number;
 }
 
+export interface RoundCoachingNote {
+  round_label: string;
+  focus_tag: string;
+  summary_ko: string;
+  adjustment_ko: string;
+}
+
+export interface TacticalMatchupPlan {
+  fighter_style_ko: string;
+  vs_opponent_edge_ko: string;
+  vs_opponent_risk_ko: string;
+  range_plan_ko: string;
+  priority_cue_ko: string;
+}
+
 export interface CornerCoachingReport {
   corner: Corner;
   summary_ko: string;
@@ -202,6 +217,8 @@ export interface CornerCoachingReport {
   drills: DrillPrescription[];
   missions: MissionSpec[];
   role_model_ids: string[];
+  tactical_plan?: TacticalMatchupPlan | null;
+  round_notes?: RoundCoachingNote[];
 }
 
 export interface CoachingReportV1 {

@@ -9,7 +9,10 @@ import type {
   KeyEvent,
   MissionRow,
   RoleModelEntry,
+  RoundMetrics,
+  RoundSegment,
 } from "../types/api";
+import { deriveRoundNotes, deriveTacticalPlan } from "./coachingDerivation";
 import {
   EVENT_TYPE_LABELS,
   formatTimeMs,
@@ -26,8 +29,11 @@ export interface CoachingPanelProps {
   redDisplayName: string;
   blueDisplayName: string;
   roleModels: RoleModelEntry[];
+  rounds?: RoundSegment[];
+  roundMetrics?: RoundMetrics[];
   onJumpToScene: (targetMs: number, playbackRate: number) => void;
   onSelectEvent?: (eventId: string) => void;
+  onSeekTime?: (timeMs: number) => void;
   onStartDrillTimer?: (drills: DrillPrescription[], contextLabel?: string) => void;
   hideUnlinkedEvents?: boolean;
   activeEventId?: string | null;
@@ -94,6 +100,7 @@ function EventActionRow({
 function EvidencedPointCard({
   point,
   tone,
+  rank,
   eventById,
   clipStates,
   activeEventId,
@@ -102,6 +109,7 @@ function EvidencedPointCard({
 }: {
   point: EvidencedPoint;
   tone: "strength" | "weakness";
+  rank: number;
   eventById: Map<string, KeyEvent>;
   clipStates: Record<string, ClipFeedback>;
   activeEventId?: string | null;
@@ -114,7 +122,10 @@ function EvidencedPointCard({
 
   return (
     <article className={`coaching-point-card tone-${tone}`}>
-      <h4>{point.title_ko}</h4>
+      <div className="point-card-head">
+        <span className={`point-rank-badge tone-${tone}`}>#{rank}</span>
+        <h4>{point.title_ko}</h4>
+      </div>
       <p className="point-detail">{point.detail_ko}</p>
       <p className="point-solution">
         <strong>해결책:</strong> {point.solution_ko}
@@ -145,8 +156,11 @@ export function CoachingPanel({
   redDisplayName,
   blueDisplayName,
   roleModels,
+  rounds = [],
+  roundMetrics = [],
   onJumpToScene,
   onSelectEvent,
+  onSeekTime,
   onStartDrillTimer,
   hideUnlinkedEvents = false,
   activeEventId = null,
@@ -242,6 +256,22 @@ export function CoachingPanel({
     [cornerEvents, linkedEventIds],
   );
 
+  const tacticalPlan = useMemo(() => {
+    if (cornerReport?.tactical_plan) return cornerReport.tactical_plan;
+    if (roundMetrics.length === 0) return null;
+    const oppName = activeCorner === "Red" ? blueDisplayName : redDisplayName;
+    const selfName = activeCorner === "Red" ? redDisplayName : blueDisplayName;
+    return deriveTacticalPlan(activeCorner, selfName, oppName, roundMetrics, cornerEvents);
+  }, [activeCorner, blueDisplayName, cornerEvents, cornerReport?.tactical_plan, redDisplayName, roundMetrics]);
+
+  const roundNotes = useMemo(() => {
+    if (cornerReport?.round_notes && cornerReport.round_notes.length > 0) {
+      return cornerReport.round_notes;
+    }
+    if (rounds.length === 0 || roundMetrics.length === 0) return [];
+    return deriveRoundNotes(activeCorner, rounds, roundMetrics);
+  }, [activeCorner, cornerReport?.round_notes, roundMetrics, rounds]);
+
   return (
     <section
       className={`panel-card coaching-panel-card ${compact ? "is-compact" : ""}`}
@@ -290,6 +320,33 @@ export function CoachingPanel({
       >
         {cornerReport ? (
           <>
+            {tacticalPlan ? (
+              <div className="tactical-brief-card" aria-label="전술 브리프">
+                <div className="tactical-brief-head">
+                  <h3 style={{ margin: 0 }}>전술 브리프 &amp; 코너맨 큐</h3>
+                  <span className="tag-chip style-chip">{tacticalPlan.fighter_style_ko}</span>
+                </div>
+                <div className="tactical-cue-banner">
+                  <span className="cue-label">핵심 지시</span>
+                  <strong>{tacticalPlan.priority_cue_ko}</strong>
+                </div>
+                <div className="tactical-grid">
+                  <div className="tactical-cell is-edge">
+                    <span className="tactical-cell-label">상대 대비 우위</span>
+                    <p>{tacticalPlan.vs_opponent_edge_ko}</p>
+                  </div>
+                  <div className="tactical-cell is-risk">
+                    <span className="tactical-cell-label">주요 위험 요소</span>
+                    <p>{tacticalPlan.vs_opponent_risk_ko}</p>
+                  </div>
+                  <div className="tactical-cell is-range">
+                    <span className="tactical-cell-label">최적 거리 운영</span>
+                    <p>{tacticalPlan.range_plan_ko}</p>
+                  </div>
+                </div>
+              </div>
+            ) : null}
+
             <div className="coaching-summary-box">
               <h3>종합 요약</h3>
               <p>{cornerReport.summary_ko}</p>
@@ -305,6 +362,50 @@ export function CoachingPanel({
               </div>
             </div>
 
+            {roundNotes.length > 0 ? (
+              <div className="coaching-section round-notes-section">
+                <h3>라운드별 코칭 노트</h3>
+                <div className="round-notes-list">
+                  {roundNotes.map((note) => {
+                    const matchedRound = rounds.find(
+                      (r) => `${r.round_number}R` === note.round_label || r.label === note.round_label,
+                    );
+                    const tagTone =
+                      note.focus_tag === "우세"
+                        ? "is-win"
+                        : note.focus_tag === "열세" || note.focus_tag === "체력 주의"
+                          ? "is-warn"
+                          : "is-even";
+                    return (
+                      <article key={note.round_label} className="round-note-card">
+                        <div className="round-note-head">
+                          <div className="round-note-title-row">
+                            <strong>{note.round_label}</strong>
+                            <span className={`round-focus-pill ${tagTone}`}>
+                              {note.focus_tag}
+                            </span>
+                          </div>
+                          {matchedRound && onSeekTime ? (
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              onClick={() => onSeekTime(matchedRound.start_ms)}
+                            >
+                              라운드 이동 →
+                            </button>
+                          ) : null}
+                        </div>
+                        <p className="round-note-summary">{note.summary_ko}</p>
+                        <p className="round-note-adjust">
+                          <strong>조정 포인트:</strong> {note.adjustment_ko}
+                        </p>
+                      </article>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : null}
+
             {cornerReport.strengths.length > 0 ? (
               <div className="coaching-section">
                 <h3>강점</h3>
@@ -314,6 +415,7 @@ export function CoachingPanel({
                       key={`s-${idx}`}
                       point={pt}
                       tone="strength"
+                      rank={idx + 1}
                       eventById={eventById}
                       clipStates={clipStates}
                       activeEventId={activeEventId}
@@ -334,6 +436,7 @@ export function CoachingPanel({
                       key={`w-${idx}`}
                       point={pt}
                       tone="weakness"
+                      rank={idx + 1}
                       eventById={eventById}
                       clipStates={clipStates}
                       activeEventId={activeEventId}
@@ -414,8 +517,9 @@ export function CoachingPanel({
                           {METRIC_KEY_LABELS[m.metric_key] ?? m.metric_key}
                         </div>
                         <div className="mission-target">
+                          <span className="muted-text">기준 {m.baseline_value}</span>
+                          {" → "}
                           목표: <strong>{opSym} {m.target_value}</strong>
-                          <span className="muted-text"> (기준 {m.baseline_value})</span>
                         </div>
                       </div>
                     );

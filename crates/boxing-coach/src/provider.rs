@@ -72,7 +72,9 @@ pub fn corner_report_json_schema() -> Value {
             "weaknesses",
             "drills",
             "missions",
-            "role_model_ids"
+            "role_model_ids",
+            "tactical_plan",
+            "round_notes"
         ],
         "properties": {
             "corner": {
@@ -136,6 +138,38 @@ pub fn corner_report_json_schema() -> Value {
             "role_model_ids": {
                 "type": "array",
                 "items": { "type": "string" }
+            },
+            "tactical_plan": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                    "fighter_style_ko",
+                    "vs_opponent_edge_ko",
+                    "vs_opponent_risk_ko",
+                    "range_plan_ko",
+                    "priority_cue_ko"
+                ],
+                "properties": {
+                    "fighter_style_ko": { "type": "string" },
+                    "vs_opponent_edge_ko": { "type": "string" },
+                    "vs_opponent_risk_ko": { "type": "string" },
+                    "range_plan_ko": { "type": "string" },
+                    "priority_cue_ko": { "type": "string" }
+                }
+            },
+            "round_notes": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["round_label", "focus_tag", "summary_ko", "adjustment_ko"],
+                    "properties": {
+                        "round_label": { "type": "string" },
+                        "focus_tag": { "type": "string" },
+                        "summary_ko": { "type": "string" },
+                        "adjustment_ko": { "type": "string" }
+                    }
+                }
             }
         }
     })
