@@ -111,10 +111,10 @@ describe("SceneEventsPanel", () => {
     expect(screen.getByTestId("scene-event-ev-red-drop")).toHaveClass("is-active");
     expect(screen.getByTestId("scene-event-ev-blue-punch")).not.toHaveClass("is-active");
 
-    // Jump to first event (-2s @ 0.5x)
+    // Jump to first event (-1s @ 0.5x)
     const playButtons = screen.getAllByRole("button", { name: "▶ 재생" });
     await user.click(playButtons[0]!);
-    expect(onJumpToScene).toHaveBeenCalledWith(8000, 0.5, "ev-red-drop");
+    expect(onJumpToScene).toHaveBeenCalledWith(9000, 0.5, "ev-red-drop");
 
     // Corner filter -> 청팀
     await user.click(screen.getByRole("button", { name: /청팀 \(1\)/ }));

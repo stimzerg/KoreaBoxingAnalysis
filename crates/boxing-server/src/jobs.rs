@@ -28,8 +28,8 @@ use boxing_storage::{
     StorageError, StorageRepo, BPOSE_VERSION, DEFAULT_TENANT_ID,
 };
 use boxing_vision::{
-    assign_corners_and_backpropagate, assign_corners_uncalibrated, extract_appearance_embed,
-    filter_inside_ring, AppearanceEmbed, FighterTracker, PoseDetector,
+    assign_corners_with_appearance, extract_appearance_embed, filter_inside_ring,
+    AppearanceEmbed, FighterTracker, PoseDetector,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -54,7 +54,7 @@ use crate::routes::sessions::restore_file_atomic;
 use crate::{validate_no_parent_traversal, validate_regular_file_not_symlink};
 
 const BROADCAST_CAPACITY: usize = 256;
-const DEFAULT_SAMPLE_FPS: f32 = 5.0;
+const DEFAULT_SAMPLE_FPS: f32 = 8.0;
 const MAX_KEYFRAMES_TOTAL: usize = 6;
 const KEYFRAME_MAX_DIM: u32 = 1024;
 const MAX_DECODE_DIM: u32 = 1280;
@@ -2035,23 +2035,115 @@ fn parse_calibration(session: &SessionRow) -> std::result::Result<Option<RingCal
 }
 
 fn event_priority(ev: &KeyEvent) -> u8 {
-    match ev.severity.as_str() {
-        "high" => 3,
-        "medium" | "warn" => 2,
-        "strength" => 1,
-        _ => 0,
+    match (ev.event_type.as_str(), ev.severity.as_str()) {
+        ("guard_drop", "high") => 7,
+        ("near_exchange", _) => 6,
+        ("combo", _) => 5,
+        ("slip_weave", _) => 4,
+        ("recoil_delay", "high") => 3,
+        ("corner_trapped", _) => 2,
+        ("guard_drop", _) | ("recoil_delay", _) => 1,
+        ("punch", _) => 1,
+        _ => match ev.severity.as_str() {
+            "high" => 3,
+            "medium" | "warn" => 2,
+            "strength" => 1,
+            _ => 0,
+        },
     }
 }
 
 fn select_keyframe_events(events: &[KeyEvent], limit: usize) -> Vec<usize> {
-    let mut indices: Vec<usize> = (0..events.len()).collect();
-    indices.sort_by(|&a, &b| {
-        event_priority(&events[b])
-            .cmp(&event_priority(&events[a]))
-            .then_with(|| events[a].peak_ms.cmp(&events[b].peak_ms))
-    });
-    indices.truncate(limit);
-    indices
+    if limit == 0 || events.is_empty() {
+        return Vec::new();
+    }
+    const MIN_SPACING_MS: u64 = 4_000;
+
+    let cmp_idx = |&a: &usize, &b: &usize| {
+        let ea = &events[a];
+        let eb = &events[b];
+        event_priority(eb)
+            .cmp(&event_priority(ea))
+            .then_with(|| eb.metric_value.total_cmp(&ea.metric_value))
+            .then_with(|| ea.peak_ms.cmp(&eb.peak_ms))
+    };
+
+    let mut red_idxs: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| (e.corner == Corner::Red).then_some(i))
+        .collect();
+    let mut blue_idxs: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| (e.corner == Corner::Blue).then_some(i))
+        .collect();
+    red_idxs.sort_by(cmp_idx);
+    blue_idxs.sort_by(cmp_idx);
+
+    let mut chosen: Vec<usize> = Vec::with_capacity(limit);
+    let mut used = vec![false; events.len()];
+    let mut seen_rounds: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut red_times: Vec<u64> = Vec::new();
+    let mut blue_times: Vec<u64> = Vec::new();
+
+    let pick_next = |pool: &[usize],
+                     used: &[bool],
+                     times: &[u64],
+                     seen_rounds: &std::collections::HashSet<&str>,
+                     prefer_new_round: bool,
+                     enforce_spacing: bool|
+     -> Option<usize> {
+        pool.iter().copied().find(|&idx| {
+            if used[idx] {
+                return false;
+            }
+            let ev = &events[idx];
+            if prefer_new_round && seen_rounds.contains(ev.round_id.as_str()) {
+                return false;
+            }
+            if enforce_spacing && times.iter().any(|&t| t.abs_diff(ev.peak_ms) < MIN_SPACING_MS) {
+                return false;
+            }
+            true
+        })
+    };
+
+    // Pass 1: Interleave Red/Blue across distinct rounds with >= 4s per-corner spacing.
+    // Pass 2: Interleave Red/Blue with >= 4s per-corner spacing regardless of round.
+    // Pass 3: Relax spacing to fill remaining slots.
+    for (prefer_new_round, enforce_spacing) in [(true, true), (false, true), (false, false)] {
+        let mut made_progress = true;
+        while chosen.len() < limit && made_progress {
+            made_progress = false;
+            for is_red in [true, false] {
+                if chosen.len() >= limit {
+                    break;
+                }
+                let (pool, times) = if is_red {
+                    (&red_idxs, &mut red_times)
+                } else {
+                    (&blue_idxs, &mut blue_times)
+                };
+                if let Some(idx) = pick_next(
+                    pool,
+                    &used,
+                    times,
+                    &seen_rounds,
+                    prefer_new_round,
+                    enforce_spacing,
+                ) {
+                    used[idx] = true;
+                    times.push(events[idx].peak_ms);
+                    seen_rounds.insert(events[idx].round_id.as_str());
+                    chosen.push(idx);
+                    made_progress = true;
+                }
+            }
+        }
+    }
+
+    chosen
 }
 
 fn scale_pose_frame(pose: &PoseFrame, from_dims: (u32, u32), to_dims: (u32, u32)) -> PoseFrame {
@@ -2576,6 +2668,7 @@ async fn run_analyze_job(
             .unwrap_or_else(|| detectors[0].model_id().to_string());
         let mut tracker = FighterTracker::new();
         let mut pose_frames = Vec::new();
+        let mut frame_embeds: Vec<Vec<Option<AppearanceEmbed>>> = Vec::new();
         let mut pose_dims: Option<(u32, u32)> = None;
         let mut cancelled = false;
         let mut detect_err = None;
@@ -2609,12 +2702,14 @@ async fn run_analyze_job(
                 }
                 let embeds = extract_high_conf_embeds(&frame.rgb, frame.width, frame.height, &dets);
                 recycle_frame_buf(Some(&recycle_pool), frame.rgb);
-                let tracked = tracker.step(frame_idx, frame.pts_ms, dets, &embeds);
+                let (tracked, tracked_embeds) =
+                    tracker.step_with_embeds(frame_idx, frame.pts_ms, dets, &embeds);
                 pose_frames.push(PoseFrame {
                     pts_ms: frame.pts_ms,
                     frame_idx,
                     persons: tracked,
                 });
+                frame_embeds.push(tracked_embeds);
                 frame_idx = frame_idx.saturating_add(1);
                 if last_progress_emit.elapsed() >= std::time::Duration::from_millis(750) {
                     let (pct, eta, msg) = compute_tracking_progress(
@@ -2728,12 +2823,14 @@ async fn run_analyze_job(
                                 if pose_dims.is_none() && w > 0 && h > 0 {
                                     pose_dims = Some((w, h));
                                 }
-                                let tracked = tracker.step(next_seq, pts_ms, dets, &embeds);
+                                let (tracked, tracked_embeds) =
+                                    tracker.step_with_embeds(next_seq, pts_ms, dets, &embeds);
                                 pose_frames.push(PoseFrame {
                                     pts_ms,
                                     frame_idx: next_seq,
                                     persons: tracked,
                                 });
+                                frame_embeds.push(tracked_embeds);
                                 next_seq = next_seq.saturating_add(1);
                                 if last_progress_emit.elapsed()
                                     >= std::time::Duration::from_millis(750)
@@ -2779,7 +2876,7 @@ async fn run_analyze_job(
         } else if cancelled || token_for_pose.is_cancelled() {
             Ok(None)
         } else {
-            Ok(Some((pose_frames, model_id, pose_dims)))
+            Ok(Some((pose_frames, frame_embeds, model_id, pose_dims)))
         }
     })
     .await;
@@ -2789,7 +2886,7 @@ async fn run_analyze_job(
         .map_err(|e| format!("frame stream task failed: {e}"))
         .and_then(|r| r);
 
-    let (mut pose_frames, model_id, pose_dims) = match blocking_pose {
+    let (mut pose_frames, frame_embeds, model_id, pose_dims) = match blocking_pose {
         Ok(Ok(Some(res))) => {
             if let Err(msg) = stream_res {
                 finish_job(
@@ -2851,12 +2948,15 @@ async fn run_analyze_job(
     let scaled_calib = calib
         .as_ref()
         .map(|c| c.to_pixel_space(pose_width, pose_height));
-    if let Some(c) = scaled_calib.as_ref() {
-        let _suspected_swaps = assign_corners_and_backpropagate(&mut pose_frames, &rounds, c);
-    } else {
-        let _suspected_swaps =
-            assign_corners_uncalibrated(&mut pose_frames, &rounds, pose_width, pose_height);
-    }
+    let _suspected_swaps = assign_corners_with_appearance(
+        &mut pose_frames,
+        &frame_embeds,
+        &rounds,
+        scaled_calib.as_ref(),
+        pose_width,
+        pose_height,
+    );
+    drop(frame_embeds);
 
     let poses_dir = ctx.data_dir.join("poses");
     let bpose_path = poses_dir.join(format!("{}.bpose", safe_path_segment(&session_id)));

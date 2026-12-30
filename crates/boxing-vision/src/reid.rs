@@ -6,8 +6,10 @@ const WEIGHT_GLOVES: f32 = 0.20;
 const WEIGHT_TORSO: f32 = 0.05;
 const WEIGHT_HEIGHT: f32 = 0.05;
 
-const LAB_BINS_PER_CHANNEL: usize = 8;
+const LAB_BINS_PER_CHANNEL: usize = 12;
 const HIST_LEN: usize = LAB_BINS_PER_CHANNEL * 3;
+const LAB_AB_MIN: f32 = -64.0;
+const LAB_AB_MAX: f32 = 64.0;
 const KPT_CONF_THRESH: f32 = 0.30;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -283,13 +285,86 @@ fn accumulate_lab_box(
                     lab_lut,
                 );
                 hist[bin_idx(l, 0.0, 100.0)] += 1.0;
-                hist[LAB_BINS_PER_CHANNEL + bin_idx(a, -128.0, 128.0)] += 1.0;
-                hist[2 * LAB_BINS_PER_CHANNEL + bin_idx(b, -128.0, 128.0)] += 1.0;
+                hist[LAB_BINS_PER_CHANNEL + bin_idx(a, LAB_AB_MIN, LAB_AB_MAX)] += 1.0;
+                hist[2 * LAB_BINS_PER_CHANNEL + bin_idx(b, LAB_AB_MIN, LAB_AB_MAX)] += 1.0;
                 count += 1;
             }
             x = x.saturating_add(stride_x);
         }
         y = y.saturating_add(stride_y);
+    }
+
+    count
+}
+
+fn accumulate_lab_segment(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    p1: (f32, f32),
+    p2: (f32, f32),
+    radius: f32,
+    hist: &mut [f32; HIST_LEN],
+) -> usize {
+    if !p1.0.is_finite()
+        || !p1.1.is_finite()
+        || !p2.0.is_finite()
+        || !p2.1.is_finite()
+        || !radius.is_finite()
+    {
+        return 0;
+    }
+    let w_i = width as i32;
+    let h_i = height as i32;
+    if w_i <= 0 || h_i <= 0 {
+        return 0;
+    }
+    let row_stride = width as usize * 3;
+    let srgb = srgb_lut();
+    let lab_lut = lab_f_lut();
+    let rad = (radius.round() as i32).max(2);
+    let step = (rad / 2).max(1);
+    const SEG_STEPS: usize = 9;
+    let mut count = 0usize;
+
+    for s in 0..SEG_STEPS {
+        let t = s as f32 / (SEG_STEPS - 1) as f32;
+        let cx = (p1.0 + (p2.0 - p1.0) * t).round() as i32;
+        let cy = (p1.1 + (p2.1 - p1.1) * t).round() as i32;
+        let mut dy = -rad;
+        while dy <= rad {
+            let yy = cy + dy;
+            if yy >= 0 && yy < h_i {
+                let row_start = yy as usize * row_stride;
+                if row_start < rgb.len() {
+                    let src_row = &rgb[row_start..];
+                    let mut dx = -rad;
+                    while dx <= rad {
+                        let xx = cx + dx;
+                        if xx >= 0 && xx < w_i {
+                            let offset = xx as usize * 3;
+                            if offset + 2 < src_row.len() {
+                                let (l, a, b) = rgb_to_lab_fast(
+                                    src_row[offset],
+                                    src_row[offset + 1],
+                                    src_row[offset + 2],
+                                    srgb,
+                                    lab_lut,
+                                );
+                                hist[bin_idx(l, 0.0, 100.0)] += 1.0;
+                                hist[LAB_BINS_PER_CHANNEL + bin_idx(a, LAB_AB_MIN, LAB_AB_MAX)] +=
+                                    1.0;
+                                hist[2 * LAB_BINS_PER_CHANNEL + bin_idx(b, LAB_AB_MIN, LAB_AB_MAX)] +=
+                                    1.0;
+                                count += 1;
+                            }
+                        }
+                        dx += step;
+                    }
+                }
+            }
+            dy += step;
+        }
     }
 
     count
@@ -301,6 +376,71 @@ fn finalize_hist(hist: [f32; HIST_LEN], count: usize) -> Vec<f32> {
     }
     let denom = (count * 3) as f32;
     hist.into_iter().map(|v| v / denom).collect()
+}
+
+fn average_hist_part<'a, I>(parts: I) -> Vec<f32>
+where
+    I: IntoIterator<Item = &'a [f32]>,
+{
+    let mut acc: Vec<f32> = Vec::new();
+    let mut count = 0usize;
+    for part in parts {
+        let Some(sum) = normalized_sum(part) else {
+            continue;
+        };
+        if acc.is_empty() {
+            acc = vec![0.0; part.len()];
+        }
+        if acc.len() != part.len() {
+            continue;
+        }
+        for (dst, &val) in acc.iter_mut().zip(part.iter()) {
+            if val.is_finite() && val > 0.0 {
+                *dst += val / sum;
+            }
+        }
+        count += 1;
+    }
+    if count == 0 {
+        return Vec::new();
+    }
+    let inv = 1.0 / count as f32;
+    for dst in &mut acc {
+        *dst *= inv;
+    }
+    acc
+}
+
+/// Averages valid per-part normalized appearance histograms across clean samples
+/// and computes the median `height_ratio`.
+pub(crate) fn average_embeds(embeds: &[&AppearanceEmbed]) -> Option<AppearanceEmbed> {
+    if embeds.is_empty() {
+        return None;
+    }
+    let mut heights: Vec<f32> = embeds
+        .iter()
+        .map(|e| e.height_ratio)
+        .filter(|h| h.is_finite() && *h > 0.0)
+        .collect();
+    let height_ratio = if heights.is_empty() {
+        0.0
+    } else {
+        heights.sort_by(|a, b| a.total_cmp(b));
+        let mid = heights.len() / 2;
+        if heights.len().is_multiple_of(2) {
+            0.5 * (heights[mid - 1] + heights[mid])
+        } else {
+            heights[mid]
+        }
+    };
+    let avg = AppearanceEmbed {
+        head_lab: average_hist_part(embeds.iter().map(|e| e.head_lab.as_slice())),
+        legs_lab: average_hist_part(embeds.iter().map(|e| e.legs_lab.as_slice())),
+        gloves_lab: average_hist_part(embeds.iter().map(|e| e.gloves_lab.as_slice())),
+        torso_lab: average_hist_part(embeds.iter().map(|e| e.torso_lab.as_slice())),
+        height_ratio,
+    };
+    is_usable_embed(&avg).then_some(avg)
 }
 
 fn valid_kpt(k: &Keypoint) -> Option<(f32, f32)> {
@@ -329,7 +469,7 @@ fn box_from_kpts(kpts: &[Keypoint], indices: &[usize], pad_x: f32, pad_y: f32) -
 }
 
 /// Extracts part-weighted CIE LAB color histograms from an RGB24 frame for a detected person.
-/// Crops headgear, calves/socks/shoes, gloves, and torso using keypoints with bbox fallbacks.
+/// Uses tight headgear crown crops and limb-aligned knee-to-ankle sampling to exclude background.
 pub fn extract_appearance_embed(
     rgb: &[u8],
     width: u32,
@@ -366,22 +506,71 @@ pub fn extract_appearance_embed(
     let bh = by2 - by1;
     let height_ratio = (bh / height as f32).clamp(0.0, 1.0);
 
-    // Head / headgear crop
-    let head_box = box_from_kpts(&person.kpts, &[0, 1, 2, 3, 4], bw * 0.14, bh * 0.07)
-        .unwrap_or([bx1 + bw * 0.2, by1, bx2 - bw * 0.2, by1 + bh * 0.22]);
+    // Tight head / headgear crown crop minimizing dark background bleed
+    let head_box = {
+        let mut sx = 0.0f32;
+        let mut sy = 0.0f32;
+        let mut n = 0usize;
+        for idx in [0usize, 1, 2, 3, 4] {
+            if let Some((x, y)) = valid_kpt(&person.kpts[idx]) {
+                sx += x;
+                sy += y;
+                n += 1;
+            }
+        }
+        if n > 0 {
+            let hcx = sx / n as f32;
+            let hcy = sy / n as f32 - bh * 0.02;
+            let hr = (bh * 0.075).max(4.0);
+            [hcx - hr, hcy - hr, hcx + hr, hcy + hr]
+        } else {
+            [bx1 + bw * 0.28, by1, bx2 - bw * 0.28, by1 + bh * 0.18]
+        }
+    };
     let mut head_hist = [0.0_f32; HIST_LEN];
     let head_cnt = accumulate_lab_box(rgb, width, height, head_box, &mut head_hist);
 
-    // Calves / socks / boxing shoes crop
-    let legs_box = box_from_kpts(&person.kpts, &[13, 14, 15, 16], bw * 0.10, bh * 0.04)
-        .unwrap_or([bx1 + bw * 0.15, by1 + bh * 0.65, bx2 - bw * 0.15, by2]);
+    // Limb-aligned calves / socks / boxing shoes sampling along knee->ankle segments
+    // (avoids sampling ring canvas between the legs).
     let mut legs_hist = [0.0_f32; HIST_LEN];
-    let legs_cnt = accumulate_lab_box(rgb, width, height, legs_box, &mut legs_hist);
+    let mut legs_cnt = 0usize;
+    let leg_rad = (bh * 0.032).max(2.5);
+    let mut sampled_segment = false;
+    for (k_idx, a_idx) in [(13_usize, 15_usize), (14_usize, 16_usize)] {
+        if let (Some(knee), Some(ankle)) = (
+            valid_kpt(&person.kpts[k_idx]),
+            valid_kpt(&person.kpts[a_idx]),
+        ) {
+            let dx = ankle.0 - knee.0;
+            let dy = ankle.1 - knee.1;
+            let len = dx.hypot(dy);
+            let end_pt = if len > 1e-3 {
+                let ext = bh * 0.03;
+                (ankle.0 + (dx / len) * ext, ankle.1 + (dy / len) * ext)
+            } else {
+                ankle
+            };
+            legs_cnt += accumulate_lab_segment(
+                rgb,
+                width,
+                height,
+                knee,
+                end_pt,
+                leg_rad,
+                &mut legs_hist,
+            );
+            sampled_segment = true;
+        }
+    }
+    if !sampled_segment {
+        let legs_box = [bx1 + bw * 0.15, by1 + bh * 0.68, bx2 - bw * 0.15, by2];
+        legs_cnt = accumulate_lab_box(rgb, width, height, legs_box, &mut legs_hist);
+    }
 
     // Gloves crop around left/right wrist keypoints (indices 9, 10)
     let mut gloves_hist = [0.0_f32; HIST_LEN];
     let mut gloves_cnt = 0usize;
-    let glove_r = (bh * 0.08).max(4.0);
+    let glove_r = (bh * 0.065).max(4.0);
     for idx in [9_usize, 10] {
         if let Some((wx, wy)) = valid_kpt(&person.kpts[idx]) {
             gloves_cnt += accumulate_lab_box(
@@ -394,8 +583,8 @@ pub fn extract_appearance_embed(
         }
     }
 
-    // Torso crop (shoulders to hips)
-    let torso_box = box_from_kpts(&person.kpts, &[5, 6, 11, 12], bw * 0.06, bh * 0.03).unwrap_or([
+    // Tight torso crop (shoulders to hips)
+    let torso_box = box_from_kpts(&person.kpts, &[5, 6, 11, 12], bw * 0.02, bh * 0.02).unwrap_or([
         bx1 + bw * 0.2,
         by1 + bh * 0.22,
         bx2 - bw * 0.2,

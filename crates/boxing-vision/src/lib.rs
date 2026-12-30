@@ -7,7 +7,8 @@ pub mod tracker;
 pub mod yolo_ort;
 
 pub use corner::{
-    assign_corners_and_backpropagate, assign_corners_uncalibrated, swap_corners_in_frames,
+    assign_corners_and_backpropagate, assign_corners_uncalibrated,
+    assign_corners_with_appearance, swap_corners_in_frames,
 };
 pub use detector::{MockPoseDetector, PoseDetector};
 pub use filter::{ankle_midpoint, filter_inside_ring, point_in_polygon};

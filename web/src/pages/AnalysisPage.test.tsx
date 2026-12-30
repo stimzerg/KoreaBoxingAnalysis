@@ -656,7 +656,7 @@ describe("AnalysisPage", () => {
       configurable: true,
     });
 
-    // Switch to 핵심 장면 tab -> shows unlinked event and jumps video (-2s @ 0.5x)
+    // Switch to 핵심 장면 tab -> shows unlinked event and jumps video (-1s @ 0.5x)
     await user.click(screen.getByRole("tab", { name: /핵심 장면/ }));
     expect(screen.getByText("연결되지 않은 잽 이벤트")).toBeInTheDocument();
     const unlinkedPlay = screen
@@ -664,7 +664,7 @@ describe("AnalysisPage", () => {
       .querySelector("button");
     expect(unlinkedPlay).not.toBeNull();
     await user.click(unlinkedPlay!);
-    expect(Math.round(video.currentTime * 1000)).toBe(28000);
+    expect(Math.round(video.currentTime * 1000)).toBe(29000);
     expect(video.playbackRate).toBe(0.5);
 
     // Score strip CTA switches right sidebar to 상세 지표 tab with heatmaps

@@ -1557,6 +1557,178 @@ fn extract_appearance_embed_lut_is_deterministic_and_distinguishes_colors() {
     );
 }
 
+#[test]
+fn assign_corners_with_appearance_locks_initial_identity_across_clinch_swap_and_ignores_corner_post() {
+    use boxing_vision::assign_corners_with_appearance;
+
+    let rounds = vec![
+        RoundSegment {
+            id: "r1".to_string(),
+            round_number: 1,
+            label: "1라운드".to_string(),
+            start_ms: 0,
+            end_ms: 20_000,
+            is_partial: false,
+            detect_source: "audio".to_string(),
+            confidence: 0.9,
+            corner_swapped: false,
+        },
+        RoundSegment {
+            id: "rest1".to_string(),
+            round_number: 1,
+            label: "REST".to_string(),
+            start_ms: 20_000,
+            end_ms: 30_000,
+            is_partial: false,
+            detect_source: "audio".to_string(),
+            confidence: 0.9,
+            corner_swapped: false,
+        },
+    ];
+
+    let emb_red = make_embed(
+        vec![1.0, 0.0, 0.0, 0.0],
+        vec![1.0, 0.0, 0.0, 0.0],
+        vec![1.0, 0.0, 0.0, 0.0],
+        vec![0.5, 0.5, 0.0, 0.0],
+        0.45,
+    );
+    let emb_blue = make_embed(
+        vec![0.0, 0.0, 1.0, 0.0],
+        vec![0.0, 0.0, 1.0, 0.0],
+        vec![0.0, 0.0, 1.0, 0.0],
+        vec![0.5, 0.5, 0.0, 0.0],
+        0.45,
+    );
+    let emb_post = make_embed(
+        vec![0.0, 1.0, 0.0, 0.0],
+        vec![0.0, 1.0, 0.0, 0.0],
+        vec![0.0, 1.0, 0.0, 0.0],
+        vec![0.0, 1.0, 0.0, 0.0],
+        0.50,
+    );
+
+    let mut frames = Vec::new();
+    let mut frame_embeds = Vec::new();
+
+    // Frames 0..10: clean separated boxers (tid=1 left=Red, tid=2 right=Blue) + static edge corner post (tid=99)
+    for i in 0..10u32 {
+        let pts = u64::from(i) * 200;
+        frames.push(PoseFrame {
+            frame_idx: i,
+            pts_ms: pts,
+            persons: vec![
+                make_person(1, [200.0, 100.0, 260.0, 260.0], 0.90, (220.0, 255.0, 0.9), (240.0, 255.0, 0.9)),
+                make_person(2, [380.0, 100.0, 440.0, 260.0], 0.90, (400.0, 255.0, 0.9), (420.0, 255.0, 0.9)),
+                make_person(99, [585.0, 90.0, 635.0, 290.0], 0.45, (600.0, 285.0, 0.9), (620.0, 285.0, 0.9)),
+            ],
+        });
+        frame_embeds.push(vec![
+            Some(emb_red.clone()),
+            Some(emb_blue.clone()),
+            Some(emb_post.clone()),
+        ]);
+    }
+    // Frames 10..12: brief clinch overlap
+    for i in 10..12u32 {
+        let pts = u64::from(i) * 200;
+        frames.push(PoseFrame {
+            frame_idx: i,
+            pts_ms: pts,
+            persons: vec![
+                make_person(1, [295.0, 100.0, 355.0, 260.0], 0.85, (315.0, 255.0, 0.9), (335.0, 255.0, 0.9)),
+                make_person(2, [305.0, 100.0, 365.0, 260.0], 0.85, (325.0, 255.0, 0.9), (345.0, 255.0, 0.9)),
+            ],
+        });
+        frame_embeds.push(vec![Some(emb_red.clone()), Some(emb_blue.clone())]);
+    }
+    // Frames 12..25: tracker IDs SWAPPED post-clinch (tid=1 now wears blue embed, tid=2 now wears red embed!)
+    for i in 12..25u32 {
+        let pts = u64::from(i) * 200;
+        frames.push(PoseFrame {
+            frame_idx: i,
+            pts_ms: pts,
+            persons: vec![
+                make_person(1, [400.0, 100.0, 460.0, 260.0], 0.90, (420.0, 255.0, 0.9), (440.0, 255.0, 0.9)),
+                make_person(2, [190.0, 100.0, 250.0, 260.0], 0.90, (210.0, 255.0, 0.9), (230.0, 255.0, 0.9)),
+                make_person(99, [585.0, 90.0, 635.0, 290.0], 0.45, (600.0, 285.0, 0.9), (620.0, 285.0, 0.9)),
+            ],
+        });
+        frame_embeds.push(vec![
+            Some(emb_blue.clone()),
+            Some(emb_red.clone()),
+            Some(emb_post.clone()),
+        ]);
+    }
+
+    let _ = assign_corners_with_appearance(&mut frames, &frame_embeds, &rounds, None, 640, 360);
+
+    // Post-clinch: tid=2 (wearing emb_red) MUST be locked to Red, tid=1 (wearing emb_blue) MUST be Blue,
+    // and edge corner post tid=99 MUST stay None!
+    for f in &frames[12..25] {
+        let p_red = f.persons.iter().find(|p| p.track_id == 2).unwrap();
+        let p_blue = f.persons.iter().find(|p| p.track_id == 1).unwrap();
+        let p_post = f.persons.iter().find(|p| p.track_id == 99).unwrap();
+        assert_eq!(p_red.corner, Some(Corner::Red), "frame {} swapped tid=2", f.pts_ms);
+        assert_eq!(p_blue.corner, Some(Corner::Blue), "frame {} swapped tid=1", f.pts_ms);
+        assert_eq!(p_post.corner, None, "frame {} assigned corner post", f.pts_ms);
+    }
+}
+
+#[test]
+fn tracker_rejects_cross_ring_teleport_and_retires_static_low_conf_ghost() {
+    let mut tracker = FighterTracker::new();
+    let emb = make_embed(
+        vec![1.0, 0.0, 0.0],
+        vec![1.0, 0.0, 0.0],
+        vec![1.0, 0.0, 0.0],
+        vec![0.5, 0.5, 0.0],
+        0.45,
+    );
+
+    let (f0, _) = tracker.step_with_embeds(
+        0,
+        0,
+        vec![make_person(0, [100.0, 100.0, 160.0, 260.0], 0.90, (120.0, 255.0, 0.9), (140.0, 255.0, 0.9))],
+        std::slice::from_ref(&emb),
+    );
+    let orig_tid = f0[0].track_id;
+
+    // Frame 1: detection teleports 420px (Stage 3 cap for dt=1 is 0.9 * 160 = 144px)
+    let (f1, _) = tracker.step_with_embeds(
+        1,
+        125,
+        vec![make_person(0, [520.0, 100.0, 580.0, 260.0], 0.90, (540.0, 255.0, 0.9), (560.0, 255.0, 0.9))],
+        std::slice::from_ref(&emb),
+    );
+    assert_ne!(f1[0].track_id, orig_tid, "cross-ring teleport must spawn a new track_id");
+
+    // Low-conf streak retires track after 15 consecutive low-conf matches.
+    let mut ghost_tracker = FighterTracker::new();
+    let (g0, _) = ghost_tracker.step_with_embeds(
+        0,
+        0,
+        vec![make_person(0, [550.0, 100.0, 610.0, 260.0], 0.85, (570.0, 255.0, 0.9), (590.0, 255.0, 0.9))],
+        std::slice::from_ref(&emb),
+    );
+    let ghost_tid = g0[0].track_id;
+    for i in 1..=16u32 {
+        let _ = ghost_tracker.step_with_embeds(
+            i,
+            u64::from(i) * 125,
+            vec![make_person(0, [550.0, 100.0, 610.0, 260.0], 0.35, (570.0, 255.0, 0.9), (590.0, 255.0, 0.9))],
+            std::slice::from_ref(&emb),
+        );
+    }
+    let (g_after, _) = ghost_tracker.step_with_embeds(
+        17,
+        17 * 125,
+        vec![make_person(0, [550.0, 100.0, 610.0, 260.0], 0.85, (570.0, 255.0, 0.9), (590.0, 255.0, 0.9))],
+        &[emb],
+    );
+    assert_ne!(g_after[0].track_id, ghost_tid, "low-conf streak track must retire");
+}
+
 #[cfg(feature = "onnx-dynamic")]
 #[test]
 #[ignore = "requires KBA_TEST_ORT_LIB and KBA_TEST_YOLO26_DIR pointing to real ONNX Runtime 1.20.1 and yolo26n/s/m-pose.onnx files"]

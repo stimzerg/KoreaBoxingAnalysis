@@ -1154,3 +1154,121 @@ fn bladed_stance_defender_registers_near_exchange_while_distant_punch_does_not()
     assert_eq!(red_far.punch_total, 1);
     assert!(red_far.near_exchange_rate.abs() < 1e-3, "distant punch must not register near_exchange");
 }
+
+#[test]
+fn distant_slow_and_teleport_false_punches_are_rejected_and_occlusion_recoil_suppressed() {
+    let foot_y = 600.0;
+    let sh_y = foot_y - 310.0;
+
+    // 1. Out-of-range punch (Blue at x=1050, distance = 650/400 = 1.625 bh > 1.35) -> rejected.
+    let mut frames_far = Vec::new();
+    for step in 0..=10u32 {
+        let pts_ms = u64::from(step) * 125;
+        let ext = if step == 4 { 1.0 } else { 0.0 };
+        let red = make_orthodox_person(
+            Corner::Red,
+            1,
+            400.0,
+            foot_y,
+            (450.0 + 160.0 * ext, sh_y + 10.0),
+            (395.0, sh_y - 15.0),
+            (0.0, 0.0),
+        );
+        let blue = make_southpaw_person(Corner::Blue, 2, 1050.0, foot_y);
+        frames_far.push(PoseFrame {
+            frame_idx: step,
+            pts_ms,
+            persons: vec![red, blue],
+        });
+    }
+    let out_far = compute_session_metrics(&frames_far, &[make_round("r1", 1, 0, 1500)], None);
+    let red_far = out_far.round_metrics.iter().find(|m| m.corner == Corner::Red).unwrap();
+    assert_eq!(red_far.punch_total, 0, "out-of-range shadow punch must be rejected");
+
+    // 2. Occlusion immediately after peak (gap > 350ms) -> no fake recoil_delay event.
+    let mut frames_occ = Vec::new();
+    for (idx, pts_ms) in [0u64, 125, 250, 375, 500, 1100, 1225].into_iter().enumerate() {
+        let ext = if pts_ms == 375 { 1.0 } else { 0.0 };
+        let red = make_orthodox_person(
+            Corner::Red,
+            1,
+            420.0,
+            foot_y,
+            (450.0 + 160.0 * ext, sh_y + 5.0),
+            (395.0, sh_y - 15.0),
+            (0.0, 0.0),
+        );
+        let blue = make_southpaw_person(Corner::Blue, 2, 680.0, foot_y);
+        frames_occ.push(PoseFrame {
+            frame_idx: idx as u32,
+            pts_ms,
+            persons: vec![red, blue],
+        });
+    }
+    let out_occ = compute_session_metrics(&frames_occ, &[make_round("r1", 1, 0, 1500)], None);
+    assert!(
+        !out_occ
+            .key_events
+            .iter()
+            .any(|e| e.corner == Corner::Red && e.event_type == "recoil_delay"),
+        "occlusion gap must not emit fake recoil_delay: {:?}",
+        out_occ.key_events
+    );
+}
+
+#[test]
+fn swept_fast_punch_registers_near_exchange_and_recoil_peak_is_midpoint() {
+    let foot_y = 600.0;
+    let sh_y = foot_y - 310.0;
+    let mut frames = Vec::new();
+    // Red extends across Blue's torso between steps (step 2 x=460 -> step 3 x=710 skipping Blue box center ~620).
+    // Holds extended through 375..=900ms so recoil_delay fires with peak_ms at mid-retraction.
+    for (i, (pts_ms, lx)) in [
+        (0u64, 450.0f32),
+        (125, 450.0),
+        (250, 460.0),
+        (375, 710.0),
+        (500, 705.0),
+        (625, 695.0),
+        (750, 685.0),
+        (875, 675.0),
+        (1000, 450.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let red = make_orthodox_person(
+            Corner::Red,
+            1,
+            430.0,
+            foot_y,
+            (lx, sh_y + 10.0),
+            (400.0, sh_y - 15.0),
+            (0.0, 0.0),
+        );
+        let blue = make_southpaw_person(Corner::Blue, 2, 620.0, foot_y);
+        frames.push(PoseFrame {
+            frame_idx: i as u32,
+            pts_ms,
+            persons: vec![red, blue],
+        });
+    }
+    let out = compute_session_metrics(&frames, &[make_round("r1", 1, 0, 1200)], None);
+    let red_m = out.round_metrics.iter().find(|m| m.corner == Corner::Red).unwrap();
+    assert_eq!(red_m.punch_total, 1);
+    assert!(
+        red_m.near_exchange_rate > 90.0,
+        "swept punch crossing defender torso should trigger near_exchange, got {}",
+        red_m.near_exchange_rate
+    );
+    let rd = out
+        .key_events
+        .iter()
+        .find(|e| e.corner == Corner::Red && e.event_type == "recoil_delay")
+        .expect("expected recoil_delay event");
+    assert!(
+        rd.peak_ms > rd.start_ms && rd.peak_ms < rd.end_ms,
+        "recoil_delay peak_ms should be mid-retraction, got {:?}",
+        rd
+    );
+}

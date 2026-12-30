@@ -197,7 +197,7 @@ function SceneEventsPanelInner({
 
   const handleJump = useCallback(
     (event: KeyEvent) => {
-      onJumpToScene(Math.max(0, event.start_ms - 2000), 0.5, event.id);
+      onJumpToScene(Math.max(0, event.start_ms - 1000), 0.5, event.id);
     },
     [onJumpToScene],
   );

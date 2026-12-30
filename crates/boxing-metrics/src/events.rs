@@ -30,13 +30,15 @@ const STANDARD_BOXER_HEIGHT_M: f32 = 1.75;
 const MIN_PUNCH_INTERVAL_MS: u64 = 180;
 const GUARD_DROP_MIN_MS: u64 = 120;
 const RECOIL_DELAY_MS: u64 = 350;
-const NEAR_EXCHANGE_EXPAND: f32 = 1.15;
+const NEAR_EXCHANGE_EXPAND: f32 = 1.20;
 const NEAR_EXCHANGE_WINDOW_MS: u64 = 200;
 const EVASION_PRE_MS: u64 = 100;
 const EVASION_POST_MS: u64 = 300;
 const EXPOSURE_PRE_MS: u64 = 100;
 const EXPOSURE_POST_MS: u64 = 200;
-const EVASION_HEAD_SHIFT_RATIO: f32 = 0.08;
+const EVASION_HEAD_SHIFT_RATIO: f32 = 0.11;
+const MAX_SLIP_OPP_DIST_BH: f32 = 1.25;
+const MAX_SLIP_OPP_DIST_M: f32 = 2.20;
 const COMBO_MAX_GAP_MS: u64 = 900;
 const CORNER_MARGIN_FRAC: f32 = 0.15;
 const CORNER_TRAPPED_MIN_MS: u64 = 500;
@@ -45,9 +47,20 @@ const CENTER_MAX_FRAC: f32 = 0.75;
 const PRE_WINDOW_MS: u64 = 500;
 const PUNCH_BACK_SEARCH_MS: u64 = 600;
 const PUNCH_RECOIL_SEARCH_MS: u64 = 1000;
-const MIN_EXT_PROMINENCE: f32 = 0.08;
-const MIN_SPEED_CALIBRATED_MPS: f32 = 1.0;
-const MIN_SPEED_UNCALIBRATED: f32 = 0.6;
+const MAX_RECOIL_GAP_MS: u64 = 350;
+const MIN_EXT_PROMINENCE: f32 = 0.10;
+const MIN_PEAK_EXT: f32 = 0.21;
+const MIN_SPEED_CALIBRATED_MPS: f32 = 1.65;
+const MIN_SPEED_UNCALIBRATED: f32 = 0.95;
+const MIN_EGO_SPEED_CALIBRATED_MPS: f32 = 0.78;
+const MIN_EGO_SPEED_UNCALIBRATED: f32 = 0.45;
+const MIN_PUNCH_WRIST_CONF: f32 = 0.45;
+const MIN_PUNCH_SHOULDER_CONF: f32 = 0.35;
+const MAX_FRAME_STEP_MS: u64 = 450;
+const MAX_TORSO_JUMP_RATIO: f32 = 0.45;
+const MAX_PUNCH_OPP_DIST_BH: f32 = 1.35;
+const MAX_PUNCH_OPP_DIST_M: f32 = 2.65;
+const MIN_TOWARD_OPP_COS: f32 = 0.15;
 const RANGE_CLOSE_M: f32 = 0.9;
 const RANGE_MID_M: f32 = 1.6;
 const SPEED_UNIT_MPS: &str = "m/s";
@@ -106,6 +119,7 @@ struct PunchEvent {
     peak_ext: f32,
     peak_speed: f32,
     recoil_ms: f32,
+    recoil_observed: bool,
     peak_wrist: Point2D,
 }
 
@@ -307,8 +321,10 @@ pub fn compute_session_metrics(
             }
         }
 
-        let red_punches = detect_punches(&red_samples, stance_red, mapper.is_calibrated());
-        let blue_punches = detect_punches(&blue_samples, stance_blue, mapper.is_calibrated());
+        let red_punches =
+            detect_punches(&red_samples, &blue_samples, stance_red, mapper.is_calibrated());
+        let blue_punches =
+            detect_punches(&blue_samples, &red_samples, stance_blue, mapper.is_calibrated());
         let red_near_hits = detect_near_exchange_hits(&red_punches, &red_samples, &blue_samples);
         let blue_near_hits = detect_near_exchange_hits(&blue_punches, &blue_samples, &red_samples);
 
@@ -545,16 +561,41 @@ fn extract_samples(
     out
 }
 
+fn sample_body_center(sample: &FighterSample) -> Option<Point2D> {
+    if let Some(hip) = sample.hip_mid {
+        return Some(hip);
+    }
+    if sample.bbox.iter().all(|v| v.is_finite())
+        && sample.bbox[2] > sample.bbox[0]
+        && sample.bbox[3] > sample.bbox[1]
+    {
+        return Some(Point2D {
+            x: (sample.bbox[0] + sample.bbox[2]) * 0.5,
+            y: (sample.bbox[1] + sample.bbox[3]) * 0.5,
+        });
+    }
+    None
+}
+
+fn has_body_jump(prev: &FighterSample, curr: &FighterSample, max_ratio: f32) -> bool {
+    if let (Some(c0), Some(c1)) = (sample_body_center(prev), sample_body_center(curr)) {
+        let avg_h = ((prev.body_height_px + curr.body_height_px) * 0.5).max(1e-3);
+        return dist(c0, c1) / avg_h > max_ratio;
+    }
+    false
+}
+
 fn wrist_speed(
     prev: &FighterSample,
     curr: &FighterSample,
     wrist_idx: usize,
     calibrated: bool,
 ) -> Option<f32> {
-    let dt_s = (curr.pts_ms.saturating_sub(prev.pts_ms)) as f32 / 1000.0;
-    if dt_s <= 1e-4 {
+    let dt_ms = curr.pts_ms.saturating_sub(prev.pts_ms);
+    if dt_ms == 0 || dt_ms > MAX_FRAME_STEP_MS {
         return None;
     }
+    let dt_s = dt_ms as f32 / 1000.0;
     let k0 = &prev.kpts[wrist_idx];
     let k1 = &curr.kpts[wrist_idx];
     if !is_valid_kpt(k0) || !is_valid_kpt(k1) {
@@ -563,6 +604,43 @@ fn wrist_speed(
     let disp_px = dist(kpt_pt(k0), kpt_pt(k1));
     let avg_h = ((prev.body_height_px + curr.body_height_px) * 0.5).max(1e-3);
     let body_heights_per_s = disp_px / avg_h / dt_s;
+    if calibrated {
+        Some(body_heights_per_s * STANDARD_BOXER_HEIGHT_M)
+    } else {
+        Some(body_heights_per_s)
+    }
+}
+
+fn wrist_ego_speed(
+    prev: &FighterSample,
+    curr: &FighterSample,
+    sh_idx: usize,
+    wr_idx: usize,
+    calibrated: bool,
+) -> Option<f32> {
+    let dt_ms = curr.pts_ms.saturating_sub(prev.pts_ms);
+    if dt_ms == 0 || dt_ms > MAX_FRAME_STEP_MS {
+        return None;
+    }
+    if has_body_jump(prev, curr, MAX_TORSO_JUMP_RATIO) {
+        return None;
+    }
+    let dt_s = dt_ms as f32 / 1000.0;
+    let (s0, w0) = (&prev.kpts[sh_idx], &prev.kpts[wr_idx]);
+    let (s1, w1) = (&curr.kpts[sh_idx], &curr.kpts[wr_idx]);
+    if !is_valid_kpt(s0) || !is_valid_kpt(w0) || !is_valid_kpt(s1) || !is_valid_kpt(w1) {
+        return None;
+    }
+    let r0 = Point2D {
+        x: w0.x - s0.x,
+        y: w0.y - s0.y,
+    };
+    let r1 = Point2D {
+        x: w1.x - s1.x,
+        y: w1.y - s1.y,
+    };
+    let avg_h = ((prev.body_height_px + curr.body_height_px) * 0.5).max(1e-3);
+    let body_heights_per_s = dist(r0, r1) / avg_h / dt_s;
     if calibrated {
         Some(body_heights_per_s * STANDARD_BOXER_HEIGHT_M)
     } else {
@@ -610,7 +688,12 @@ fn baseline_extension(exts: &[Option<f32>]) -> f32 {
     vals[idx].clamp(0.05, 0.28)
 }
 
-fn detect_punches(samples: &[FighterSample], stance: Stance, calibrated: bool) -> Vec<PunchEvent> {
+fn detect_punches(
+    samples: &[FighterSample],
+    opp_samples: &[FighterSample],
+    stance: Stance,
+    calibrated: bool,
+) -> Vec<PunchEvent> {
     if samples.len() < 3 {
         return Vec::new();
     }
@@ -618,6 +701,11 @@ fn detect_punches(samples: &[FighterSample], stance: Stance, calibrated: bool) -
         MIN_SPEED_CALIBRATED_MPS
     } else {
         MIN_SPEED_UNCALIBRATED
+    };
+    let min_ego_speed = if calibrated {
+        MIN_EGO_SPEED_CALIBRATED_MPS
+    } else {
+        MIN_EGO_SPEED_UNCALIBRATED
     };
     let lead_side = match stance {
         Stance::Southpaw => ArmSide::Right,
@@ -631,10 +719,20 @@ fn detect_punches(samples: &[FighterSample], stance: Stance, calibrated: bool) -
         let base_ext = baseline_extension(&exts);
         let speeds: Vec<f32> = (0..samples.len())
             .map(|i| {
-                if i == 0 {
+                if i == 0 || has_body_jump(&samples[i - 1], &samples[i], MAX_TORSO_JUMP_RATIO) {
                     0.0
                 } else {
                     wrist_speed(&samples[i - 1], &samples[i], wr_idx, calibrated).unwrap_or(0.0)
+                }
+            })
+            .collect();
+        let ego_speeds: Vec<f32> = (0..samples.len())
+            .map(|i| {
+                if i == 0 {
+                    0.0
+                } else {
+                    wrist_ego_speed(&samples[i - 1], &samples[i], sh_idx, wr_idx, calibrated)
+                        .unwrap_or(0.0)
                 }
             })
             .collect();
@@ -662,16 +760,31 @@ fn detect_punches(samples: &[FighterSample], stance: Stance, calibrated: bool) -
                 continue;
             }
 
-            // Choose index inside plateau with highest wrist speed.
+            // Choose index inside plateau with highest ego-motion wrist speed.
             let peak_idx = (i..=j)
-                .max_by(|&a, &b| speeds[a].total_cmp(&speeds[b]).then_with(|| b.cmp(&a)))
+                .max_by(|&a, &b| {
+                    ego_speeds[a]
+                        .total_cmp(&ego_speeds[b])
+                        .then_with(|| speeds[a].total_cmp(&speeds[b]))
+                        .then_with(|| b.cmp(&a))
+                })
                 .unwrap_or(i);
-            let peak_ms = samples[peak_idx].pts_ms;
+            let peak_sample = &samples[peak_idx];
+            let peak_ms = peak_sample.pts_ms;
             let peak_ext = curr_e;
 
-            // Find minimum extension and peak speed inside pre-window.
+            if peak_sample.kpts[wr_idx].conf < MIN_PUNCH_WRIST_CONF
+                || peak_sample.kpts[sh_idx].conf < MIN_PUNCH_SHOULDER_CONF
+                || peak_ext < MIN_PEAK_EXT
+            {
+                i = j + 1;
+                continue;
+            }
+
+            // Find minimum extension and peak world/ego speeds inside pre-window.
             let mut min_pre = peak_ext;
             let mut peak_speed = 0.0f32;
+            let mut peak_ego_speed = 0.0f32;
             let mut k = peak_idx;
             while k > 0 && peak_ms.saturating_sub(samples[k].pts_ms) <= PRE_WINDOW_MS {
                 k -= 1;
@@ -679,10 +792,66 @@ fn detect_punches(samples: &[FighterSample], stance: Stance, calibrated: bool) -
                     min_pre = min_pre.min(e);
                 }
                 peak_speed = peak_speed.max(speeds[k + 1]);
+                peak_ego_speed = peak_ego_speed.max(ego_speeds[k + 1]);
             }
 
             let prominence = peak_ext - min_pre;
-            if prominence >= MIN_EXT_PROMINENCE && peak_speed >= min_speed {
+            if prominence >= MIN_EXT_PROMINENCE
+                && peak_speed >= min_speed
+                && peak_ego_speed >= min_ego_speed
+                && !is_downward_hanging_arm(peak_sample, side)
+            {
+                // Opponent engagement & punch direction gate.
+                let opp_opt =
+                    nearest_sample_at(opp_samples, peak_ms).filter(|o| o.pts_ms.abs_diff(peak_ms) <= 600);
+                if let Some(opp) = opp_opt {
+                    if let (Some(pc), Some(oc)) =
+                        (sample_body_center(peak_sample), sample_body_center(opp))
+                    {
+                        let avg_h =
+                            ((peak_sample.body_height_px + opp.body_height_px) * 0.5).max(1e-3);
+                        let opp_dist_bh = dist(pc, oc) / avg_h;
+                        if opp_dist_bh > MAX_PUNCH_OPP_DIST_BH {
+                            i = j + 1;
+                            continue;
+                        }
+                        if calibrated {
+                            if let (Some(rp0), Some(rp1)) = (peak_sample.ring_pt, opp.ring_pt) {
+                                if dist(rp0, rp1) > MAX_PUNCH_OPP_DIST_M {
+                                    i = j + 1;
+                                    continue;
+                                }
+                            }
+                        }
+                        if opp_dist_bh >= 0.45 {
+                            let sh = kpt_pt(&peak_sample.kpts[sh_idx]);
+                            let wr = kpt_pt(&peak_sample.kpts[wr_idx]);
+                            let vw = (wr.x - sh.x, wr.y - sh.y);
+                            let vo = (oc.x - sh.x, oc.y - sh.y);
+                            let nw = vw.0.hypot(vw.1);
+                            let no = vo.0.hypot(vo.1);
+                            if nw > 1e-3 && no > 1e-3 {
+                                let toward_cos = (vw.0 * vo.0 + vw.1 * vo.1) / (nw * no);
+                                if toward_cos < MIN_TOWARD_OPP_COS {
+                                    i = j + 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                } else if !opp_samples.is_empty() {
+                    let has_nearby_opp = nearest_sample_at(opp_samples, peak_ms)
+                        .is_some_and(|o| o.pts_ms.abs_diff(peak_ms) <= 1000);
+                    if !has_nearby_opp
+                        && !(peak_ext >= 0.28
+                            && prominence >= 0.14
+                            && peak_ego_speed >= min_ego_speed * 1.4)
+                    {
+                        i = j + 1;
+                        continue;
+                    }
+                }
+
                 let excursion = (peak_ext - base_ext).max(prominence);
                 let guard_return_ext = base_ext + (0.15 * excursion).max(0.03);
 
@@ -702,11 +871,23 @@ fn detect_punches(samples: &[FighterSample], stance: Stance, calibrated: bool) -
                 }
 
                 let mut end_idx = peak_idx;
+                let mut returned_to_guard = false;
+                let mut valid_post_frames = 0usize;
                 while end_idx + 1 < samples.len()
                     && samples[end_idx + 1].pts_ms.saturating_sub(peak_ms) <= PUNCH_RECOIL_SEARCH_MS
                 {
+                    let gap_ms = samples[end_idx + 1]
+                        .pts_ms
+                        .saturating_sub(samples[end_idx].pts_ms);
+                    if gap_ms > MAX_RECOIL_GAP_MS {
+                        break;
+                    }
                     end_idx += 1;
+                    if exts[end_idx].is_some() {
+                        valid_post_frames += 1;
+                    }
                     if exts[end_idx].is_some_and(|e| e <= guard_return_ext) {
+                        returned_to_guard = true;
                         break;
                     }
                 }
@@ -714,31 +895,32 @@ fn detect_punches(samples: &[FighterSample], stance: Stance, calibrated: bool) -
                 let start_ms = samples[start_idx].pts_ms;
                 let end_ms = samples[end_idx].pts_ms;
                 let recoil_ms = end_ms.saturating_sub(peak_ms) as f32;
-                let peak_wrist = kpt_pt(&samples[peak_idx].kpts[wr_idx]);
+                let recoil_observed = returned_to_guard
+                    || (valid_post_frames >= 2 && end_ms.saturating_sub(peak_ms) > RECOIL_DELAY_MS);
+                let peak_wrist = kpt_pt(&peak_sample.kpts[wr_idx]);
                 let start_wrist = kpt_pt(&samples[start_idx].kpts[wr_idx]);
 
-                if !is_downward_hanging_arm(&samples[peak_idx], side) {
-                    let punch_type = classify_punch(
-                        &samples[peak_idx],
-                        side,
-                        lead_side,
-                        sh_idx,
-                        start_wrist,
-                        peak_wrist,
-                    );
+                let punch_type = classify_punch(
+                    peak_sample,
+                    side,
+                    lead_side,
+                    sh_idx,
+                    start_wrist,
+                    peak_wrist,
+                );
 
-                    candidates.push(PunchEvent {
-                        side,
-                        punch_type,
-                        start_ms,
-                        peak_ms,
-                        end_ms,
-                        peak_ext,
-                        peak_speed,
-                        recoil_ms,
-                        peak_wrist,
-                    });
-                }
+                candidates.push(PunchEvent {
+                    side,
+                    punch_type,
+                    start_ms,
+                    peak_ms,
+                    end_ms,
+                    peak_ext,
+                    peak_speed,
+                    recoil_ms,
+                    recoil_observed,
+                    peak_wrist,
+                });
             }
 
             i = j + 1;
@@ -780,9 +962,9 @@ fn is_downward_hanging_arm(sample: &FighterSample, side: ArmSide) -> bool {
     }
     if let Some(hip) = sample.hip_mid {
         let torso_h = (hip.y - sh.y).max(1e-3);
-        dy > 0.55 * torso_h && dx < 0.85 * dy
+        dy > 0.50 * torso_h && dx < 0.95 * dy
     } else {
-        dy > 0.18 * sample.body_height_px && dx < 0.85 * dy
+        dy > 0.16 * sample.body_height_px && dx < 0.95 * dy
     }
 }
 
@@ -874,6 +1056,48 @@ fn point_in_bbox(pt: Point2D, bbox: [f32; 4]) -> bool {
     pt.x >= bbox[0] && pt.x <= bbox[2] && pt.y >= bbox[1] && pt.y <= bbox[3]
 }
 
+/// Liang-Barsky segment-vs-AABB intersection check for swept fast-punch contacts.
+fn segment_intersects_bbox(a: Point2D, b: Point2D, bbox: [f32; 4]) -> bool {
+    if point_in_bbox(a, bbox) || point_in_bbox(b, bbox) {
+        return true;
+    }
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let mut t0 = 0.0f32;
+    let mut t1 = 1.0f32;
+    let checks = [
+        (-dx, a.x - bbox[0]),
+        (dx, bbox[2] - a.x),
+        (-dy, a.y - bbox[1]),
+        (dy, bbox[3] - a.y),
+    ];
+    for (p, q) in checks {
+        if p.abs() <= 1e-6 {
+            if q < 0.0 {
+                return false;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return false;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return false;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    t0 <= t1
+}
+
 fn nearest_sample_at(samples: &[FighterSample], pts_ms: u64) -> Option<&FighterSample> {
     if samples.is_empty() {
         return None;
@@ -905,6 +1129,7 @@ fn detect_near_exchange_hits(
             let win_end = p.peak_ms.saturating_add(NEAR_EXCHANGE_WINDOW_MS);
             let (_, _, atk_wr) = p.side.joints();
             let mut hit_ms = None;
+            let mut prev_atk: Option<(&FighterSample, Point2D)> = None;
             for s in attacker_samples
                 .iter()
                 .filter(|s| s.pts_ms >= win_start && s.pts_ms <= win_end)
@@ -916,13 +1141,20 @@ fn detect_near_exchange_hits(
                 if let Some(opp) = nearest_sample_at(defender_samples, s.pts_ms) {
                     if opp.pts_ms.abs_diff(s.pts_ms) <= NEAR_EXCHANGE_WINDOW_MS {
                         if let Some(exp_box) = expanded_head_torso_bbox(opp) {
-                            if point_in_bbox(wrist, exp_box) {
+                            let hit = point_in_bbox(wrist, exp_box)
+                                || prev_atk.is_some_and(|(ps, pw)| {
+                                    s.pts_ms.saturating_sub(ps.pts_ms) <= 250
+                                        && !has_body_jump(ps, s, MAX_TORSO_JUMP_RATIO)
+                                        && segment_intersects_bbox(pw, wrist, exp_box)
+                                });
+                            if hit {
                                 hit_ms = Some(s.pts_ms);
                                 break;
                             }
                         }
                     }
                 }
+                prev_atk = Some((s, wrist));
             }
             if hit_ms.is_none() {
                 if let Some(opp) = nearest_sample_at(defender_samples, p.peak_ms) {
@@ -1004,7 +1236,7 @@ fn analyze_corner(
         0.0
     };
 
-    // Wrist speeds and floor distance moved (skip frames lacking valid floor points).
+    // Wrist speeds and floor distance moved (skip frames lacking valid floor points or body-jump teleports).
     let mut speed_sum = 0.0f32;
     let mut speed_count = 0u32;
     let mut speed_max = 0.0f32;
@@ -1012,17 +1244,19 @@ fn analyze_corner(
     for pair in samples.windows(2) {
         let prev = &pair[0];
         let curr = &pair[1];
-        let lw = wrist_speed(prev, curr, LEFT_WRIST, calibrated);
-        let rw = wrist_speed(prev, curr, RIGHT_WRIST, calibrated);
-        let step_speed = match (lw, rw) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        };
-        if let Some(s) = step_speed {
-            speed_sum += s;
-            speed_count += 1;
-            speed_max = speed_max.max(s);
+        if !has_body_jump(prev, curr, 0.65) {
+            let lw = wrist_speed(prev, curr, LEFT_WRIST, calibrated);
+            let rw = wrist_speed(prev, curr, RIGHT_WRIST, calibrated);
+            let step_speed = match (lw, rw) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            };
+            if let Some(s) = step_speed {
+                speed_sum += s;
+                speed_count += 1;
+                speed_max = speed_max.max(s);
+            }
         }
 
         if calibrated {
@@ -1274,23 +1508,24 @@ fn analyze_corner(
             summary_hint: format!("{:?} ({:.2} {})", p.punch_type, p.peak_speed, mapper.speed_unit()),
         });
 
-        // Recoil delay check (> 350 ms).
-        if p.recoil_ms > RECOIL_DELAY_MS as f32 {
+        // Recoil delay check (> 350 ms, only when retraction/sustained extension was actually observed).
+        if p.recoil_observed && p.recoil_ms > RECOIL_DELAY_MS as f32 {
             events.push(RawKeyEvent {
                 round_id: round.id.clone(),
                 corner,
                 event_type: "recoil_delay",
                 start_ms: p.peak_ms,
                 end_ms: p.end_ms,
-                peak_ms: p.end_ms,
+                peak_ms: p.peak_ms.saturating_add(p.end_ms.saturating_sub(p.peak_ms) / 2),
                 metric_value: p.recoil_ms,
-                severity: if p.recoil_ms > 500.0 { "high" } else { "medium" },
+                severity: if p.recoil_ms > 550.0 { "high" } else { "medium" },
                 summary_hint: format!("펀치 회수 지연 {:.0}ms", p.recoil_ms),
             });
         }
 
         // Opposite-hand guard drop during punch (below guard zone and elbow for > 120 ms).
         let opp_side = p.side.opposite();
+        let (opp_sh, _, opp_wr) = opp_side.joints();
         let mut run_start: Option<u64> = None;
         let mut run_end: u64 = 0;
         let mut max_drop: f32 = -1.0;
@@ -1318,18 +1553,26 @@ fn analyze_corner(
             .iter()
             .filter(|s| s.pts_ms >= p.start_ms && s.pts_ms <= p.end_ms)
         {
-            if let Some(drop) = arm_guard_drop_px(s, opp_side) {
-                if drop > 0.0 {
-                    if run_start.is_none() {
-                        run_start = Some(s.pts_ms);
-                        max_drop = drop;
-                        max_drop_ms = s.pts_ms;
-                    } else if drop > max_drop {
-                        max_drop = drop;
-                        max_drop_ms = s.pts_ms;
+            if run_start.is_some() && s.pts_ms.saturating_sub(run_end) > 300 {
+                if let Some(rs) = run_start.take() {
+                    flush_drop(rs, run_end, max_drop_ms);
+                    max_drop = -1.0;
+                }
+            }
+            if s.kpts[opp_wr].conf >= 0.45 && s.kpts[opp_sh].conf >= 0.40 {
+                if let Some(drop) = arm_guard_drop_px(s, opp_side) {
+                    if drop > 0.0 {
+                        if run_start.is_none() {
+                            run_start = Some(s.pts_ms);
+                            max_drop = drop;
+                            max_drop_ms = s.pts_ms;
+                        } else if drop > max_drop {
+                            max_drop = drop;
+                            max_drop_ms = s.pts_ms;
+                        }
+                        run_end = s.pts_ms;
+                        continue;
                     }
-                    run_end = s.pts_ms;
-                    continue;
                 }
             }
             if let Some(rs) = run_start.take() {
@@ -1386,19 +1629,57 @@ fn analyze_corner(
         ci = cj + 1;
     }
 
-    // Slip / weaving head movement detection within -0.1s..+0.3s of opponent punches.
+    // Slip / weaving head movement detection within -0.1s..+0.3s of nearby opponent punches.
+    let reliable_head_hip = |s: &FighterSample| -> Option<(Point2D, Point2D)> {
+        let head_ok = s.kpts[NOSE].conf >= 0.40
+            || [LEFT_EYE, RIGHT_EYE, LEFT_EAR, RIGHT_EAR]
+                .iter()
+                .any(|&i| s.kpts[i].conf >= 0.40);
+        let hip_ok = s.kpts[LEFT_HIP].conf >= 0.40 && s.kpts[RIGHT_HIP].conf >= 0.40;
+        if head_ok && hip_ok {
+            if let (Some(h), Some(hip)) = (s.head_center, s.hip_mid) {
+                return Some((h, hip));
+            }
+        }
+        None
+    };
+
     let mut slip_weave_count = 0u32;
     for op in opp_punches {
+        let Some(opp_s) =
+            nearest_sample_at(opp_samples, op.peak_ms).filter(|o| o.pts_ms.abs_diff(op.peak_ms) <= 600)
+        else {
+            continue;
+        };
+        let Some(def_s) =
+            nearest_sample_at(samples, op.peak_ms).filter(|d| d.pts_ms.abs_diff(op.peak_ms) <= 600)
+        else {
+            continue;
+        };
+        if let (Some(dc), Some(oc)) = (sample_body_center(def_s), sample_body_center(opp_s)) {
+            let avg_h = ((def_s.body_height_px + opp_s.body_height_px) * 0.5).max(1e-3);
+            if dist(dc, oc) / avg_h > MAX_SLIP_OPP_DIST_BH {
+                continue;
+            }
+            if calibrated {
+                if let (Some(rp0), Some(rp1)) = (def_s.ring_pt, opp_s.ring_pt) {
+                    if dist(rp0, rp1) > MAX_SLIP_OPP_DIST_M {
+                        continue;
+                    }
+                }
+            }
+        }
+
         let ws = op.peak_ms.saturating_sub(EVASION_PRE_MS);
         let we = op.peak_ms.saturating_add(EVASION_POST_MS);
         let win: Vec<&FighterSample> = samples
             .iter()
             .filter(|s| s.pts_ms >= ws && s.pts_ms <= we)
             .collect();
-        let Some(first) = win.first() else {
+        let Some(first) = win.first().copied() else {
             continue;
         };
-        let (Some(h0), Some(hip0)) = (first.head_center, first.hip_mid) else {
+        let Some((h0, hip0)) = reliable_head_hip(first) else {
             continue;
         };
         let rel0 = Point2D {
@@ -1407,8 +1688,13 @@ fn analyze_corner(
         };
         let mut max_shift = 0.0f32;
         let mut peak_ms = first.pts_ms;
-        for s in win.iter().skip(1) {
-            if let (Some(h), Some(hip)) = (s.head_center, s.hip_mid) {
+        let mut prev_s = first;
+        for &s in win.iter().skip(1) {
+            if has_body_jump(prev_s, s, MAX_TORSO_JUMP_RATIO) {
+                prev_s = s;
+                continue;
+            }
+            if let Some((h, hip)) = reliable_head_hip(s) {
                 let rel = Point2D {
                     x: h.x - hip.x,
                     y: h.y - hip.y,
@@ -1419,6 +1705,7 @@ fn analyze_corner(
                     peak_ms = s.pts_ms;
                 }
             }
+            prev_s = s;
         }
         if max_shift >= EVASION_HEAD_SHIFT_RATIO {
             slip_weave_count += 1;

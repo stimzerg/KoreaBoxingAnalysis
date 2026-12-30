@@ -117,18 +117,18 @@ fn build_synthetic_detections(frame_count: usize) -> Vec<Vec<DetectedPerson>> {
             let red = make_boxer(
                 None,
                 1,
-                220.0,
+                340.0,
                 foot_y,
-                (245.0 + red_ext, sh_y),
-                (205.0, sh_y - 25.0),
+                (365.0 + red_ext, sh_y),
+                (325.0, sh_y - 25.0),
             );
             let blue = make_boxer(
                 None,
                 2,
-                780.0,
+                660.0,
                 foot_y,
-                (755.0 - blue_ext, sh_y),
-                (795.0, sh_y - 25.0),
+                (635.0 - blue_ext, sh_y),
+                (675.0, sh_y - 25.0),
             );
             vec![red, blue]
         })
@@ -927,18 +927,18 @@ async fn recoach_reuses_bpose_without_running_pose_detector() {
                     make_boxer(
                         Some(Corner::Red),
                         1,
-                        250.0,
+                        340.0,
                         foot_y,
-                        (275.0 + red_ext, sh_y),
-                        (235.0, sh_y - 25.0),
+                        (365.0 + red_ext, sh_y),
+                        (325.0, sh_y - 25.0),
                     ),
                     make_boxer(
                         Some(Corner::Blue),
                         2,
-                        750.0,
+                        660.0,
                         foot_y,
-                        (725.0 - blue_ext, sh_y),
-                        (765.0, sh_y - 25.0),
+                        (635.0 - blue_ext, sh_y),
+                        (675.0, sh_y - 25.0),
                     ),
                 ],
             }

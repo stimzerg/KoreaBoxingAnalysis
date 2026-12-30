@@ -53,6 +53,12 @@ impl OneEuroFilter {
         if !dt.is_finite() || dt <= 0.0 {
             return prev_x;
         }
+        if dt > 0.6 {
+            self.prev_x = Some(value);
+            self.prev_dx = 0.0;
+            self.prev_t_s = Some(timestamp_s);
+            return value;
+        }
 
         let a_d = smoothing_factor(dt, self.d_cutoff);
         let dx = (value - prev_x) / dt;
@@ -101,7 +107,7 @@ pub fn smooth_pose_frames(frames: &mut [PoseFrame]) {
                 .or_insert_with(|| std::array::from_fn(|_| (OneEuroFilter::default(), OneEuroFilter::default())));
 
             for (k, raw) in person.kpts.iter().enumerate() {
-                if raw.conf.is_finite() && raw.conf > 0.0 && raw.x.is_finite() && raw.y.is_finite() {
+                if raw.conf.is_finite() && raw.conf >= 0.20 && raw.x.is_finite() && raw.y.is_finite() {
                     let sx = pair_filters[k].0.filter(raw.x, t_s);
                     let sy = pair_filters[k].1.filter(raw.y, t_s);
                     person.smooth_kpts[k] = Keypoint {
