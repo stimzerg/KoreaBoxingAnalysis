@@ -595,3 +595,14 @@ export interface DownloadArtifactResponse {
   status: "downloading";
   dest_path: string;
 }
+
+export interface JobStatus {
+  job_id: string;
+  session_id: string;
+  kind: string;
+  stage: JobStage;
+  progress_pct: number;
+  eta_sec: number | null;
+  message: string;
+  cancelled: boolean;
+}

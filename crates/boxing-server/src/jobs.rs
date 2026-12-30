@@ -1235,10 +1235,18 @@ impl MediaPipeline for DefaultMediaPipeline {
     }
 }
 
+fn is_terminal_stage(stage: JobStage) -> bool {
+    matches!(
+        stage,
+        JobStage::Completed | JobStage::Failed | JobStage::Cancelled
+    )
+}
+
 struct JobEntry {
     status: JobStatus,
     token: CancellationToken,
     terminal_emitted: bool,
+    created_seq: u64,
 }
 
 #[derive(Clone)]
@@ -1253,6 +1261,7 @@ struct SchedulerInner {
     gpu_semaphore: Arc<Semaphore>,
     tx: broadcast::Sender<JobEvent>,
     jobs: Arc<Mutex<HashMap<String, JobEntry>>>,
+    next_job_seq: Arc<std::sync::atomic::AtomicU64>,
     session_locks: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
     detector_factory: Arc<dyn PoseDetectorFactory>,
     coach_factory: Arc<dyn CoachProviderFactory>,
@@ -1307,6 +1316,7 @@ impl JobScheduler {
                 gpu_semaphore: Arc::new(Semaphore::new(1)),
                 tx,
                 jobs: Arc::new(Mutex::new(HashMap::new())),
+                next_job_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
                 session_locks,
                 detector_factory: Arc::new(DefaultPoseDetectorFactory {
                     data_dir: data_dir.clone(),
@@ -1366,6 +1376,65 @@ impl JobScheduler {
             .unwrap_or_else(|p| p.into_inner())
             .get(job_id)
             .map(|e| e.status.clone())
+    }
+
+    pub fn list_jobs(&self, session_id: Option<&str>, active_only: bool) -> Vec<JobStatus> {
+        let jobs = self.inner.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        let mut entries: Vec<&JobEntry> = jobs
+            .values()
+            .filter(|e| {
+                if let Some(sid) = session_id {
+                    if e.status.session_id != sid {
+                        return false;
+                    }
+                }
+                !(active_only && is_terminal_stage(e.status.stage))
+            })
+            .collect();
+        entries.sort_by(|a, b| {
+            let a_terminal = is_terminal_stage(a.status.stage);
+            let b_terminal = is_terminal_stage(b.status.stage);
+            a_terminal
+                .cmp(&b_terminal)
+                .then_with(|| b.created_seq.cmp(&a.created_seq))
+        });
+        entries.into_iter().map(|e| e.status.clone()).collect()
+    }
+
+    pub fn snapshot_events(
+        &self,
+        session_id: Option<&str>,
+        job_id: Option<&str>,
+    ) -> Vec<JobEvent> {
+        let jobs = self.inner.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        let mut entries: Vec<&JobEntry> = jobs
+            .values()
+            .filter(|e| {
+                if let Some(sid) = session_id {
+                    if e.status.session_id != sid {
+                        return false;
+                    }
+                }
+                if let Some(jid) = job_id {
+                    if e.status.job_id != jid {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+        entries.sort_by_key(|e| e.created_seq);
+        entries
+            .into_iter()
+            .map(|e| JobEvent {
+                job_id: e.status.job_id.clone(),
+                session_id: e.status.session_id.clone(),
+                stage: e.status.stage,
+                progress_pct: e.status.progress_pct,
+                eta_sec: e.status.eta_sec,
+                message: e.status.message.clone(),
+            })
+            .collect()
     }
 
     pub fn cancel(&self, job_id: &str) -> bool {
@@ -1469,6 +1538,10 @@ impl JobScheduler {
             cancelled: false,
         };
         {
+            let created_seq = self
+                .inner
+                .next_job_seq
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let mut jobs = self.inner.jobs.lock().unwrap_or_else(|p| p.into_inner());
             jobs.insert(
                 job_id.clone(),
@@ -1476,6 +1549,7 @@ impl JobScheduler {
                     status,
                     token: token.clone(),
                     terminal_emitted: false,
+                    created_seq,
                 },
             );
         }

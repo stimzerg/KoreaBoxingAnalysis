@@ -12,6 +12,7 @@ import type {
   ExportClipRequest,
   ExportClipResponse,
   JobEvent,
+  JobStatus,
   ListSessionsQuery,
   PatchRingPresetRequest,
   PatchRoundsRequest,
@@ -226,6 +227,18 @@ export function recoachSession(
     `/api/sessions/${encodeURIComponent(sessionId)}/recoach`,
     jsonInit("POST", req),
   );
+}
+
+export function listJobs(params?: {
+  session_id?: string;
+  active_only?: boolean;
+}): Promise<JobStatus[]> {
+  const qs = buildQuery({
+    session_id: params?.session_id,
+    active_only:
+      params?.active_only !== undefined ? String(params.active_only) : undefined,
+  });
+  return requestJson<JobStatus[]>(`/api/jobs${qs}`);
 }
 
 export function cancelJob(jobId: string): Promise<CancelJobResponse> {

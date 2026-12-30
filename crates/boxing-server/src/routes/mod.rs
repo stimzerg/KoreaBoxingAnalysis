@@ -130,6 +130,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/sessions/{id}/clips", post(sessions::export_session_clip))
         .route("/api/sessions/{id}/analyze", post(sessions::analyze_session))
         .route("/api/sessions/{id}/recoach", post(sessions::recoach_session))
+        .route("/api/jobs", get(ws::list_jobs))
+        .route("/api/jobs/{job_id}", get(ws::get_job))
         .route("/api/jobs/{job_id}/cancel", post(ws::cancel_job))
         .route("/api/ws/jobs", get(ws::ws_jobs))
         .route(

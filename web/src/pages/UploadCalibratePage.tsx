@@ -14,6 +14,8 @@ import {
   createSession,
   downloadRuntimeArtifact,
   getRuntimeStatus,
+  getSessionDetail,
+  listJobs,
   listRingPresets,
   patchRingPresetById,
   pickVideoDialog,
@@ -34,6 +36,7 @@ import {
   DEFAULT_BLUE_NAME,
   DEFAULT_RED_NAME,
   type Corner,
+  type JobEvent,
   type JobStage,
   type Point2D,
   type RingCalibration,
@@ -120,10 +123,21 @@ async function extractVideoFirstFrameUrl(file: File): Promise<string | null> {
   });
 }
 
+export interface ActiveUploadJobSummary {
+  jobId: string;
+  sessionId: string;
+  stage: JobStage;
+  progressPct: number;
+  redName: string;
+  blueName: string;
+}
+
 export interface UploadCalibratePageProps {
   onOpenSession?: (sessionId: string) => void;
   aiStatusLabel?: string;
   onNavigateSettings?: () => void;
+  isActive?: boolean;
+  onActiveJobChange?: (summary: ActiveUploadJobSummary | null) => void;
 }
 
 type ToolMode = "drag" | "sequentialCorners" | "redPost" | "bluePost";
@@ -251,6 +265,8 @@ export function UploadCalibratePage({
   onOpenSession,
   aiStatusLabel,
   onNavigateSettings,
+  isActive = true,
+  onActiveJobChange,
 }: UploadCalibratePageProps) {
   const [videoPath, setVideoPath] = useState("");
   const [redName, setRedName] = useState("");
@@ -283,9 +299,11 @@ export function UploadCalibratePage({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [registeredSession, setRegisteredSession] = useState<SessionRow | null>(null);
-  const [activeJob, setActiveJob] = useState<{ jobId: string; stage: JobStage } | null>(
-    null,
-  );
+  const [activeJob, setActiveJob] = useState<{
+    jobId: string;
+    stage: JobStage;
+    progressPct?: number;
+  } | null>(null);
   const [runtimeStatus, setRuntimeStatus] = useState<RuntimeStatusResponse | null>(null);
   const [autoSetupBusy, setAutoSetupBusy] = useState(false);
   const [autoSetupJobs, setAutoSetupJobs] = useState<Record<string, string>>({});
@@ -309,6 +327,14 @@ export function UploadCalibratePage({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const activePreviewUrlRef = useRef<string | null>(null);
   const isMountedRef = useRef(true);
+  const registeredSessionRef = useRef<SessionRow | null>(null);
+  const activeJobRef = useRef<{ jobId: string; stage: JobStage; progressPct?: number } | null>(null);
+  const onActiveJobChangeRef = useRef(onActiveJobChange);
+  const prevIsActiveRef = useRef<boolean>(isActive);
+
+  registeredSessionRef.current = registeredSession;
+  activeJobRef.current = activeJob;
+  onActiveJobChangeRef.current = onActiveJobChange;
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -330,11 +356,78 @@ export function UploadCalibratePage({
       .catch(() => {
         // Non-blocking when runtime status endpoint is unavailable
       });
+    listJobs({ active_only: true })
+      .then(async (jobs) => {
+        if (!active || !Array.isArray(jobs)) return;
+        const activeAnalyze = jobs.find((j) => j.kind === "analyze");
+        if (!activeAnalyze || activeJobRef.current || registeredSessionRef.current) {
+          return;
+        }
+        try {
+          const detail = await getSessionDetail(activeAnalyze.session_id);
+          if (!active || activeJobRef.current || registeredSessionRef.current) {
+            return;
+          }
+          setRegisteredSession(detail.session);
+          setActiveJob({
+            jobId: activeAnalyze.job_id,
+            stage: activeAnalyze.stage,
+            progressPct: activeAnalyze.progress_pct,
+          });
+          onActiveJobChangeRef.current?.({
+            jobId: activeAnalyze.job_id,
+            sessionId: detail.session.id,
+            stage: activeAnalyze.stage,
+            progressPct: activeAnalyze.progress_pct,
+            redName: detail.session.red_display_name,
+            blueName: detail.session.blue_display_name,
+          });
+        } catch {
+          // Non-blocking if session was deleted or mock lacks detail endpoint
+        }
+      })
+      .catch(() => {
+        // Non-blocking when jobs endpoint is unavailable
+      });
     return () => {
       active = false;
       isMountedRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    const wasActive = prevIsActiveRef.current;
+    prevIsActiveRef.current = isActive;
+    if (!isActive || wasActive) return;
+
+    let active = true;
+    let storedPose = "";
+    try {
+      storedPose = window.localStorage.getItem(POSE_MODEL_STORAGE_KEY) ?? "";
+    } catch {
+      storedPose = "";
+    }
+    listRingPresets()
+      .then((list) => {
+        if (!active) return;
+        setPresets(list);
+      })
+      .catch(() => {
+        // Non-blocking refresh
+      });
+    getRuntimeStatus()
+      .then((rt) => {
+        if (!active || !rt || !Array.isArray(rt.artifacts)) return;
+        setRuntimeStatus(rt);
+        setSelectedPoseModelId(normalizeSelectablePoseModelId(rt, storedPose));
+      })
+      .catch(() => {
+        // Non-blocking refresh
+      });
+    return () => {
+      active = false;
+    };
+  }, [isActive]);
 
   useEffect(() => {
     activePreviewUrlRef.current = framePreviewUrl;
@@ -604,7 +697,19 @@ export function UploadCalibratePage({
             pose_model_id: modelId,
           })
         : await analyzeSession(sessionId);
-      setActiveJob({ jobId: res.job_id, stage: res.stage });
+      setActiveJob({ jobId: res.job_id, stage: res.stage, progressPct: 0 });
+      const activeSession =
+        registeredSessionRef.current?.id === sessionId
+          ? registeredSessionRef.current
+          : null;
+      onActiveJobChangeRef.current?.({
+        jobId: res.job_id,
+        sessionId,
+        stage: res.stage,
+        progressPct: 0,
+        redName: activeSession?.red_display_name ?? DEFAULT_RED_NAME,
+        blueName: activeSession?.blue_display_name ?? DEFAULT_BLUE_NAME,
+      });
     } catch (err) {
       if (err instanceof ApiClientError) {
         setError(`분석 시작 실패 (${err.code}): ${err.message}`);
@@ -1339,6 +1444,17 @@ export function UploadCalibratePage({
               jobId={activeJob.jobId}
               sessionId={registeredSession.id}
               initialStage={activeJob.stage}
+              initialProgressPct={activeJob.progressPct}
+              onProgress={(event: JobEvent) => {
+                onActiveJobChangeRef.current?.({
+                  jobId: event.job_id,
+                  sessionId: event.session_id || registeredSession.id,
+                  stage: event.stage,
+                  progressPct: event.progress_pct,
+                  redName: registeredSession.red_display_name,
+                  blueName: registeredSession.blue_display_name,
+                });
+              }}
               onOpenSession={onOpenSession}
             />
           ) : null}

@@ -2802,3 +2802,166 @@ async fn default_provider_honors_persisted_consent_while_explicit_provider_requi
 
     server.abort();
 }
+
+#[tokio::test]
+async fn list_jobs_and_ws_snapshot_replay_preserve_inflight_and_completed_progress() {
+    let tmp = TempDir::new().unwrap();
+    let repo = StorageRepo::open_sqlite(Path::new(":memory:")).await.unwrap();
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+    let catalog = Arc::new(RoleModelCatalog::default());
+
+    let scheduler = JobScheduler::new(repo.clone(), secrets.clone(), tmp.path().to_path_buf(), catalog.clone())
+        .with_detector_factory(Arc::new(MockDetectorFactory {
+            frames: vec![vec![make_boxer_det(240.0, 360.0), make_boxer_det(1020.0, 360.0)]],
+            create_calls: Arc::new(AtomicUsize::new(0)),
+            detect_calls: Arc::new(AtomicUsize::new(0)),
+            drop_count: Arc::new(AtomicUsize::new(0)),
+            active_in_gpu: Arc::new(AtomicUsize::new(0)),
+            max_concurrent: Arc::new(AtomicUsize::new(0)),
+        }))
+        .with_coach_factory(Arc::new(FailingCoachFactory))
+        .with_media_pipeline(Arc::new(SilentOrMissingAudioPipeline {
+            audio_codec: None,
+            extract_calls: Arc::new(AtomicUsize::new(0)),
+            frames: vec![DecodedVideoFrame {
+                pts_ms: 0,
+                width: 1280,
+                height: 720,
+                rgb: vec![0u8; 1280 * 720 * 3],
+            }],
+            duration_ms: 2_000,
+        }));
+    let state = AppState::new(repo.clone(), secrets, tmp.path().to_path_buf(), catalog)
+        .with_scheduler(scheduler.clone());
+    let router = build_router(state);
+
+    let vpath = tmp.path().join("videos").join("replay.mp4");
+    tokio::fs::create_dir_all(vpath.parent().unwrap()).await.unwrap();
+    tokio::fs::write(&vpath, b"fake").await.unwrap();
+    let session = repo
+        .create_session(&NewSession {
+            id: "sess-replay".to_string(),
+            video_path: vpath.to_string_lossy().to_string(),
+            proxy_path: None,
+            video_hash: None,
+            recorded_date: "2026-12-30".to_string(),
+            date_source: DateSource::Manual,
+            duration_ms: 2_000,
+            fps: 10.0,
+            width: 1280,
+            height: 720,
+            red_profile_id: None,
+            blue_profile_id: None,
+            red_display_name: Some("홍".to_string()),
+            blue_display_name: Some("청".to_string()),
+            primary_corner: None,
+            ring_preset_id: None,
+            calibration_json: None,
+            pose_cache_path: None,
+            pose_model_id: None,
+            status: "registered".to_string(),
+        })
+        .await
+        .unwrap();
+
+    // Start real HTTP/WS server.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_router = router.clone();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, srv_router).await.unwrap();
+    });
+
+    // Enqueue analysis job.
+    let mut rx = scheduler.subscribe();
+    let job_id = scheduler.enqueue_analyze(session.id.clone(), AnalyzeOptions::default());
+
+    // Immediately verify GET /api/jobs and GET /api/jobs/{job_id}.
+    let list_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/jobs?session_id=sess-replay")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_json = json_body(list_resp).await;
+    let arr = list_json.as_array().expect("jobs array");
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["job_id"], job_id);
+
+    let get_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/jobs/{job_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let get_json = json_body(get_resp).await;
+    assert_eq!(get_json["session_id"], "sess-replay");
+
+    let missing_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/jobs/nonexistent")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+
+    // Wait for completion, then verify active_only=true excludes completed jobs.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let ev = tokio::time::timeout_at(deadline, rx.recv())
+            .await
+            .expect("timeout")
+            .expect("recv");
+        if ev.job_id == job_id && ev.stage == JobStage::Completed {
+            break;
+        }
+    }
+
+    let active_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/jobs?active_only=true")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(active_resp.status(), StatusCode::OK);
+    let active_json = json_body(active_resp).await;
+    assert_eq!(active_json.as_array().unwrap().len(), 0);
+
+    // Connect WebSocket AFTER completion -> snapshot replay immediately sends Completed event.
+    let ws_url = format!("ws://{addr}/api/ws/jobs?job_id={job_id}");
+    let (mut ws, _) = connect_async(&ws_url).await.expect("ws connect");
+    let first_msg = tokio::time::timeout(Duration::from_secs(3), ws.next())
+        .await
+        .expect("snapshot replay timeout")
+        .expect("ws stream item")
+        .expect("ws frame");
+    let ev: Value = serde_json::from_str(first_msg.to_text().expect("text frame")).unwrap();
+    assert_eq!(ev["job_id"], job_id);
+    assert_eq!(ev["stage"], "Completed");
+    assert_eq!(ev["progress_pct"].as_f64().unwrap(), 100.0);
+
+    server.abort();
+}
+

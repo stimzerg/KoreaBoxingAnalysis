@@ -4,6 +4,7 @@ import {
   getRoleModels,
   getSessionDetail,
   getSessionPoses,
+  listJobs,
   recoachSession,
 } from "../api/client";
 import { CoachingPanel } from "../components/CoachingPanel";
@@ -20,6 +21,7 @@ import {
 } from "../components/SkeletonPlayer";
 import type {
   DrillPrescription,
+  JobStage,
   PoseFrame,
   RecomputeResponse,
   RingCalibration,
@@ -61,7 +63,11 @@ export function AnalysisPage({
   const [seekCommand, setSeekCommand] = useState<SeekCommand | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [activeJobId, setActiveJobId] = useState<string | null>(null);
+  const [activeJob, setActiveJob] = useState<{
+    jobId: string;
+    stage: JobStage;
+    progressPct?: number;
+  } | null>(null);
   const [recoachStarting, setRecoachStarting] = useState(false);
   const [recoachError, setRecoachError] = useState<string | null>(null);
 
@@ -78,7 +84,7 @@ export function AnalysisPage({
     setLoading(true);
     setError(null);
     try {
-      const [sessionDetail, posesRes, modelsRes] = await Promise.all([
+      const [sessionDetail, posesRes, modelsRes, activeJobs] = await Promise.all([
         getSessionDetail(sessionId),
         getSessionPoses(sessionId).catch((err) => {
           if (err instanceof ApiClientError && err.status === 404) {
@@ -87,12 +93,25 @@ export function AnalysisPage({
           throw err;
         }),
         getRoleModels().catch(() => [] as RoleModelEntry[]),
+        listJobs({ session_id: sessionId, active_only: true }).catch(() => []),
       ]);
 
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
 
       setDetail(sessionDetail);
       setRoleModels(modelsRes);
+      if (Array.isArray(activeJobs) && activeJobs.length > 0) {
+        const running = activeJobs[0]!;
+        setActiveJob((prev) =>
+          prev?.jobId === running.job_id
+            ? prev
+            : {
+                jobId: running.job_id,
+                stage: running.stage,
+                progressPct: running.progress_pct,
+              },
+        );
+      }
       if (posesRes) {
         setPoses(posesRes.frames);
         setPoseDims({
@@ -176,7 +195,7 @@ export function AnalysisPage({
     setRecoachError(null);
     try {
       const job = await recoachSession(sessionId, {});
-      setActiveJobId(job.job_id);
+      setActiveJob({ jobId: job.job_id, stage: job.stage, progressPct: 0 });
     } catch (err) {
       if (err instanceof ApiClientError) {
         setRecoachError(`재코칭 시작 실패 (${err.code}): ${err.message}`);
@@ -286,10 +305,12 @@ export function AnalysisPage({
         <div className="notice-banner">{poseMissingNotice}</div>
       ) : null}
 
-      {activeJobId ? (
+      {activeJob ? (
         <JobProgressBar
-          jobId={activeJobId}
+          jobId={activeJob.jobId}
           sessionId={sessionId}
+          initialStage={activeJob.stage}
+          initialProgressPct={activeJob.progressPct}
           onComplete={() => {
             void loadAll();
           }}

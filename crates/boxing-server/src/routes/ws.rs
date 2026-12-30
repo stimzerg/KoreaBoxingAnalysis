@@ -13,10 +13,38 @@ pub struct WsJobsQuery {
     pub job_id: Option<String>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct ListJobsQuery {
+    pub session_id: Option<String>,
+    pub active_only: Option<bool>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct CancelJobResponse {
     pub job_id: String,
     pub cancelled: bool,
+}
+
+pub async fn list_jobs(
+    State(state): State<AppState>,
+    AppQuery(query): AppQuery<ListJobsQuery>,
+) -> Json<Vec<crate::jobs::JobStatus>> {
+    let session_filter = query
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let active_only = query.active_only.unwrap_or(false);
+    Json(state.scheduler.list_jobs(session_filter, active_only))
+}
+
+pub async fn get_job(
+    State(state): State<AppState>,
+    AppPath(job_id): AppPath<String>,
+) -> ApiResult<Json<crate::jobs::JobStatus>> {
+    state.scheduler.get_job(&job_id).map(Json).ok_or_else(|| {
+        ApiError::not_found("JOB_NOT_FOUND", format!("Job '{job_id}' not found"))
+    })
 }
 
 pub async fn cancel_job(
@@ -38,7 +66,7 @@ pub async fn ws_jobs(
     AppQuery(query): AppQuery<WsJobsQuery>,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
-    // Subscribe before completing the upgrade so events emitted immediately after connect are not missed.
+    // Subscribe before capturing snapshots and completing upgrade so events emitted immediately after connect are not missed.
     let rx = state.scheduler.subscribe();
     let session_filter = query
         .session_id
@@ -48,16 +76,31 @@ pub async fn ws_jobs(
         .job_id
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let initial_events = state
+        .scheduler
+        .snapshot_events(session_filter.as_deref(), job_filter.as_deref());
 
-    ws.on_upgrade(move |socket| handle_ws_jobs(socket, rx, session_filter, job_filter))
+    ws.on_upgrade(move |socket| {
+        handle_ws_jobs(socket, rx, initial_events, session_filter, job_filter)
+    })
 }
 
 async fn handle_ws_jobs(
     mut socket: WebSocket,
     mut rx: tokio::sync::broadcast::Receiver<crate::jobs::JobEvent>,
+    initial_events: Vec<crate::jobs::JobEvent>,
     session_filter: Option<String>,
     job_filter: Option<String>,
 ) {
+    for event in initial_events {
+        let Ok(payload) = serde_json::to_string(&event) else {
+            continue;
+        };
+        if socket.send(Message::Text(payload.into())).await.is_err() {
+            return;
+        }
+    }
+
     loop {
         tokio::select! {
             recv = rx.recv() => {

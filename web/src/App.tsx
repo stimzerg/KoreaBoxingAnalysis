@@ -1,15 +1,19 @@
 import { useCallback, useEffect, useState } from "react";
-import { listAiProviders } from "./api/client";
+import { listAiProviders, listJobs } from "./api/client";
 import {
   drillPrescriptionToConfig,
   type DrillConfig,
 } from "./components/drillTimerEngine";
+import { TERMINAL_JOB_STAGES } from "./components/labels";
 import { AnalysisPage } from "./pages/AnalysisPage";
 import { CalendarPage } from "./pages/CalendarPage";
 import { ComparePage } from "./pages/ComparePage";
 import { DrillTimerPage } from "./pages/DrillTimerPage";
 import { SettingsPage } from "./pages/SettingsPage";
-import { UploadCalibratePage } from "./pages/UploadCalibratePage";
+import {
+  type ActiveUploadJobSummary,
+  UploadCalibratePage,
+} from "./pages/UploadCalibratePage";
 import {
   applyThemePreference,
   getStoredThemePreference,
@@ -97,11 +101,58 @@ export function App() {
   const [route, setRoute] = useState<RouteState>(() =>
     parseLocation(window.location.pathname, window.location.search),
   );
+  const [uploadMounted, setUploadMounted] = useState<boolean>(
+    () => parseLocation(window.location.pathname, window.location.search).view === "upload",
+  );
+  const [activeUploadJob, setActiveUploadJob] =
+    useState<ActiveUploadJobSummary | null>(null);
+  const [lastAnalysisSessionId, setLastAnalysisSessionId] = useState<string | null>(() => {
+    const initial = parseLocation(window.location.pathname, window.location.search);
+    return initial.view === "analysis" ? initial.sessionId : null;
+  });
   const [aiStatusLabel, setAiStatusLabel] = useState<string>("Gemma 4 E4B (비전)");
   const [timerQueue, setTimerQueue] = useState<DrillConfig[] | undefined>(undefined);
   const [timerContextLabel, setTimerContextLabel] = useState<string | undefined>(undefined);
 
+  useEffect(() => {
+    if (route.view === "upload") {
+      setUploadMounted(true);
+    } else if (route.view === "analysis" && route.sessionId) {
+      setLastAnalysisSessionId(route.sessionId);
+    }
+  }, [route]);
+
+  useEffect(() => {
+    if (activeUploadJob?.sessionId) {
+      setLastAnalysisSessionId(activeUploadJob.sessionId);
+    }
+  }, [activeUploadJob?.sessionId]);
+
+  useEffect(() => {
+    let active = true;
+    listJobs({ active_only: true })
+      .then((jobs) => {
+        if (!active || !Array.isArray(jobs)) return;
+        const analyzeJob = jobs.find((j) => j.kind === "analyze");
+        if (analyzeJob) {
+          setUploadMounted(true);
+          setLastAnalysisSessionId((prev) => prev ?? analyzeJob.session_id);
+        }
+      })
+      .catch(() => {
+        // Non-blocking when jobs endpoint is unavailable in dev/test mocks
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const navigate = useCallback((next: RouteState) => {
+    if (next.view === "upload") {
+      setUploadMounted(true);
+    } else if (next.view === "analysis" && next.sessionId) {
+      setLastAnalysisSessionId(next.sessionId);
+    }
     setRoute(next);
     const targetPath = routeToPath(next);
     const currentPath = `${window.location.pathname}${window.location.search}`;
@@ -179,6 +230,35 @@ export function App() {
     [navigate],
   );
 
+  const handleActiveJobChange = useCallback(
+    (summary: ActiveUploadJobSummary | null) => {
+      setActiveUploadJob(summary);
+    },
+    [],
+  );
+
+  const navJobIsTerminal = activeUploadJob
+    ? TERMINAL_JOB_STAGES.has(activeUploadJob.stage)
+    : false;
+  const navJobLabel = activeUploadJob
+    ? activeUploadJob.stage === "Completed"
+      ? "분석 완료 · 결과 보기"
+      : activeUploadJob.stage === "Failed"
+        ? "분석 실패 · 확인"
+        : activeUploadJob.stage === "Cancelled"
+          ? "분석 취소됨"
+          : `분석 중 ${Math.round(Math.max(0, Math.min(100, activeUploadJob.progressPct)))}%`
+    : "";
+  const navJobClass = activeUploadJob
+    ? activeUploadJob.stage === "Completed"
+      ? "is-completed"
+      : activeUploadJob.stage === "Failed"
+        ? "is-failed"
+        : navJobIsTerminal
+          ? ""
+          : "is-running"
+    : "";
+
   return (
     <div className="app-shell">
       <nav className="top-nav" aria-label="주 메뉴">
@@ -211,7 +291,10 @@ export function App() {
             onClick={() =>
               navigate({
                 view: "analysis",
-                sessionId: route.view === "analysis" ? route.sessionId : "preview",
+                sessionId:
+                  route.view === "analysis"
+                    ? route.sessionId
+                    : (lastAnalysisSessionId ?? "preview"),
               })
             }
           >
@@ -241,6 +324,23 @@ export function App() {
         </div>
 
         <div className="nav-status">
+          {activeUploadJob && route.view !== "upload" ? (
+            <button
+              type="button"
+              data-testid="nav-active-job-pill"
+              className={`nav-job-pill ${navJobClass}`}
+              title={`${activeUploadJob.redName} vs ${activeUploadJob.blueName}`}
+              onClick={() => {
+                if (activeUploadJob.stage === "Completed") {
+                  openSession(activeUploadJob.sessionId);
+                } else {
+                  navigate({ view: "upload" });
+                }
+              }}
+            >
+              {navJobLabel}
+            </button>
+          ) : null}
           <label className="theme-switch">
             <span className="sr-only">화면 테마</span>
             <select
@@ -261,6 +361,21 @@ export function App() {
       </nav>
 
       <main className="app-main">
+        {uploadMounted ? (
+          <div
+            style={{ display: route.view === "upload" ? undefined : "none" }}
+            hidden={route.view !== "upload"}
+          >
+            <UploadCalibratePage
+              onOpenSession={openSession}
+              aiStatusLabel={aiStatusLabel}
+              onNavigateSettings={() => navigate({ view: "settings" })}
+              isActive={route.view === "upload"}
+              onActiveJobChange={handleActiveJobChange}
+            />
+          </div>
+        ) : null}
+
         {route.view === "calendar" ? (
           <CalendarPage
             onOpenSession={openSession}
@@ -269,13 +384,7 @@ export function App() {
             onNavigateSettings={() => navigate({ view: "settings" })}
             aiStatusLabel={aiStatusLabel}
           />
-        ) : route.view === "upload" ? (
-          <UploadCalibratePage
-            onOpenSession={openSession}
-            aiStatusLabel={aiStatusLabel}
-            onNavigateSettings={() => navigate({ view: "settings" })}
-          />
-        ) : route.view === "analysis" ? (
+        ) : route.view === "upload" ? null : route.view === "analysis" ? (
           <AnalysisPage
             key={route.sessionId}
             sessionId={route.sessionId}

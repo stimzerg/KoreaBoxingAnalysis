@@ -2846,3 +2846,44 @@ code {
   }
 }
 
+/* Top nav live background analysis pill */
+.nav-job-pill {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.32rem 0.75rem;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 700;
+  cursor: pointer;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  white-space: nowrap;
+  transition: filter 140ms ease, border-color 140ms ease;
+}
+
+.nav-job-pill:hover {
+  filter: brightness(1.06);
+}
+
+.nav-job-pill.is-running {
+  background: var(--blue-soft);
+  border-color: var(--blue-border);
+  color: var(--tone-blue-2);
+}
+
+.nav-job-pill.is-completed {
+  background: var(--green-soft, rgba(34, 197, 94, 0.14));
+  border-color: var(--green, #22c55e);
+  color: var(--green, #15803d);
+}
+
+.nav-job-pill.is-failed {
+  background: var(--red-soft);
+  border-color: var(--red-border);
+  color: var(--tone-red-2);
+}
+
+

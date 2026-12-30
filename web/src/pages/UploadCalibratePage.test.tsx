@@ -1163,4 +1163,89 @@ describe("UploadCalibratePage", () => {
       expect(opt.textContent).not.toContain("수동 배치 필요");
     }
   });
+
+  it("restores in-flight analyze job and session card on mount (page reload recovery)", async () => {
+    const onActiveJobChange = vi.fn();
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/ring-presets") {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url === "/api/jobs?active_only=true") {
+        return new Response(
+          JSON.stringify([
+            {
+              job_id: "job-recover-1",
+              session_id: "sess-recover-1",
+              kind: "analyze",
+              stage: "TrackingPose",
+              progress_pct: 63,
+              eta_sec: 18,
+              message: "포즈 분석 복구됨",
+              cancelled: false,
+            },
+          ]),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url === "/api/sessions/sess-recover-1") {
+        return new Response(
+          JSON.stringify({
+            session: {
+              id: "sess-recover-1",
+              tenant_id: "local",
+              owner_user_id: null,
+              video_path: "/data/videos/recover.mp4",
+              proxy_path: null,
+              video_hash: null,
+              recorded_date: "2026-12-30",
+              date_source: "Manual",
+              duration_ms: 180000,
+              fps: 30,
+              width: 1280,
+              height: 720,
+              red_profile_id: null,
+              blue_profile_id: null,
+              red_display_name: "홍복구",
+              blue_display_name: "청복구",
+              primary_corner: null,
+              ring_preset_id: null,
+              calibration_json: null,
+              pose_cache_path: null,
+              pose_model_id: "yolo26n-pose",
+              status: "analyzing",
+              created_at: "2026-12-30T00:00:00Z",
+            },
+            rounds: [],
+            round_metrics: [],
+            key_events: [],
+            active_report: null,
+            missions: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    render(<UploadCalibratePage onActiveJobChange={onActiveJobChange} />);
+
+    expect(await screen.findByText("홍복구")).toBeInTheDocument();
+    expect(screen.getByText("청복구")).toBeInTheDocument();
+    expect(screen.getByText("63%")).toBeInTheDocument();
+    expect(screen.getByText("포즈 추적")).toBeInTheDocument();
+    expect(onActiveJobChange).toHaveBeenCalledWith(
+      expect.objectContaining({
+        jobId: "job-recover-1",
+        sessionId: "sess-recover-1",
+        stage: "TrackingPose",
+        progressPct: 63,
+        redName: "홍복구",
+        blueName: "청복구",
+      }),
+    );
+  });
 });

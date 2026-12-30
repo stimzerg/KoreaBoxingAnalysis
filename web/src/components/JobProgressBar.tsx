@@ -11,8 +11,10 @@ export interface JobProgressBarProps {
   jobId: string;
   sessionId?: string;
   initialStage?: JobStage;
+  initialProgressPct?: number;
   allowCancel?: boolean;
   variant?: "analysis" | "download";
+  onProgress?: (event: JobEvent) => void;
   onComplete?: (event: JobEvent) => void;
   onError?: (event: JobEvent) => void;
   onOpenSession?: (sessionId: string) => void;
@@ -35,16 +37,22 @@ export function JobProgressBar({
   jobId,
   sessionId,
   initialStage = "Queued",
+  initialProgressPct,
   allowCancel = true,
   variant = "analysis",
+  onProgress,
   onComplete,
   onError,
   onOpenSession,
 }: JobProgressBarProps) {
+  const resolvedInitialPct =
+    initialProgressPct !== undefined
+      ? Math.max(0, Math.min(100, initialProgressPct))
+      : initialStage === "Completed"
+        ? 100
+        : 0;
   const [stage, setStage] = useState<JobStage>(initialStage);
-  const [progressPct, setProgressPct] = useState<number>(
-    initialStage === "Completed" ? 100 : 0,
-  );
+  const [progressPct, setProgressPct] = useState<number>(resolvedInitialPct);
   const [etaSec, setEtaSec] = useState<number | null>(null);
   const [message, setMessage] = useState<string>("");
   const [wsStatus, setWsStatus] = useState<"connecting" | "open" | "closed" | "error">(
@@ -53,19 +61,39 @@ export function JobProgressBar({
   const [cancelling, setCancelling] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
+  const onProgressRef = useRef(onProgress);
   const onCompleteRef = useRef(onComplete);
   const onErrorRef = useRef(onError);
+  const initialStageRef = useRef(initialStage);
+  const initialProgressPctRef = useRef(initialProgressPct);
+  const completedNotifiedJobRef = useRef<string | null>(null);
+  const failedNotifiedJobRef = useRef<string | null>(null);
+  const prevJobIdRef = useRef<string>(jobId);
+  onProgressRef.current = onProgress;
   onCompleteRef.current = onComplete;
   onErrorRef.current = onError;
+  initialStageRef.current = initialStage;
+  initialProgressPctRef.current = initialProgressPct;
 
   useEffect(() => {
-    setStage(initialStage);
-    setProgressPct(initialStage === "Completed" ? 100 : 0);
+    if (prevJobIdRef.current === jobId) {
+      return;
+    }
+    prevJobIdRef.current = jobId;
+    const nextStage = initialStageRef.current;
+    const nextPct =
+      initialProgressPctRef.current !== undefined
+        ? Math.max(0, Math.min(100, initialProgressPctRef.current))
+        : nextStage === "Completed"
+          ? 100
+          : 0;
+    setStage(nextStage);
+    setProgressPct(nextPct);
     setEtaSec(null);
     setMessage("");
     setActionError(null);
     setCancelling(false);
-  }, [jobId, initialStage]);
+  }, [jobId]);
 
   useEffect(() => {
     const handle = connectJobsWebSocket({
@@ -78,10 +106,17 @@ export function JobProgressBar({
         setProgressPct(Math.max(0, Math.min(100, event.progress_pct)));
         setEtaSec(event.eta_sec);
         setMessage(event.message);
+        onProgressRef.current?.(event);
         if (event.stage === "Completed") {
-          onCompleteRef.current?.(event);
+          if (completedNotifiedJobRef.current !== jobId) {
+            completedNotifiedJobRef.current = jobId;
+            onCompleteRef.current?.(event);
+          }
         } else if (event.stage === "Failed") {
-          onErrorRef.current?.(event);
+          if (failedNotifiedJobRef.current !== jobId) {
+            failedNotifiedJobRef.current = jobId;
+            onErrorRef.current?.(event);
+          }
         }
       },
     });

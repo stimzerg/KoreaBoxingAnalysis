@@ -441,4 +441,103 @@ describe("AnalysisPage", () => {
     expect(screen.getByText("최신 리로드 요약")).toBeInTheDocument();
     expect(screen.queryByText("오래된 응답")).not.toBeInTheDocument();
   });
+
+  it("attaches active job progress bar automatically and reloads detail when completed", async () => {
+    const instances: Array<{
+      url: string;
+      onmessage: ((ev: MessageEvent) => void) | null;
+      close: () => void;
+    }> = [];
+    class MockWs {
+      url: string;
+      onopen: ((ev: Event) => void) | null = null;
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      onerror: ((ev: Event) => void) | null = null;
+      onclose: ((ev: CloseEvent) => void) | null = null;
+      close = vi.fn();
+      constructor(url: string) {
+        this.url = url;
+        instances.push(this);
+      }
+    }
+    vi.stubGlobal("WebSocket", MockWs as unknown as typeof WebSocket);
+
+    let detailCalls = 0;
+    fetchMock.mockImplementation((input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/sessions/sess-1") {
+        detailCalls += 1;
+        return Promise.resolve(
+          new Response(JSON.stringify(SAMPLE_DETAIL), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url === "/api/sessions/sess-1/poses") {
+        return Promise.resolve(
+          new Response(JSON.stringify(SAMPLE_POSES), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url === "/api/role-models") {
+        return Promise.resolve(
+          new Response(JSON.stringify([]), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url === "/api/jobs?session_id=sess-1&active_only=true") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify([
+              {
+                job_id: "job-active-1",
+                session_id: "sess-1",
+                kind: "analyze",
+                stage: "TrackingPose",
+                progress_pct: 55,
+                eta_sec: 12,
+                message: "포즈 분석 진행 중",
+                cancelled: false,
+              },
+            ]),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({}), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    });
+
+    render(<AnalysisPage sessionId="sess-1" />);
+    expect(await screen.findByText("55%")).toBeInTheDocument();
+    expect(screen.getByText("포즈 추적")).toBeInTheDocument();
+    expect(detailCalls).toBe(1);
+
+    await waitFor(() => {
+      expect(instances.some((w) => w.url.includes("job_id=job-active-1"))).toBe(true);
+    });
+    const ws = instances.find((w) => w.url.includes("job_id=job-active-1"))!;
+    ws.onmessage?.(
+      new MessageEvent("message", {
+        data: JSON.stringify({
+          job_id: "job-active-1",
+          session_id: "sess-1",
+          stage: "Completed",
+          progress_pct: 100,
+          eta_sec: 0,
+          message: "완료",
+        }),
+      }),
+    );
+    await waitFor(() => expect(detailCalls).toBe(2));
+  });
 });
